@@ -28,6 +28,16 @@ SECTIONS
 
     .rodata : {
         *(.rodata .rodata.*)
+        /* RMI named spaces: every RMI_SPACE_REGISTER() lands here and
+           rmi_init() walks the array between the two markers.
+           The ALIGN(8) must match the aligned(8) of RMI_SPACE_REGISTER():
+           an input section aligned higher than the marker would make the
+           linker pad after __start_rmi_spaces, and the padding would be
+           walked as the first definition (page fault on GCC 16 builds). */
+        . = ALIGN(8);
+        __start_rmi_spaces = .;
+        KEEP(*(.rmi_spaces))
+        __stop_rmi_spaces = .;
     } :rodata
 
     . = ALIGN(4096);

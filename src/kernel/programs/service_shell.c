@@ -56,6 +56,7 @@ static void shell_term_print(const char *s, uint32_t color);
 #include "kernel/scheduler/spinlock.h"
 #include "kernel/smp/smp.h"
 #include "lua/lua.h"
+#include "lua/luos_file.h"
 #include "lua/lualib.h"
 #include "lua/lauxlib.h"
 
@@ -598,6 +599,8 @@ static const luaL_Reg kernel_lib[] = {
 void help_row(uint32_t color, const char *left, const char *right);
 void help_section(const char *title);
 void luos_register_gpu_libs(lua_State *L);
+#include "lua/luos_rmi.h"
+int shell_rmi_command(const char *cmd);
 
 void help_row(uint32_t color, const char *left, const char *right) {
     if (!right || !*right) {
@@ -1088,7 +1091,9 @@ static void cmd_lua_repl(struct limine_video_driver* video, struct keyboard_driv
 
         int status = luaL_loadstring(g_lua, try_expr);
         if (status == LUA_OK) {
+            luos_rmi_exec_enter(g_lua);
             status = lua_pcall(g_lua, 0, LUA_MULTRET, 0);
+            luos_rmi_exec_leave(g_lua);
             if (status == LUA_OK) {
                 int nresults = lua_gettop(g_lua);
                 if (nresults > 0) {
@@ -1201,10 +1206,8 @@ static void cmd_lua_file(struct limine_video_driver* video, const char *path) {
         printf_color(LIMINE_COLOR_LIGHT_RED, "Usage: lua-file <path.lua>\n");
         return;
     }
-    if (!rootfs_is_mounted()) {
-        printf_color(LIMINE_COLOR_LIGHT_RED, "Nothing is mounted. Use 'mount <disk>' first.\n");
-        return;
-    }
+    /* luaL_loadfile() goes through fopen(), which finds the script on a mounted
+     * disk as well as in the built-in filesystem: no `mount` needed */
 
     int status = luaL_loadfile(g_lua, path);
     if (status != LUA_OK) {
@@ -1214,7 +1217,9 @@ static void cmd_lua_file(struct limine_video_driver* video, const char *path) {
         return;
     }
 
+    luos_rmi_exec_enter(g_lua);
     status = lua_pcall(g_lua, 0, 0, 0);
+    luos_rmi_exec_leave(g_lua);
     if (status != LUA_OK) {
         const char *msg = lua_tostring(g_lua, -1);
         printf_color(LIMINE_COLOR_LIGHT_RED, "lua: %s\n", msg ? msg : "runtime error");
@@ -1235,52 +1240,45 @@ static void cmd_python_file(struct limine_video_driver* video, const char *path)
         printf_color(LIMINE_COLOR_LIGHT_RED, "Usage: python-file <path.py>\n");
         return;
     }
-    if (!rootfs_is_mounted()) {
-        printf_color(LIMINE_COLOR_LIGHT_RED, "Nothing is mounted. Use 'mount <disk>' first.\n");
+
+    /* fopen() looks on the mounted disk and then in the built-in filesystem,
+     * so a script from either can run without `mount` */
+    FILE *fp = fopen(path, "r");
+    if (!fp) {
+        printf_color(LIMINE_COLOR_LIGHT_RED, "python: cannot open '%s'\n", path);
         return;
     }
-
-    char norm[FS_MAX_PATH];
-    char rel[FS_MAX_PATH];
-    rootfs_normalize_path(path, norm, sizeof(norm));
-
-    fs_t *pfs = rootfs_resolve(norm, rel, sizeof(rel));
-    if (!pfs) {
-        printf_color(LIMINE_COLOR_LIGHT_RED, "python: no filesystem mounted for '%s'\n", norm);
+    if (fseek(fp, 0, SEEK_END) != 0) {
+        fclose(fp);
+        printf_color(LIMINE_COLOR_LIGHT_RED, "python: cannot read '%s'\n", path);
         return;
     }
-
-    fs_file_t f;
-    int r = fs_open(pfs, rel, false, false, &f);
-    if (r != FS_OK) {
-        printf_color(LIMINE_COLOR_LIGHT_RED, "python: cannot open '%s' (code %d)\n", norm, r);
-        return;
-    }
-
-    uint64_t size = f.size;
-    if (size > (8u * 1024u * 1024u)) {
-        fs_close(&f);
-        printf_color(LIMINE_COLOR_LIGHT_RED, "python: '%s' is too large to load\n", norm);
+    long size = ftell(fp);
+    rewind(fp);
+    if (size < 0 || (unsigned long)size > (8u * 1024u * 1024u)) {
+        fclose(fp);
+        printf_color(LIMINE_COLOR_LIGHT_RED, "python: '%s' is too large to load\n", path);
         return;
     }
 
     char *src = (char *)kmalloc((size_t)size + 1);
     if (!src) {
-        fs_close(&f);
-        printf_color(LIMINE_COLOR_LIGHT_RED, "python: out of memory loading '%s'\n", norm);
+        fclose(fp);
+        printf_color(LIMINE_COLOR_LIGHT_RED, "python: out of memory loading '%s'\n", path);
         return;
     }
 
-    uint64_t got = 0;
-    while (got < size) {
-        int64_t n = fs_read(&f, src + got, size - got);
-        if (n <= 0) break;
-        got += (uint64_t)n;
+    size_t got = 0;
+    while (got < (size_t)size) {
+        size_t n = fread(src + got, 1, (size_t)size - got, fp);
+        if (n == 0) break;
+        got += n;
     }
-    fs_close(&f);
+    fclose(fp);
     src[got] = '\0';
 
-    mp_luos_exec_str(src);
+    /* the file is an RMI script: run it inside the MicroPython runtime */
+    mp_rmi_exec_script(src);
     kfree(src);
 }
 
@@ -3251,7 +3249,8 @@ static void shell_entry(void *arg) {
 
     if (g_lua) {
         luos_register_kernel_lib(g_lua);
-    luos_register_gpu_libs(g_lua);
+        luos_register_gpu_libs(g_lua);
+        luos_register_rmi_lib(g_lua);
     }
 
     session_start_tsc = tsc ? tsc->get_tsc_ms() : 0;
@@ -3557,6 +3556,7 @@ static void shell_entry(void *arg) {
         else if (shell_audio_command(cmd_buffer)) { }
         else if (shell_hw_command(cmd_buffer)) { }
         else if (shell_proc_command(cmd_buffer)) { }
+        else if (shell_rmi_command(cmd_buffer)) { }
         else if (cmd_buffer[0] != '\0') {
             video->printf("Unknown command. Type 'help' for list.\n", LIMINE_COLOR_LIGHT_RED);
         }

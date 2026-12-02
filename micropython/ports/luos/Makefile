@@ -47,9 +47,10 @@ SRC_C = \
 	shared/runtime/pyexec.c \
 	shared/runtime/interrupt_char.c \
 
-SRC_QSTR += main.c modluos.c modkernel.c modgpu.c modgl.c modvk.c modrandom.c modtime.c modos.c modfile.c mphalport.c
+SRC_QSTR += main.c modluos.c modkernel.c modgpu.c modgl.c modvk.c modrandom.c modtime.c modos.c modfile.c mphalport.c modrmi.c
 SRC_QSTR += shared/readline/readline.c shared/runtime/pyexec.c
 
+SRC_C += modrmi.c
 include $(TOP)/py/py.mk
 
 # ВАЖНО: mkrules.mk ставит генерацию qstrdefs/root_pointers/mpversion как

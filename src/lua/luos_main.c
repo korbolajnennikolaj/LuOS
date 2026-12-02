@@ -2,6 +2,8 @@
 #include "lua.h"
 #include "lualib.h"
 
+#include "luos_rmi.h"
+
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -25,7 +27,9 @@ void luos_lua_close(lua_State *L) {
 int luos_lua_dostring(lua_State *L, const char *code) {
     if (!L || !code) return -1;
 
+    luos_rmi_exec_enter(L);
     int status = luaL_dostring(L, code);
+    luos_rmi_exec_leave(L);
     if (status != LUA_OK) {
         const char *msg = lua_tostring(L, -1);
         if (msg) {

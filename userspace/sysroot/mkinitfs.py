@@ -6,10 +6,11 @@
 Vulkan loader and drivers, LLVM) and the glibc they run on, packed into one image that is linked into the kernel
 (section .initfs) and served from RAM at boot. Nothing is read from a disk.
 
-usage: mkinitfs.py OUT.img [--profile mesa|tests] [--firmware amd,intel,nvidia|none] [--extra DIR]...
+usage: mkinitfs.py OUT.img [--profile mesa|tests|rmi] [--firmware amd,intel,nvidia|none] [--extra DIR]...
                    [--extra-bin DIR]... [--cache DIR] [--level N]
   mesa   the libraries only (default)
   tests  also glmark2-es2-drm, vulkaninfo, eglinfo, peglgears and the LuOS test programs
+  rmi    the --extra directories only (RMI examples and tests, no packages): a tiny image for RMI work
   --firmware  GPU firmware groups from firmware.list, stored in the image as ONE compressed
               archive /usr/lib/firmware.zip (0.10.27): the kernel indexes its central directory
               once and reads every blob entry by entry, on the fly — never unpacked
@@ -465,7 +466,7 @@ def write_image(tree, out, level):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("out")
-    ap.add_argument("--profile", choices=["mesa", "tests"], default="mesa")
+    ap.add_argument("--profile", choices=["mesa", "tests", "rmi"], default="mesa")
     ap.add_argument("--firmware", default="amd,intel")
     ap.add_argument("--extra", action="append", default=[])
     ap.add_argument("--extra-bin", action="append", default=[])
@@ -475,13 +476,22 @@ def main():
     args = ap.parse_args()
     cache = args.cache or os.path.join(os.path.dirname(os.path.abspath(args.out)), "debs")
     os.makedirs(cache, exist_ok=True)
-    index, provides = load_index(cache)
-    roots = MESA + (TESTS if args.profile == "tests" else []) + HOST_BUILD
-    pkgs = closure(roots, index, provides)
     work = tempfile.mkdtemp(prefix="luos-initfs-")
     raw, tree = os.path.join(work, "raw"), os.path.join(work, "tree")
     os.makedirs(raw)
     os.makedirs(tree)
+    if args.profile == "rmi":
+        # RMI bring-up image: no packages and no network, only the --extra directories
+        # (the RMI examples and tests under examples/rmi/rootfs); builds in seconds
+        for extra in args.extra:
+            if os.path.isdir(extra):
+                subprocess.run(["cp", "-r", extra + "/.", tree], check=True)
+        write_image(tree, args.out, min(args.level, 9))
+        shutil.rmtree(work)
+        return
+    index, provides = load_index(cache)
+    roots = MESA + (TESTS if args.profile == "tests" else []) + HOST_BUILD
+    pkgs = closure(roots, index, provides)
     for name in pkgs:
         if name in HOST_BUILD:
             continue

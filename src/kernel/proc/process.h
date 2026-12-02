@@ -113,6 +113,10 @@ void proc_exit_group(int code) __attribute__((noreturn));
 void proc_kill(struct process *p, int code);
 void proc_check_pending(void);
 
+/* RMI (components/RMI/rmi_servant.c): fails the calls a binary servant
+ * was still holding when its process exits. */
+void rmi_proc_exit_hook(struct process *p);
+
 int proc_count(void);
 struct process *proc_at(int index);
 

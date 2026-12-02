@@ -7,6 +7,7 @@
 #include "components/logger.h"
 #include "components/panic.h"
 #include "components/GDT/gdt.h"
+#include "components/RMI/rmi_spaces.h"
 
 #include "kernel/scheduler/scheduler.h"
 #include "kernel/scheduler/spinlock.h"
@@ -82,6 +83,10 @@ void _start(void){
     stdio_register_video_stream();
 
     lkpi_boot();
+
+    /* RMI: named spaces from the kernel + the global space, before any
+       service (and any script) starts importing them */
+    rmi_init();
 
     LOG_INFO("Starting service manager");
     start_service_manager();

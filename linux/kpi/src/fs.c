@@ -200,6 +200,8 @@ static struct inode *anon_inode;
 
 struct file *anon_inode_getfile(const char *name, const struct file_operations *fops, void *priv, int flags)
 {
+        /* lkpi_fs_init() leaves the inode NULL when the boot ran out of memory */
+        if (!anon_inode) return ERR_PTR(-ENOMEM);
         ihold(anon_inode);
         struct dentry *d = dentry_alloc(NULL, anon_inode, name);
         if (!d) {
@@ -1019,6 +1021,9 @@ int lkpi_file_info(void *lx, u64 *rdev, u32 *mode, u64 *size)
 void lkpi_fs_init(void)
 {
         anon_inode = inode_new(NULL);
-        anon_inode->i_mode = S_IRUSR | S_IWUSR;
+        if (!anon_inode)
+                pr_err("LinuxKPI: out of memory: anonymous inode not allocated, anon inode files will fail with ENOMEM\n");
+        else
+                anon_inode->i_mode = S_IRUSR | S_IWUSR;
         luos_mm_set_device_hooks(lkpi_vma_fault, lkpi_vma_split, lkpi_vma_close);
 }

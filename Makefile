@@ -77,7 +77,9 @@ MATH_SOURCES = lib/math.c src/kernel/math_test.c \
         src/drivers/GPU/gpu_demo_vk.c \
         src/drivers/GPU/gfx_lib.c \
         lib/stdlib.c lib/time.c src/kernel/libc_test.c \
-        lib/dtoa.c lib/stdio.c src/kernel/games.c
+        lib/dtoa.c lib/stdio.c src/kernel/games.c \
+        $(shell find src/components/RMI -name '*.c') \
+        src/kernel/programs/shell_rmi.c
 
 LUA_OBJECTS    = $(patsubst %.c, $(BUILD_DIR)/%.o, $(LUA_SOURCES))
 MATH_OBJECTS   = $(patsubst %.c, $(BUILD_DIR)/%.o, $(MATH_SOURCES))
@@ -184,7 +186,7 @@ INITFS_FW_TAG = $(subst $(eval) ,-,$(strip $(filter-out none,$(INITFS_FIRMWARE))
 INITFS_DEFAULT = userspace/sysroot/build/luos-initfs-$(INITFS_PROFILE)$(if $(INITFS_FW_TAG),-$(INITFS_FW_TAG)).img
 INITFS ?= $(INITFS_DEFAULT)
 INITFS_OBJ = $(BUILD_DIR)/initfs_blob.o
-INITFS_EXTRA = $(if $(filter tests,$(INITFS_PROFILE)),--extra-bin userspace/tests/bin --extra-bin userspace/drm/bin --extra userspace/gfx)
+INITFS_EXTRA = --extra examples/rmi/rootfs $(if $(filter tests,$(INITFS_PROFILE)),--extra-bin userspace/tests/bin --extra-bin userspace/drm/bin --extra userspace/gfx)
 ifeq ($(INITFS),none)
 INITFS_BLOB = $(BUILD_DIR)/initfs/empty.img
 else

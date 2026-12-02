@@ -41,10 +41,10 @@ How reliable and stable each component is right now (scale: Bad < Normal < Good 
 | NVMe | Good/Best |
 | AHCI | Good |
 | USB MSC | Good |
-| ATA | Good (multi-sector PIO with SET MULTIPLE MODE, string I/O, per-device sector cache) |
+| ATA | Good |
 | HDA | Good |
-| AC97 | Good (real hardware: Sony VAIO) |
-| USB Audio | Normal (UAC1 playback confirmed on real hardware; UAC2, capture and EHCI tested in QEMU) |
+| AC97 | Good |
+| USB Audio | Normal |
 | GPU | Normal/Good |
 
 > The kernel has been tested and runs well on real hardware, not just in emulators. That said, use on your own hardware is entirely at your own risk.
@@ -226,6 +226,30 @@ scripts/          # linker script and build helpers
 | Network stack | Basic networking support |
 | Core kernel idea | Implement the main userspace with an RMI connector |
 | OHCI hardware testing | Buy a real OHCI device and test the driver against real hardware, not just emulation |
+
+## RMI — Runtime Machine Interface (0.11.4)
+
+`src/components/RMI` holds RMI, LuOS' bridge between executables of different kinds — Lua and MicroPython
+scripts, C/C++ and Rust servants running in ring 3, and the kernel itself — and the primary way those
+worlds talk to the kernel. Instead of a classic calling-convention ABI, programs share *spaces*: named
+collections of typed variables, functions and events, each with an explicit access role (owner/private
+vs. public read/write).
+
+* `RMI_NAMED` spaces (`kernel`, `memory`, `power`, ...) are compiled into the kernel and loaded by it at boot.
+* `RMI_GLOBAL` spaces are named reservations created on demand (`scratch`, `audio.bus`).
+* `RMI_FILE` spaces are described by a `.rmi` text file anywhere on a mounted filesystem. The kernel never
+  loads them by itself: `rmi import /path/to/x.rmi` does, and the servant behind the space (a Lua or
+  MicroPython script, or a static ELF built from C/C++/Rust) is started in ring 3 the first time something
+  in the space is triggered.
+
+Every language in the kernel describes itself in `.rmi` and consumes `.rmi` through its root library:
+`src/lua/luos_rmi.c` (Lua), `micropython/ports/luos/modrmi.c` (MicroPython), `userspace/rmi/libc`
+(C/C++, ring 3) and `userspace/rmi/rust` (Rust). Shared memory buffers, asynchronous calls and event
+subscriptions are part of every binding. The Linux ABI stays reserved for the GPU stack; RMI uses its own
+doorbell syscall (`0x4C554F53`, "LUOS" in hex).
+
+Shell: `rmi`, `rmi list`, `rmi import <file.rmi>`, `rmi call <space> <fn> [args]`, `rmi selftest`.
+Example: `examples/rmi/rootfs/rmi/audio_server` (Lua server + C volume servant). Full description:
 
 ## License
 

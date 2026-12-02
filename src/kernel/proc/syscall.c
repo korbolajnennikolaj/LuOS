@@ -3,6 +3,7 @@
 
 #include "kernel/proc/syscall.h"
 
+#include "components/RMI/rmi_proto.h"
 #include "components/drivers.h"
 #include "components/GDT/gdt.h"
 #include "components/logger.h"
@@ -25,6 +26,9 @@ static volatile int g_strace = 0;
 void syscall_set_trace(int on) { g_strace = on; }
 int syscall_get_trace(void) { return g_strace; }
 static uint8_t g_unknown_warned[512];
+
+/* components/RMI/rmi_doorbell.c */
+long rmi_doorbell(struct registers *r);
 
 uint64_t syscall_count(void) { return g_syscalls; }
 
@@ -453,6 +457,9 @@ static long syscall_dispatch(struct registers *r) {
     struct task *t = current_task();
 
     switch (nr) {
+        /* RMI doorbell: private number "LUOS", outside the Linux ABI
+         * (components/RMI/rmi_doorbell.c) */
+        case RMI_DOORBELL_NR: return rmi_doorbell(r);
         case 9: return sys_mmap(a0, a1, a2, a3, (int64_t)a4, a5);
         case 10: return mm_protect(&p->mm, a0, a1, (uint32_t)a2);
         case 11: return mm_unmap(&p->mm, a0, a1);

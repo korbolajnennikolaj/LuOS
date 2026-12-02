@@ -1,6 +1,8 @@
 #include "luos_file.h"
 
 #include "kernel/console.h"
+#include "kernel/proc/linux_abi.h"
+#include "kernel/proc/vfs.h"
 #include "kernel/rootfs.h"
 #include <stdarg.h>
 
@@ -39,13 +41,64 @@ static int fs_err_to_errno(int fs_err) {
     }
 }
 
+/* The largest file fopen_builtin() serves from memory: the same limit as
+ * the script loaders. */
+#define LUOS_FILE_MEM_MAX (8u * 1024u * 1024u)
+
+/* A read-only file that the root disk does not have — or no disk at all:
+ * the whole file is read through the VFS (which looks in the built-in
+ * filesystem first) and served from memory. This is what lets `lua-file`
+ * and `python-file` work before `mount`. */
+static FILE *fopen_builtin(const char *norm_path) {
+    struct ufile *uf = NULL;
+    if (vfs_open(norm_path, LX_O_RDONLY, 0, &uf) != 0) { errno = ENOENT; return (FILE*)0; }
+    struct lx_stat st;
+    uint64_t size = 0;
+    if (uf->ops && uf->ops->stat && uf->ops->stat(uf, &st) == 0) {
+        if (st.st_mode & LX_S_IFDIR) { ufile_put(uf); errno = EISDIR; return (FILE*)0; }
+        size = st.st_size;
+    }
+    if (size > LUOS_FILE_MEM_MAX) { ufile_put(uf); errno = ENOMEM; return (FILE*)0; }
+
+    /* streams may report no size: start with a page and grow on demand */
+    size_t cap = (size_t)size + 1 > 4096 ? (size_t)size + 1 : 4096;
+    char *buf = (char*)malloc(cap);
+    if (!buf) { ufile_put(uf); errno = ENOMEM; return (FILE*)0; }
+    size_t got = 0;
+    for (;;) {
+        if (got + 1 >= cap) {
+            if (cap >= LUOS_FILE_MEM_MAX + 1) { free(buf); ufile_put(uf); errno = ENOMEM; return (FILE*)0; }
+            size_t ncap = cap * 2;
+            if (ncap > LUOS_FILE_MEM_MAX + 1) ncap = LUOS_FILE_MEM_MAX + 1;
+            char *nb = (char*)realloc(buf, ncap);
+            if (!nb) { free(buf); ufile_put(uf); errno = ENOMEM; return (FILE*)0; }
+            buf = nb;
+            cap = ncap;
+        }
+        uint64_t n = cap - got - 1;
+        int64_t rd = uf->ops->pread ? uf->ops->pread(uf, buf + got, n, got)
+                                    : uf->ops->read ? uf->ops->read(uf, buf + got, n) : -1;
+        if (rd < 0) { free(buf); ufile_put(uf); errno = EIO; return (FILE*)0; }
+        if (rd == 0) break;
+        got += (size_t)rd;
+    }
+    ufile_put(uf);
+    buf[got] = '\0';
+
+    FILE *f = (FILE*)malloc(sizeof(FILE));
+    if (!f) { free(buf); errno = ENOMEM; return (FILE*)0; }
+    memset(f, 0, sizeof(FILE));
+    f->fd = -1;
+    f->ungetc_char = -1;
+    f->mem_buf = buf;
+    f->mem_len = got;
+    f->mem_pos = 0;
+    f->mem_owned = 1;
+    return f;
+}
+
 FILE *fopen(const char *path, const char *mode) {
     if (!path || !mode || !mode[0]) { errno = EINVAL; return (FILE*)0; }
-
-    if (!rootfs_is_mounted()) {
-        errno = ENODEV;
-        return (FILE*)0;
-    }
 
     bool create = false, truncate = false, writable = false, append = false;
     switch (mode[0]) {
@@ -62,6 +115,11 @@ FILE *fopen(const char *path, const char *mode) {
     char norm_path[FS_MAX_PATH];
     rootfs_normalize_path(path, norm_path, sizeof(norm_path));
 
+    if (!rootfs_is_mounted()) {
+        if (create) { errno = ENODEV; return (FILE*)0; }
+        return fopen_builtin(norm_path);
+    }
+
     FILE *f = (FILE*)malloc(sizeof(FILE));
     if (!f) { errno = ENOMEM; return (FILE*)0; }
     memset(f, 0, sizeof(FILE));
@@ -71,6 +129,8 @@ FILE *fopen(const char *path, const char *mode) {
     int r = fs_open(rootfs_get(), norm_path, create, truncate, &f->disk);
     if (r != FS_OK) {
         free(f);
+        /* the disk is mounted but does not hold the file: the built-in one may */
+        if (!create && (r == FS_ERR_NOENT || r == FS_ERR_NOTMOUNTED)) return fopen_builtin(norm_path);
         errno = fs_err_to_errno(r);
         return (FILE*)0;
     }
@@ -97,13 +157,24 @@ FILE *freopen(const char *path, const char *mode, FILE *stream) {
 int fclose(FILE *stream) {
     if (!stream) return EOF;
 
+    int heap_object = stream->fd >= 3 || stream->mem_owned;
+
     if (stream->is_disk) {
         fs_close(&stream->disk);
         stream->is_disk = 0;
     }
 
-    if (stream->fd >= 3) {
+    /* a file served from memory by fopen_builtin() owns its buffer */
+    if (stream->mem_owned && stream->mem_buf) {
+        free((void*)stream->mem_buf);
+        stream->mem_buf = (const char*)0;
+    }
+    stream->mem_len = 0;
+    stream->mem_pos = 0;
+
+    if (heap_object) {
         stream->fd = -1;
+        stream->mem_owned = 0;
         free(stream);
     }
     return 0;

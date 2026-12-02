@@ -26,6 +26,16 @@ int mp_luos_exec_str(const char *src);
 // history via readline) on top of mp_hal_stdin_rx_chr/mp_hal_stdout_tx_strn.
 void mp_luos_run_repl(void);
 
+// Registers the MicroPython RMI runtime (modrmi.c) with the kernel's RMI
+// component, so that a Python servant can be loaded before any Python code
+// has run. Called by mp_luos_init(); exported for tests.
+void mp_rmi_runtime_register(void);
+
+// Runs a Python source as an RMI script: inside the MicroPython runtime
+// host, so that rmi.export/subscribe/publish work in a file started from
+// the shell. Same contract as mp_luos_exec_str().
+int mp_rmi_exec_script(const char *src);
+
 // MicroPython version string (e.g. "1.29.0-preview") — for banners
 // like fastfetch, the counterpart of LUA_VERSION for Lua.
 const char *mp_luos_version_string(void);

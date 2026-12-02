@@ -275,6 +275,7 @@ int proc_wait(struct process *p, int *status) {
 }
 
 static void proc_teardown(struct process *p) {
+    rmi_proc_exit_hook(p);
     fd_close_all(p);
     mm_destroy(&p->mm);
     LOG_DEBUG("pid %d (%s) exited with %d", p->pid, p->name, p->exit_code);

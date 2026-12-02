@@ -21,6 +21,7 @@
 #include "py/mperrno.h"
 #include "shared/runtime/pyexec.h"
 #include "stdio.h"
+#include "mp_luos.h"
 #include "components/Memory/heap.h" // For kmalloc
 #include "kernel/scheduler/scheduler.h"
 
@@ -103,6 +104,8 @@ void mp_luos_init(void) {
     gc_init(mp_heap, mp_heap + MP_LUOS_HEAP_SIZE);
 
     mp_init();
+    // the RMI runtime registers here already, not on the first `import rmi`
+    mp_rmi_runtime_register();
 }
 
 void mp_luos_deinit(void) {

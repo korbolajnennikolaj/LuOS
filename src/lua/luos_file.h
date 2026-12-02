@@ -17,6 +17,9 @@ typedef struct _LUOS_FILE {
     const char *mem_buf;
     size_t mem_pos;
     size_t mem_len;
+    /* mem_buf was allocated by fopen() for a file read from the built-in
+     * filesystem: fclose() frees it together with the FILE */
+    int mem_owned;
 
     int is_disk;
     fs_file_t disk;
