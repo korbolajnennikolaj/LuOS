@@ -85,8 +85,8 @@ static const struct rmi_sym_def power_syms[] = {
     RMI_VAR_GETTER("s5_slp_typ", RMI_INT, RMI_ACCESS_PRIVATE, pget_s5, NULL),
     RMI_EVENT_DEF("shutdown", "(reason:str)"),
     RMI_EVENT_DEF("reboot", "(reason:str)"),
-    RMI_FUNC_DEF("shutdown", RMI_ACCESS_PUBLIC_READ, pfn_shutdown, NULL, "(reason:str)"),
-    RMI_FUNC_DEF("reboot", RMI_ACCESS_PUBLIC_READ, pfn_reboot, NULL, "(reason:str)"),
+    RMI_FUNC_DEF("shutdown", RMI_ACCESS_PUBLIC_RW, pfn_shutdown, NULL, "(reason:str)"),
+    RMI_FUNC_DEF("reboot", RMI_ACCESS_PUBLIC_RW, pfn_reboot, NULL, "(reason:str)"),
     RMI_SYM_LAST,
 };
 

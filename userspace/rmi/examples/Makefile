@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 korbolajnennikolaj
+
+CC ?= gcc
+CFLAGS = -m64 -ffreestanding -fno-builtin -fno-stack-protector -fno-pie -fno-pic \
+         -msse -msse2 -mno-mmx -mno-80387 -mno-red-zone -mcmodel=small \
+         -fno-asynchronous-unwind-tables -fno-unwind-tables -O2 -Wall -Wextra \
+         -I../libc/include -I../../../src/components/RMI -I../libc
+LDFLAGS = -static -nostdlib -Wl,-Ttext-segment=0x400000 -Wl,--build-id=none
+
+all: hello gpu_clear
+
+hello: hello.c ../libc/librmi.a
+	$(CC) $(CFLAGS) -o $@ hello.c ../libc/librmi.a $(LDFLAGS)
+
+gpu_clear: gpu_clear.c ../libc/librmi.a
+	$(CC) $(CFLAGS) -o $@ gpu_clear.c ../libc/librmi.a $(LDFLAGS)
+
+clean:
+	rm -f hello gpu_clear
+
+.PHONY: all clean

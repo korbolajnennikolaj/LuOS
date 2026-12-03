@@ -22,13 +22,22 @@
 #include "shared/runtime/pyexec.h"
 #include "stdio.h"
 #include "mp_luos.h"
+#include "mp_kernel.h"
 #include "components/Memory/heap.h" // For kmalloc
+#include "components/drivers.h"
+#include "drivers/Timer/timer.h"
+#include "drivers/Timer/tsc_driver.h"
 #include "kernel/scheduler/scheduler.h"
 
 #define MP_LUOS_HEAP_SIZE (1024 * 1024)
 
 static char *mp_heap = NULL;
 static char *mp_stack_top_ptr = NULL;
+
+uint64_t mp_kernel_uptime_ms(void) {
+    struct tsc_driver *tsc = get_self_driver(TIMER_DRIVER, TSC_TIMER);
+    return tsc && tsc->get_tsc_uptime_ms ? tsc->get_tsc_uptime_ms() : 0;
+}
 
 // ----------------------------------------------------------------------
 // Required MicroPython runtime hooks

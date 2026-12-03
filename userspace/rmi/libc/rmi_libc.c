@@ -1,0 +1,1363 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 korbolajnennikolaj
+
+#include "rmi.h"
+#include "rmi_sys.h"
+
+#include <ctype.h>
+#include <errno.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+int errno;
+
+struct sink {
+    char *buf;
+    size_t cap;
+    size_t used;
+};
+
+static void sink_char(struct sink *s, char c) {
+    if (s->used + 1 < s->cap) s->buf[s->used] = c;
+    s->used++;
+}
+
+static void sink_text(struct sink *s, const char *p, size_t n) {
+    for (size_t i = 0; i < n; i++) sink_char(s, p[i]);
+}
+
+static const char digits_lower[] = "0123456789abcdef";
+static const char digits_upper[] = "0123456789ABCDEF";
+
+static size_t utoa(uint64_t v, unsigned base, int upper, char *out) {
+    char tmp[32];
+    size_t n = 0;
+    if (!v) tmp[n++] = '0';
+    while (v) {
+        unsigned d = (unsigned)(v % base);
+        tmp[n++] = upper ? digits_upper[d] : digits_lower[d];
+        v /= base;
+    }
+    for (size_t i = 0; i < n; i++) out[i] = tmp[n - 1 - i];
+    out[n] = '\0';
+    return n;
+}
+
+static void pad(struct sink *s, int width, int zero, int negative, size_t len) {
+    int total = width - (int)len - (negative ? 1 : 0);
+    for (int i = 0; i < total; i++) sink_char(s, zero ? '0' : ' ');
+}
+
+static void fmt_unsigned(struct sink *s, uint64_t v, unsigned base, int upper, int width, int prec, int zero,
+                         int left, int alt) {
+    char tmp[32];
+    size_t n = utoa(v, base, upper, tmp);
+    if (alt && base == 16 && v) {
+        sink_char(s, '0');
+        sink_char(s, upper ? 'X' : 'x');
+        if (width > 2) width -= 2;
+    }
+    int npad = prec > 0 && (int)n < prec ? prec - (int)n : 0;
+    int total = (int)n + npad;
+    if (!left && !zero) pad(s, width, 0, 0, (size_t)total);
+    if (!left && zero) {
+        int z = width - (int)n - npad;
+        for (int i = 0; i < z; i++) sink_char(s, '0');
+    }
+    for (int i = 0; i < npad; i++) sink_char(s, '0');
+    sink_text(s, tmp, n);
+    if (left) pad(s, width, 0, 0, (size_t)total);
+}
+
+static void fmt_signed(struct sink *s, int64_t v, int width, int prec, int zero, int left, int plus) {
+    int neg = v < 0;
+    uint64_t mag = neg ? (uint64_t)(-(v + 1)) + 1 : (uint64_t)v;
+    char tmp[32];
+    size_t n = utoa(mag, 10, 0, tmp);
+    int npad = prec > 0 && (int)n < prec ? prec - (int)n : 0;
+    int total = (int)n + npad + (neg || plus ? 1 : 0);
+    if (!left && !zero) pad(s, width, 0, neg || plus, (size_t)(total - (neg || plus ? 1 : 0)));
+    if (neg) sink_char(s, '-');
+    else if (plus) sink_char(s, '+');
+    if (!left && zero) {
+        int z = width - total;
+        for (int i = 0; i < z; i++) sink_char(s, '0');
+    }
+    for (int i = 0; i < npad; i++) sink_char(s, '0');
+    sink_text(s, tmp, n);
+    if (left) pad(s, width, 0, 0, (size_t)total);
+}
+
+static double pow10d(int n) {
+    double v = 1.0;
+    for (int i = 0; i < n; i++) v *= 10.0;
+    return v;
+}
+
+static void fmt_float(struct sink *s, double v, int width, int prec, int left) {
+    if (prec < 0) prec = 6;
+    if (prec > 18) prec = 18;
+    int neg = v < 0.0;
+    if (neg) v = -v;
+    uint64_t ip = (uint64_t)v;
+    double frac = v - (double)ip;
+    uint64_t fi = (uint64_t)(frac * pow10d(prec) + 0.5);
+    if (fi >= (uint64_t)pow10d(prec)) {
+        ip++;
+        fi = 0;
+    }
+    char body[64];
+    size_t o = 0;
+    char ipart[32];
+    size_t il = utoa(ip, 10, 0, ipart);
+    if (neg) body[o++] = '-';
+    for (size_t i = 0; i < il; i++) body[o++] = ipart[i];
+    body[o++] = '.';
+    char fpart[32];
+    size_t fl = utoa(fi, 10, 0, fpart);
+    for (int i = (int)fl; i < prec; i++) body[o++] = '0';
+    for (size_t i = 0; i < fl; i++) body[o++] = fpart[i];
+    body[o] = '\0';
+    if (!left) pad(s, width, 0, 0, o);
+    sink_text(s, body, o);
+    if (left) pad(s, width, 0, 0, o);
+}
+
+static void fmt_string(struct sink *s, const char *str, int width, int prec, int left) {
+    if (!str) str = "(null)";
+    size_t n = strlen(str);
+    if (prec >= 0 && (size_t)prec < n) n = (size_t)prec;
+    if (!left) pad(s, width, 0, 0, n);
+    sink_text(s, str, n);
+    if (left) pad(s, width, 0, 0, n);
+}
+
+int vsnprintf(char *buf, size_t cap, const char *fmt, va_list ap) {
+    struct sink s = { buf, cap, 0 };
+    if (!buf || !cap) {
+        s.buf = (char *)0;
+        s.cap = 0;
+    }
+    for (const char *p = fmt; *p; p++) {
+        if (*p != '%') {
+            sink_char(&s, *p);
+            continue;
+        }
+        p++;
+        if (*p == '%') {
+            sink_char(&s, '%');
+            continue;
+        }
+        int left = 0, zero = 0, plus = 0, space = 0, alt = 0;
+        for (;; p++) {
+            if (*p == '-') left = 1;
+            else if (*p == '0') zero = 1;
+            else if (*p == '+') plus = 1;
+            else if (*p == ' ') space = 1;
+            else if (*p == '#') alt = 1;
+            else break;
+        }
+        int width = 0;
+        if (*p == '*') {
+            width = va_arg(ap, int);
+            if (width < 0) {
+                left = 1;
+                width = -width;
+            }
+            p++;
+        } else {
+            while (*p >= '0' && *p <= '9') width = width * 10 + (*p++ - '0');
+        }
+        int prec = -1;
+        if (*p == '.') {
+            p++;
+            prec = 0;
+            if (*p == '*') {
+                prec = va_arg(ap, int);
+                p++;
+            } else {
+                while (*p >= '0' && *p <= '9') prec = prec * 10 + (*p++ - '0');
+            }
+        }
+        int lmod = 0, llmod = 0, zmod = 0, hmod = 0;
+        for (;; p++) {
+            if (*p == 'l' && p[1] == 'l') {
+                llmod = 1;
+                p++;
+            } else if (*p == 'l') lmod = 1;
+            else if (*p == 'z') zmod = 1;
+            else if (*p == 'h') hmod++;
+            else break;
+        }
+        char c = *p;
+        if (c == 'd' || c == 'i') {
+            int64_t v = llmod ? va_arg(ap, long long)
+                      : lmod ? (long long)va_arg(ap, long)
+                      : zmod ? (int64_t)va_arg(ap, intptr_t)
+                      : hmod == 2 ? (int8_t)va_arg(ap, int)
+                      : hmod == 1 ? (int16_t)va_arg(ap, int)
+                                  : (int64_t)va_arg(ap, int);
+            if (space && v >= 0) sink_char(&s, ' ');
+            fmt_signed(&s, v, width, prec, zero, left, plus);
+        } else if (c == 'u') {
+            uint64_t v = llmod ? va_arg(ap, unsigned long long)
+                       : lmod ? (uint64_t)va_arg(ap, unsigned long)
+                       : zmod ? (uint64_t)va_arg(ap, size_t)
+                       : hmod == 2 ? (uint8_t)va_arg(ap, unsigned int)
+                       : hmod == 1 ? (uint16_t)va_arg(ap, unsigned int)
+                                   : (uint64_t)va_arg(ap, unsigned int);
+            fmt_unsigned(&s, v, 10, 0, width, prec, zero, left, 0);
+        } else if (c == 'x' || c == 'X') {
+            uint64_t v = llmod ? va_arg(ap, unsigned long long)
+                       : lmod ? (uint64_t)va_arg(ap, unsigned long)
+                       : zmod ? (uint64_t)va_arg(ap, size_t)
+                       : (uint64_t)va_arg(ap, unsigned int);
+            fmt_unsigned(&s, v, 16, c == 'X', width, prec, zero, left, alt);
+        } else if (c == 'o') {
+            uint64_t v = lmod ? (uint64_t)va_arg(ap, unsigned long) : (uint64_t)va_arg(ap, unsigned int);
+            fmt_unsigned(&s, v, 8, 0, width, prec, zero, left, alt);
+        } else if (c == 'p') {
+            uintptr_t v = (uintptr_t)va_arg(ap, void *);
+            sink_text(&s, "0x", 2);
+            fmt_unsigned(&s, (uint64_t)v, 16, 0, width > 2 ? width - 2 : 0, prec, zero, left, 0);
+        } else if (c == 'c') {
+            char ch = (char)va_arg(ap, int);
+            if (!left) pad(&s, width, 0, 0, 1);
+            sink_char(&s, ch);
+            if (left) pad(&s, width, 0, 0, 1);
+        } else if (c == 's') {
+            const char *str = va_arg(ap, const char *);
+            fmt_string(&s, str, width, prec, left);
+        } else if (c == 'f' || c == 'F' || c == 'g' || c == 'G') {
+            double v = va_arg(ap, double);
+            if (space && v >= 0) sink_char(&s, ' ');
+            fmt_float(&s, v, width, prec, left);
+        } else if (c == 'n') {
+            int *out = va_arg(ap, int *);
+            if (out) *out = (int)s.used;
+        } else if (c) {
+            sink_char(&s, c);
+        }
+    }
+    if (s.buf && s.cap) s.buf[s.used < s.cap ? s.used : s.cap - 1] = '\0';
+    return (int)s.used;
+}
+
+int snprintf(char *buf, size_t cap, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    int r = vsnprintf(buf, cap, fmt, ap);
+    va_end(ap);
+    return r;
+}
+
+int sprintf(char *buf, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    int r = vsnprintf(buf, (size_t)-1, fmt, ap);
+    va_end(ap);
+    return r;
+}
+
+static rmi_space_t sp_console;
+static rmi_space_t sp_fs;
+static rmi_space_t sp_time;
+static rmi_space_t sp_proc;
+
+static rmi_space_t space_named(rmi_space_t *cache, const char *name) {
+    if (!*cache) *cache = rmi_import(RMI_NAMED, name);
+    return *cache;
+}
+
+static int console_write(const char *s, size_t n) {
+    rmi_space_t sp = space_named(&sp_console, "console");
+    if (!sp) return -1;
+    rmi_value_t a[1], ret[1];
+    memset(a, 0, sizeof(a));
+    memset(ret, 0, sizeof(ret));
+    a[0].type = RMI_STR;
+    a[0].u.s = s;
+    int nret = 0;
+    int r = rmi_call(sp, "write", a, 1, ret, 1, &nret);
+    if (r == RMI_OK && nret > 0) rmi_value_free(&ret[0]);
+    (void)n;
+    return r;
+}
+
+int vprintf(const char *fmt, va_list ap) {
+    char buf[1024];
+    int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+    console_write(buf, (size_t)(n < (int)sizeof(buf) ? n : (int)sizeof(buf) - 1));
+    return n;
+}
+
+int printf(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    int r = vprintf(fmt, ap);
+    va_end(ap);
+    return r;
+}
+
+int puts(const char *s) {
+    size_t n = strlen(s);
+    char *buf = malloc(n + 2);
+    if (!buf) return -1;
+    memcpy(buf, s, n);
+    buf[n] = '\n';
+    buf[n + 1] = '\0';
+    console_write(buf, n + 1);
+    free(buf);
+    return (int)n + 1;
+}
+
+int putchar(int c) {
+    char ch = (char)c;
+    console_write(&ch, 1);
+    return (unsigned char)ch;
+}
+
+int fflush(FILE *stream) {
+    (void)stream;
+    return 0;
+}
+
+void *memcpy(void *dst, const void *src, size_t n) {
+    unsigned char *d = (unsigned char *)dst;
+    const unsigned char *s = (const unsigned char *)src;
+    while (n--) *d++ = *s++;
+    return dst;
+}
+
+void *memset(void *dst, int c, size_t n) {
+    unsigned char *d = (unsigned char *)dst;
+    while (n--) *d++ = (unsigned char)c;
+    return dst;
+}
+
+void *memmove(void *dst, const void *src, size_t n) {
+    unsigned char *d = (unsigned char *)dst;
+    const unsigned char *s = (const unsigned char *)src;
+    if (d < s) {
+        while (n--) *d++ = *s++;
+    } else if (d > s) {
+        d += n;
+        s += n;
+        while (n--) *--d = *--s;
+    }
+    return dst;
+}
+
+int memcmp(const void *a, const void *b, size_t n) {
+    const unsigned char *x = (const unsigned char *)a;
+    const unsigned char *y = (const unsigned char *)b;
+    for (size_t i = 0; i < n; i++)
+        if (x[i] != y[i]) return (int)x[i] - (int)y[i];
+    return 0;
+}
+
+size_t strlen(const char *s) {
+    size_t n = 0;
+    while (s[n]) n++;
+    return n;
+}
+
+char *strcpy(char *dst, const char *src) {
+    char *d = dst;
+    while ((*d++ = *src++)) {}
+    return dst;
+}
+
+char *strncpy(char *dst, const char *src, size_t n) {
+    size_t i = 0;
+    for (; i < n && src[i]; i++) dst[i] = src[i];
+    for (; i < n; i++) dst[i] = '\0';
+    return dst;
+}
+
+char *strcat(char *dst, const char *src) {
+    char *d = dst + strlen(dst);
+    while ((*d++ = *src++)) {}
+    return dst;
+}
+
+char *strncat(char *dst, const char *src, size_t n) {
+    char *d = dst + strlen(dst);
+    size_t i = 0;
+    for (; i < n && src[i]; i++) d[i] = src[i];
+    d[i] = '\0';
+    return dst;
+}
+
+int strcmp(const char *a, const char *b) {
+    while (*a && *a == *b) {
+        a++;
+        b++;
+    }
+    return (int)(unsigned char)*a - (int)(unsigned char)*b;
+}
+
+int strncmp(const char *a, const char *b, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        if (a[i] != b[i]) return (int)(unsigned char)a[i] - (int)(unsigned char)b[i];
+        if (!a[i]) return 0;
+    }
+    return 0;
+}
+
+char *strchr(const char *s, int c) {
+    for (; *s; s++)
+        if (*s == (char)c) return (char *)s;
+    return (char)c == '\0' ? (char *)s : NULL;
+}
+
+char *strrchr(const char *s, int c) {
+    const char *last = NULL;
+    for (; *s; s++)
+        if (*s == (char)c) last = s;
+    if ((char)c == '\0') return (char *)s;
+    return (char *)last;
+}
+
+char *strstr(const char *hay, const char *needle) {
+    if (!*needle) return (char *)hay;
+    for (; *hay; hay++) {
+        const char *a = hay;
+        const char *b = needle;
+        while (*a && *b && *a == *b) {
+            a++;
+            b++;
+        }
+        if (!*b) return (char *)hay;
+    }
+    return NULL;
+}
+
+char *strdup(const char *s) {
+    size_t n = strlen(s) + 1;
+    char *p = malloc(n);
+    if (p) memcpy(p, s, n);
+    return p;
+}
+
+struct block {
+    size_t size;
+    int used;
+    struct block *next;
+    struct block *prev;
+};
+
+static struct block *heap_head;
+static const size_t heap_page = 4096;
+
+static void heap_add(struct block *b) {
+    b->prev = NULL;
+    b->next = heap_head;
+    if (heap_head) heap_head->prev = b;
+    heap_head = b;
+}
+
+static int heap_grow(size_t need) {
+    size_t bytes = need + sizeof(struct block) + 32;
+    bytes = (bytes + heap_page - 1) & ~(heap_page - 1);
+    if (bytes > (size_t)1 << 30) return 0;
+    uint8_t *mem = (uint8_t *)rmi_vm_map((uint64_t)bytes);
+    if (!mem) return 0;
+    struct block *b = (struct block *)mem;
+    b->size = bytes - sizeof(struct block);
+    b->used = 0;
+    heap_add(b);
+    return 1;
+}
+
+static void heap_split(struct block *b, size_t need) {
+    if (b->size >= need + sizeof(struct block) + 32) {
+        struct block *nb = (struct block *)((uint8_t *)b + sizeof(struct block) + need);
+        nb->size = b->size - need - sizeof(struct block);
+        nb->used = 0;
+        nb->prev = b;
+        nb->next = b->next;
+        if (b->next) b->next->prev = nb;
+        b->next = nb;
+        b->size = need;
+    }
+}
+
+void *malloc(size_t n) {
+    if (!n) n = 1;
+    size_t need = (n + 15) & ~(size_t)15;
+    for (struct block *b = heap_head; b; b = b->next) {
+        if (!b->used && b->size >= need) {
+            heap_split(b, need);
+            b->used = 1;
+            return (uint8_t *)b + sizeof(struct block);
+        }
+    }
+    if (!heap_grow(need)) return NULL;
+    for (struct block *b = heap_head; b; b = b->next) {
+        if (!b->used && b->size >= need) {
+            heap_split(b, need);
+            b->used = 1;
+            return (uint8_t *)b + sizeof(struct block);
+        }
+    }
+    return NULL;
+}
+
+void free(void *p) {
+    if (!p) return;
+    struct block *b = (struct block *)((uint8_t *)p - sizeof(struct block));
+    b->used = 0;
+    if (b->next && !b->next->used) {
+        b->size += sizeof(struct block) + b->next->size;
+        b->next = b->next->next;
+        if (b->next) b->next->prev = b;
+    }
+    if (b->prev && !b->prev->used) {
+        b->prev->size += sizeof(struct block) + b->size;
+        b->prev->next = b->next;
+        if (b->next) b->next->prev = b->prev;
+    }
+}
+
+void *calloc(size_t n, size_t size) {
+    size_t total = n * size;
+    void *p = malloc(total);
+    if (p) memset(p, 0, total);
+    return p;
+}
+
+void *realloc(void *p, size_t n) {
+    if (!p) return malloc(n);
+    if (!n) {
+        free(p);
+        return NULL;
+    }
+    struct block *b = (struct block *)((uint8_t *)p - sizeof(struct block));
+    if (b->size >= n) return p;
+    void *np = malloc(n);
+    if (!np) return NULL;
+    memcpy(np, p, b->size);
+    free(p);
+    return np;
+}
+
+void exit(int code) {
+    rmi_exit(code);
+}
+
+void abort(void) {
+    rmi_exit(134);
+    for (;;) {}
+}
+
+void _exit(int code) {
+    rmi_exit(code);
+}
+
+long strtol(const char *s, char **end, int base) {
+    while (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r') s++;
+    int neg = 0;
+    if (*s == '-' || *s == '+') neg = *s++ == '-';
+    if ((base == 0 || base == 16) && s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+        s += 2;
+        base = 16;
+    } else if (base == 0 && s[0] == '0') {
+        base = 8;
+    } else if (base == 0) {
+        base = 10;
+    }
+    unsigned long v = 0;
+    int any = 0;
+    for (; *s; s++) {
+        int d;
+        if (*s >= '0' && *s <= '9') d = *s - '0';
+        else if (*s >= 'a' && *s <= 'z') d = *s - 'a' + 10;
+        else if (*s >= 'A' && *s <= 'Z') d = *s - 'A' + 10;
+        else break;
+        if (d >= base) break;
+        v = v * (unsigned long)base + (unsigned long)d;
+        any = 1;
+    }
+    if (end) *end = (char *)(any ? s : (const char *)s);
+    return neg ? -(long)v : (long)v;
+}
+
+unsigned long strtoul(const char *s, char **end, int base) {
+    return (unsigned long)strtol(s, end, base);
+}
+
+int atoi(const char *s) {
+    return (int)strtol(s, NULL, 10);
+}
+
+int abs(int v) {
+    return v < 0 ? -v : v;
+}
+
+void qsort(void *base, size_t n, size_t size, int (*cmp)(const void *, const void *)) {
+    unsigned char *b = (unsigned char *)base;
+    unsigned char *tmp = (unsigned char *)malloc(size);
+    if (!tmp) return;
+    for (size_t i = 1; i < n; i++) {
+        size_t j = i;
+        while (j > 0 && cmp(b + (j - 1) * size, b + j * size) > 0) {
+            memcpy(tmp, b + (j - 1) * size, size);
+            memmove(b + (j - 1) * size, b + j * size, size);
+            memcpy(b + j * size, tmp, size);
+            j--;
+        }
+    }
+    free(tmp);
+}
+
+void perror(const char *s) {
+    if (s && *s) printf("%s: errno %d\n", s, errno);
+    else printf("errno %d\n", errno);
+}
+
+static long fs_call(const char *fn, const rmi_value_t *a, int n, int64_t *out) {
+    rmi_space_t sp = space_named(&sp_fs, "fs");
+    if (!sp) return -1;
+    rmi_value_t ret[1];
+    memset(ret, 0, sizeof(ret));
+    int nret = 0;
+    int r = rmi_call(sp, fn, a, n, ret, 1, &nret);
+    if (r != RMI_OK) {
+        errno = EIO;
+        return -1;
+    }
+    if (out) *out = nret > 0 ? ret[0].u.i : 0;
+    if (nret > 0) rmi_value_free(&ret[0]);
+    return 0;
+}
+
+int open(const char *path, int flags, ...) {
+    int mode = 0644;
+    if (flags & O_CREAT) {
+        va_list ap;
+        va_start(ap, flags);
+        mode = va_arg(ap, int);
+        va_end(ap);
+    }
+    rmi_value_t a[3];
+    memset(a, 0, sizeof(a));
+    a[0].type = RMI_STR;
+    a[0].u.s = path;
+    a[1].type = RMI_INT;
+    a[1].u.i = flags;
+    a[2].type = RMI_INT;
+    a[2].u.i = mode;
+    int64_t fd = -1;
+    if (fs_call("open", a, 3, &fd)) return -1;
+    return (int)fd;
+}
+
+int close(int fd) {
+    rmi_value_t a[1];
+    memset(a, 0, sizeof(a));
+    a[0].type = RMI_INT;
+    a[0].u.i = fd;
+    int64_t r = 0;
+    if (fs_call("close", a, 1, &r)) return -1;
+    return (int)r;
+}
+
+long read(int fd, void *buf, size_t n) {
+    rmi_space_t sp = space_named(&sp_fs, "fs");
+    if (!sp) return -1;
+    rmi_value_t a[2], ret[1];
+    memset(a, 0, sizeof(a));
+    memset(ret, 0, sizeof(ret));
+    a[0].type = RMI_INT;
+    a[0].u.i = fd;
+    a[1].type = RMI_INT;
+    a[1].u.i = (int64_t)n;
+    int nret = 0;
+    int r = rmi_call(sp, "read", a, 2, ret, 1, &nret);
+    if (r != RMI_OK) {
+        errno = EIO;
+        return -1;
+    }
+    long got = 0;
+    if (nret > 0 && ret[0].type == RMI_BYTES) {
+        got = (long)(ret[0].u.b.len < n ? ret[0].u.b.len : n);
+        if (got) memcpy(buf, ret[0].u.b.data, (size_t)got);
+    }
+    if (nret > 0) rmi_value_free(&ret[0]);
+    return got;
+}
+
+long write(int fd, const void *buf, size_t n) {
+    rmi_space_t sp = space_named(&sp_fs, "fs");
+    if (!sp) return -1;
+    rmi_value_t a[2], ret[1];
+    memset(a, 0, sizeof(a));
+    memset(ret, 0, sizeof(ret));
+    a[0].type = RMI_INT;
+    a[0].u.i = fd;
+    a[1].type = RMI_BYTES;
+    a[1].u.b.data = (const uint8_t *)buf;
+    a[1].u.b.len = (uint32_t)n;
+    int nret = 0;
+    int r = rmi_call(sp, "write", a, 2, ret, 1, &nret);
+    if (r != RMI_OK) {
+        errno = EIO;
+        return -1;
+    }
+    long done = nret > 0 ? (long)ret[0].u.i : 0;
+    if (nret > 0) rmi_value_free(&ret[0]);
+    return done;
+}
+
+long lseek(int fd, long off, int whence) {
+    rmi_value_t a[3];
+    memset(a, 0, sizeof(a));
+    a[0].type = RMI_INT;
+    a[0].u.i = fd;
+    a[1].type = RMI_INT;
+    a[1].u.i = off;
+    a[2].type = RMI_INT;
+    a[2].u.i = whence;
+    int64_t r = 0;
+    if (fs_call("lseek", a, 3, &r)) return -1;
+    return (long)r;
+}
+
+static int fs_path_call(const char *fn, const char *path) {
+    rmi_value_t a[1];
+    memset(a, 0, sizeof(a));
+    a[0].type = RMI_STR;
+    a[0].u.s = path;
+    int64_t r = 0;
+    if (fs_call(fn, a, 1, &r)) return -1;
+    return (int)r;
+}
+
+int unlink(const char *path) {
+    return fs_path_call("unlink", path);
+}
+
+int rmdir(const char *path) {
+    return fs_path_call("rmdir", path);
+}
+
+int mkdir(const char *path, unsigned int mode) {
+    (void)mode;
+    return fs_path_call("mkdir", path);
+}
+
+int rename(const char *from, const char *to) {
+    rmi_value_t a[2];
+    memset(a, 0, sizeof(a));
+    a[0].type = RMI_STR;
+    a[0].u.s = from;
+    a[1].type = RMI_STR;
+    a[1].u.s = to;
+    int64_t r = 0;
+    if (fs_call("rename", a, 2, &r)) return -1;
+    return (int)r;
+}
+
+int chdir(const char *path) {
+    return fs_path_call("chdir", path);
+}
+
+char *getcwd(char *buf, size_t cap) {
+    rmi_space_t sp = space_named(&sp_fs, "fs");
+    if (!sp) return NULL;
+    rmi_value_t ret[1];
+    memset(ret, 0, sizeof(ret));
+    int nret = 0;
+    if (rmi_call(sp, "getcwd", NULL, 0, ret, 1, &nret) != RMI_OK) return NULL;
+    const char *src = nret > 0 && ret[0].type == RMI_STR && ret[0].u.s ? ret[0].u.s : "/";
+    if (!buf) {
+        buf = malloc(strlen(src) + 1);
+        if (!buf) return NULL;
+        cap = strlen(src) + 1;
+    }
+    if (!cap) return NULL;
+    strncpy(buf, src, cap - 1);
+    buf[cap - 1] = '\0';
+    if (nret > 0) rmi_value_free(&ret[0]);
+    return buf;
+}
+
+unsigned int sleep(unsigned int seconds) {
+    sleep_ms((uint64_t)seconds * 1000u);
+    return 0;
+}
+
+uint64_t uptime_ms(void) {
+    rmi_space_t sp = space_named(&sp_time, "time");
+    if (!sp) return 0;
+    rmi_value_t v;
+    if (rmi_get(sp, "uptime_ms", &v) != RMI_OK) return 0;
+    uint64_t r = (uint64_t)v.u.i;
+    rmi_value_free(&v);
+    return r;
+}
+
+uint64_t monotonic_ns(void) {
+    rmi_space_t sp = space_named(&sp_time, "time");
+    if (!sp) return 0;
+    rmi_value_t v;
+    if (rmi_get(sp, "monotonic_ns", &v) != RMI_OK) return 0;
+    uint64_t r = (uint64_t)v.u.i;
+    rmi_value_free(&v);
+    return r;
+}
+
+uint64_t realtime_ns(void) {
+    rmi_space_t sp = space_named(&sp_time, "time");
+    if (!sp) return 0;
+    rmi_value_t v;
+    if (rmi_get(sp, "realtime_ns", &v) != RMI_OK) return 0;
+    uint64_t r = (uint64_t)v.u.i;
+    rmi_value_free(&v);
+    return r;
+}
+
+int sleep_ms(uint64_t ms) {
+    rmi_space_t sp = space_named(&sp_time, "time");
+    if (!sp) return -1;
+    rmi_value_t a[1], ret[1];
+    memset(a, 0, sizeof(a));
+    memset(ret, 0, sizeof(ret));
+    a[0].type = RMI_INT;
+    a[0].u.i = (int64_t)ms;
+    int nret = 0;
+    int r = rmi_call(sp, "sleep_ms", a, 1, ret, 1, &nret);
+    if (r == RMI_OK && nret > 0) rmi_value_free(&ret[0]);
+    return r;
+}
+
+int usleep(uint64_t us) {
+    return sleep_ms((us + 999) / 1000);
+}
+
+char *time_date(char *buf, unsigned int cap) {
+    rmi_space_t sp = space_named(&sp_time, "time");
+    if (!sp || !buf || !cap) return NULL;
+    rmi_value_t ret[1];
+    memset(ret, 0, sizeof(ret));
+    int nret = 0;
+    if (rmi_call(sp, "date", NULL, 0, ret, 1, &nret) != RMI_OK) return NULL;
+    const char *src = nret > 0 && ret[0].type == RMI_STR && ret[0].u.s ? ret[0].u.s : "";
+    strncpy(buf, src, cap - 1);
+    buf[cap - 1] = '\0';
+    if (nret > 0) rmi_value_free(&ret[0]);
+    return buf;
+}
+
+int getpid(void) {
+    rmi_space_t sp = space_named(&sp_proc, "process");
+    if (!sp) return -1;
+    rmi_value_t v;
+    if (rmi_get(sp, "pid", &v) != RMI_OK) return -1;
+    int pid = (int)v.u.i;
+    rmi_value_free(&v);
+    return pid;
+}
+
+void __assert_fail(const char *expr, const char *file, int line, const char *func) {
+    printf("assertion failed: %s (%s:%d, %s)\n", expr, file, line, func);
+    abort();
+}
+
+static FILE __rmi_stdin = { 0, 0, 0, 0 };
+static FILE __rmi_stdout = { 1, 0, 0, 0 };
+static FILE __rmi_stderr = { 2, 0, 0, 0 };
+
+FILE *stdin = &__rmi_stdin;
+FILE *stdout = &__rmi_stdout;
+FILE *stderr = &__rmi_stderr;
+
+FILE *fopen(const char *path, const char *mode) {
+    if (!path || !mode) return NULL;
+    int flags;
+    int base = mode[0];
+    int plus = 0;
+    for (const char *p = mode; *p; p++)
+        if (*p == '+') plus = 1;
+    if (base == 'r') flags = plus ? O_RDWR : O_RDONLY;
+    else if (base == 'w') flags = (plus ? O_RDWR : O_WRONLY) | O_CREAT | O_TRUNC;
+    else if (base == 'a') flags = (plus ? O_RDWR : O_WRONLY) | O_CREAT | O_APPEND;
+    else return NULL;
+    int fd = open(path, flags, 0644);
+    if (fd < 0) return NULL;
+    FILE *f = (FILE *)malloc(sizeof(FILE));
+    if (!f) {
+        close(fd);
+        return NULL;
+    }
+    f->fd = fd;
+    f->eof = 0;
+    f->err = 0;
+    f->mode = flags;
+    return f;
+}
+
+int fclose(FILE *f) {
+    if (!f) return -1;
+    int r = close(f->fd);
+    free(f);
+    return r;
+}
+
+size_t fread(void *ptr, size_t size, size_t n, FILE *f) {
+    if (!f || !ptr || !size) return 0;
+    size_t want = size * n;
+    long got = read(f->fd, ptr, want);
+    if (got < 0) {
+        f->err = 1;
+        return 0;
+    }
+    if ((size_t)got < want) f->eof = 1;
+    return (size_t)got / size;
+}
+
+size_t fwrite(const void *ptr, size_t size, size_t n, FILE *f) {
+    if (!f || !ptr || !size) return 0;
+    size_t total = size * n;
+    long done = write(f->fd, ptr, total);
+    if (done < 0) {
+        f->err = 1;
+        return 0;
+    }
+    return (size_t)done / size;
+}
+
+int fgets(char *s, int n, FILE *f) {
+    if (!f || !s || n <= 0) return 0;
+    int i = 0;
+    while (i + 1 < n) {
+        char ch;
+        long got = read(f->fd, &ch, 1);
+        if (got <= 0) {
+            if (i == 0) return 0;
+            f->eof = 1;
+            break;
+        }
+        s[i++] = ch;
+        if (ch == '\n') break;
+    }
+    s[i] = '\0';
+    return i;
+}
+
+int fputs(const char *s, FILE *f) {
+    if (!s || !f) return -1;
+    size_t len = strlen(s);
+    return write(f->fd, s, len) == (long)len ? 0 : -1;
+}
+
+int vfprintf(FILE *f, const char *fmt, va_list ap) {
+    char buf[1024];
+    int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+    if (f) write(f->fd, buf, (size_t)(n < (int)sizeof(buf) ? n : (int)sizeof(buf) - 1));
+    return n;
+}
+
+int fprintf(FILE *f, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    int r = vfprintf(f, fmt, ap);
+    va_end(ap);
+    return r;
+}
+
+int fseek(FILE *f, long off, int whence) {
+    if (!f) return -1;
+    f->eof = 0;
+    return lseek(f->fd, off, whence) < 0 ? -1 : 0;
+}
+
+long ftell(FILE *f) {
+    if (!f) return -1;
+    return lseek(f->fd, 0, SEEK_CUR);
+}
+
+int feof(FILE *f) {
+    return f ? f->eof : 0;
+}
+
+int ferror(FILE *f) {
+    return f ? f->err : 0;
+}
+
+int remove(const char *path) {
+    return unlink(path);
+}
+
+void setbuf(FILE *f, char *buf) {
+    (void)f;
+    (void)buf;
+}
+
+int setvbuf(FILE *f, char *buf, int mode, size_t size) {
+    (void)f;
+    (void)buf;
+    (void)mode;
+    (void)size;
+    return 0;
+}
+
+double strtod(const char *s, char **end) {
+    if (!s) return 0.0;
+    while (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r') s++;
+    int neg = 0;
+    if (*s == '-' || *s == '+') neg = *s++ == '-';
+    uint64_t mant = 0;
+    int digits = 0;
+    for (; *s >= '0' && *s <= '9'; s++) {
+        mant = mant * 10 + (uint64_t)(*s - '0');
+        digits++;
+    }
+    int frac_digits = 0;
+    if (*s == '.') {
+        s++;
+        for (; *s >= '0' && *s <= '9'; s++) {
+            mant = mant * 10 + (uint64_t)(*s - '0');
+            digits++;
+            frac_digits++;
+        }
+    }
+    int exp = 0;
+    int exp_neg = 0;
+    if (*s == 'e' || *s == 'E') {
+        s++;
+        if (*s == '-' || *s == '+') exp_neg = *s++ == '-';
+        for (; *s >= '0' && *s <= '9'; s++) exp = exp * 10 + (*s - '0');
+        if (exp_neg) exp = -exp;
+    }
+    if (end) *end = (char *)(digits ? s : (const char *)s);
+    double v = (double)mant;
+    int e = exp - frac_digits;
+    while (e > 0) {
+        v *= 10.0;
+        e--;
+    }
+    while (e < 0) {
+        v /= 10.0;
+        e++;
+    }
+    return neg ? -v : v;
+}
+
+double atof(const char *s) {
+    return strtod(s, NULL);
+}
+
+void *bsearch(const void *key, const void *base, size_t n, size_t size,
+              int (*cmp)(const void *, const void *)) {
+    if (!key || !base || !cmp) return NULL;
+    size_t lo = 0;
+    size_t hi = n;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        const void *item = (const uint8_t *)base + mid * size;
+        int r = cmp(key, item);
+        if (r == 0) return (void *)item;
+        if (r < 0) hi = mid;
+        else lo = mid + 1;
+    }
+    return NULL;
+}
+
+long labs(long v) {
+    return v < 0 ? -v : v;
+}
+
+div_t div(int num, int den) {
+    div_t r;
+    r.quot = den ? num / den : 0;
+    r.rem = den ? num % den : num;
+    return r;
+}
+
+ldiv_t ldiv(long num, long den) {
+    ldiv_t r;
+    r.quot = den ? num / den : 0;
+    r.rem = den ? num % den : num;
+    return r;
+}
+
+static unsigned int rand_state = 0x12345678u;
+
+int rand(void) {
+    rand_state ^= rand_state << 13;
+    rand_state ^= rand_state >> 17;
+    rand_state ^= rand_state << 5;
+    return (int)(rand_state & 0x7FFFFFFFu);
+}
+
+void srand(unsigned int seed) {
+    rand_state = seed ? seed : 0x12345678u;
+}
+
+char *getenv(const char *name) {
+    (void)name;
+    return NULL;
+}
+
+size_t strnlen(const char *s, size_t n) {
+    size_t i = 0;
+    while (i < n && s[i]) i++;
+    return i;
+}
+
+char *strtok(char *s, const char *delim) {
+    static char *next;
+    if (!s) s = next;
+    if (!s) return NULL;
+    while (*s && strchr(delim, *s)) s++;
+    if (!*s) {
+        next = s;
+        return NULL;
+    }
+    char *start = s;
+    while (*s && !strchr(delim, *s)) s++;
+    if (*s) *s++ = '\0';
+    next = s;
+    return start;
+}
+
+size_t strspn(const char *s, const char *accept) {
+    size_t n = 0;
+    while (s[n] && strchr(accept, s[n])) n++;
+    return n;
+}
+
+size_t strcspn(const char *s, const char *reject) {
+    size_t n = 0;
+    while (s[n] && !strchr(reject, s[n])) n++;
+    return n;
+}
+
+char *strpbrk(const char *s, const char *accept) {
+    while (*s) {
+        if (strchr(accept, *s)) return (char *)s;
+        s++;
+    }
+    return NULL;
+}
+
+void *memchr(const void *s, int c, size_t n) {
+    const unsigned char *p = (const unsigned char *)s;
+    for (size_t i = 0; i < n; i++)
+        if (p[i] == (unsigned char)c) return (void *)(p + i);
+    return NULL;
+}
+
+void *memrchr(const void *s, int c, size_t n) {
+    const unsigned char *p = (const unsigned char *)s;
+    for (size_t i = n; i > 0; i--)
+        if (p[i - 1] == (unsigned char)c) return (void *)(p + i - 1);
+    return NULL;
+}
+
+int strcasecmp(const char *a, const char *b) {
+    while (*a && *b) {
+        int ca = tolower((unsigned char)*a++);
+        int cb = tolower((unsigned char)*b++);
+        if (ca != cb) return ca - cb;
+    }
+    return (int)(unsigned char)*a - (int)(unsigned char)*b;
+}
+
+int strncasecmp(const char *a, const char *b, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        int ca = tolower((unsigned char)a[i]);
+        int cb = tolower((unsigned char)b[i]);
+        if (ca != cb) return ca - cb;
+        if (!a[i]) return 0;
+    }
+    return 0;
+}
+
+char *strerror(int err) {
+    switch (err) {
+        case 0: return "success";
+        case EPERM: return "operation not permitted";
+        case ENOENT: return "no such file or directory";
+        case EIO: return "input/output error";
+        case EBADF: return "bad file descriptor";
+        case EAGAIN: return "resource temporarily unavailable";
+        case ENOMEM: return "out of memory";
+        case EACCES: return "permission denied";
+        case EBUSY: return "resource busy";
+        case EEXIST: return "file exists";
+        case ENOTDIR: return "not a directory";
+        case EISDIR: return "is a directory";
+        case EINVAL: return "invalid argument";
+        case ENOSPC: return "no space left";
+        case EPIPE: return "broken pipe";
+        case ERANGE: return "result out of range";
+        case ENOSYS: return "function not implemented";
+        case ENOTEMPTY: return "directory not empty";
+        default: return "unknown error";
+    }
+}
+
+static time_t realtime_seconds(void) {
+    return (time_t)(realtime_ns() / 1000000000ULL);
+}
+
+time_t time(time_t *out) {
+    time_t t = realtime_seconds();
+    if (out) *out = t;
+    return t;
+}
+
+clock_t clock(void) {
+    return (clock_t)(realtime_ns() / 1000ULL);
+}
+
+double difftime(time_t end, time_t start) {
+    return (double)(end - start);
+}
+
+static void civil_from_days(int64_t z, int *y, unsigned *m, unsigned *d) {
+    z += 719468;
+    int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+    unsigned doe = (unsigned)(z - era * 146097);
+    unsigned yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    int64_t yy = (int64_t)yoe + era * 400;
+    unsigned doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    unsigned mp = (5 * doy + 2) / 153;
+    unsigned dd = doy - (153 * mp + 2) / 5 + 1;
+    unsigned mm = mp < 10 ? mp + 3 : mp - 9;
+    *y = (int)(yy + (mm <= 2));
+    *m = mm;
+    *d = dd;
+}
+
+static int days_from_civil(int y, unsigned m, unsigned d) {
+    y -= m <= 2;
+    int64_t era = (y >= 0 ? y : y - 399) / 400;
+    unsigned yoe = (unsigned)(y - era * 400);
+    unsigned doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return (int)(era * 146097 + (int64_t)doe - 719468);
+}
+
+static struct tm tm_buf;
+
+struct tm *gmtime(const time_t *t) {
+    if (!t) return NULL;
+    int64_t days = *t / 86400;
+    int64_t secs = *t % 86400;
+    if (secs < 0) {
+        secs += 86400;
+        days--;
+    }
+    int y;
+    unsigned m, d;
+    civil_from_days(days, &y, &m, &d);
+    tm_buf.tm_year = y - 1900;
+    tm_buf.tm_mon = (int)m - 1;
+    tm_buf.tm_mday = (int)d;
+    tm_buf.tm_hour = (int)(secs / 3600);
+    tm_buf.tm_min = (int)((secs % 3600) / 60);
+    tm_buf.tm_sec = (int)(secs % 60);
+    tm_buf.tm_wday = (int)((days % 7 + 11) % 7);
+    int yday = days - days_from_civil(y, 1, 1);
+    tm_buf.tm_yday = yday;
+    tm_buf.tm_isdst = 0;
+    return &tm_buf;
+}
+
+struct tm *localtime(const time_t *t) {
+    return gmtime(t);
+}
+
+static const char *wkday[] = { "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday" };
+static const char *month_name[] = { "January", "February", "March", "April", "May", "June", "July", "August",
+                                    "September", "October", "November", "December" };
+
+size_t strftime(char *buf, size_t cap, const char *fmt, const struct tm *tm) {
+    if (!buf || !cap || !fmt || !tm) return 0;
+    size_t o = 0;
+    for (const char *p = fmt; *p; p++) {
+        if (*p != '%') {
+            if (o + 1 < cap) buf[o] = *p;
+            o++;
+            continue;
+        }
+        p++;
+        int w = 0;
+        char tmp[64];
+        switch (*p) {
+            case 'Y': w = snprintf(tmp, sizeof(tmp), "%04d", tm->tm_year + 1900); break;
+            case 'y': w = snprintf(tmp, sizeof(tmp), "%02d", (tm->tm_year + 1900) % 100); break;
+            case 'm': w = snprintf(tmp, sizeof(tmp), "%02d", tm->tm_mon + 1); break;
+            case 'd': w = snprintf(tmp, sizeof(tmp), "%02d", tm->tm_mday); break;
+            case 'H': w = snprintf(tmp, sizeof(tmp), "%02d", tm->tm_hour); break;
+            case 'M': w = snprintf(tmp, sizeof(tmp), "%02d", tm->tm_min); break;
+            case 'S': w = snprintf(tmp, sizeof(tmp), "%02d", tm->tm_sec); break;
+            case 'j': w = snprintf(tmp, sizeof(tmp), "%03d", tm->tm_yday + 1); break;
+            case 'a': w = snprintf(tmp, sizeof(tmp), "%.3s", wkday[tm->tm_wday]); break;
+            case 'A': w = snprintf(tmp, sizeof(tmp), "%s", wkday[tm->tm_wday]); break;
+            case 'b': w = snprintf(tmp, sizeof(tmp), "%.3s", month_name[tm->tm_mon]); break;
+            case 'B': w = snprintf(tmp, sizeof(tmp), "%s", month_name[tm->tm_mon]); break;
+            case 'p': w = snprintf(tmp, sizeof(tmp), "%s", tm->tm_hour < 12 ? "AM" : "PM"); break;
+            case 'Z': w = snprintf(tmp, sizeof(tmp), "UTC"); break;
+            case '%': tmp[0] = '%'; tmp[1] = '\0'; w = 1; break;
+            default: tmp[0] = '%'; tmp[1] = *p; tmp[2] = '\0'; w = 2; break;
+        }
+        for (int i = 0; i < w; i++) {
+            if (o + 1 < cap) buf[o] = tmp[i];
+            o++;
+        }
+    }
+    buf[o < cap ? o : cap - 1] = '\0';
+    return o;
+}
+
+int access(const char *path, int mode) {
+    if (!path) return -1;
+    rmi_space_t sp = space_named(&sp_fs, "fs");
+    if (!sp) return -1;
+    rmi_value_t a[1], out[1];
+    memset(a, 0, sizeof(a));
+    memset(out, 0, sizeof(out));
+    a[0].type = RMI_STR;
+    a[0].u.s = path;
+    int nret = 0;
+    if (rmi_call(sp, "stat", a, 1, out, 1, &nret) != RMI_OK) return -1;
+    if (nret <= 0 || out[0].type != RMI_STR) return -1;
+    unsigned long st_mode = 0;
+    const char *p = strstr(out[0].u.s, "mode=");
+    if (p) st_mode = strtoul(p + 5, NULL, 8);
+    rmi_value_free(&out[0]);
+    if (mode == F_OK) return 0;
+    if ((mode & R_OK) && !(st_mode & 0444)) return -1;
+    if ((mode & W_OK) && !(st_mode & 0222)) return -1;
+    if ((mode & X_OK) && !(st_mode & 0111)) return -1;
+    return 0;
+}
+
+int isatty(int fd) {
+    return fd >= 0 && fd <= 2 ? 1 : 0;
+}
+
+int ftruncate(int fd, long len) {
+    rmi_space_t sp = space_named(&sp_fs, "fs");
+    if (!sp) return -1;
+    rmi_value_t a[2], out[1];
+    memset(a, 0, sizeof(a));
+    memset(out, 0, sizeof(out));
+    a[0].type = RMI_INT;
+    a[0].u.i = fd;
+    a[1].type = RMI_INT;
+    a[1].u.i = len;
+    int nret = 0;
+    int r = rmi_call(sp, "ftruncate", a, 2, out, 1, &nret);
+    if (nret > 0) rmi_value_free(&out[0]);
+    return r == RMI_OK ? 0 : -1;
+}

@@ -17,6 +17,11 @@
 #define PROC_PATH_MAX 256
 #define PROC_MAX_ARGS 64
 
+enum proc_abi {
+    PROC_ABI_LINUX = 0,
+    PROC_ABI_RMI = 1,
+};
+
 #define USER_STACK_TOP 0x00007FFFFFFFE000ULL
 #define USER_STACK_SIZE (8ULL * 1024 * 1024)
 #define USER_MMAP_TOP 0x00007F0000000000ULL
@@ -97,12 +102,18 @@ struct process {
     int exec_error;
 
     uint64_t start_ms;
+
+    uint8_t abi;
+    uint8_t abi_warned;
 };
 
 struct process *proc_current(void);
 
 int proc_spawn(const char *path, int argc, const char *const *argv, int envc, const char *const *envp,
                struct process **out);
+int proc_spawn_abi(const char *path, int argc, const char *const *argv, int envc, const char *const *envp, int abi,
+                   struct process **out);
+struct process *proc_find_pid(int pid);
 int proc_wait(struct process *p, int *status);
 void proc_put(struct process *p);
 

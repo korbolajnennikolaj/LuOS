@@ -19,9 +19,7 @@ extern "C" {
 #endif
 
 #define RMI_DOORBELL_NR_LONG 0x4C554F53L /* "LUOS" */
-#define RMI_EXIT_NR 60                   /* Linux-style exit(2) */
 
-/* Minimal syscall wrapper: nr in rax, up to three arguments. */
 static inline long rmi_syscall3(long nr, long a1, long a2, long a3) {
     long ret;
     __asm__ volatile("syscall"
@@ -31,22 +29,59 @@ static inline long rmi_syscall3(long nr, long a1, long a2, long a3) {
     return ret;
 }
 
-/* Runs one doorbell exchange; returns m->status (RMI_OK or a negative
- * RMI_ERR_*). The kernel fills m->aux[], m->buf_len and m->status and
- * copies the payload back into (void *)m->buf. */
 static inline int rmi_doorbell(struct rmi_msg *m) {
     m->ver = RMI_MSG_VERSION;
     return (int)rmi_syscall3(RMI_DOORBELL_NR_LONG, (long)m, 0, 0);
 }
 
-static inline void rmi_exit(int code) {
-    for (;;) rmi_syscall3(RMI_EXIT_NR, code, 0, 0);
+static inline void rmi_msg_init(struct rmi_msg *m, uint32_t op) {
+    m->op = op;
+    m->ver = RMI_MSG_VERSION;
+    m->space = 0;
+    m->buf = 0;
+    m->buf_len = 0;
+    m->buf_cap = 0;
+    m->status = 0;
+    m->timeout_ms = 0;
+    for (int i = 0; i < RMI_PROTO_NAME_MAX; i++) m->name[i] = 0;
+    for (int i = 0; i < RMI_PROTO_PATH_MAX; i++) m->path[i] = 0;
+    for (int i = 0; i < 4; i++) m->aux[i] = 0;
 }
 
-/* Current task / process helpers built on the same ABI as the kernel
- * side: a servant that only serves does not need them. */
+static inline void __attribute__((noreturn)) rmi_exit(int code) {
+    struct rmi_msg m;
+    rmi_msg_init(&m, RMI_OP_EXIT);
+    m.aux[0] = (uint64_t)code;
+    for (;;) rmi_doorbell(&m);
+}
+
 static inline void rmi_yield(void) {
-    rmi_syscall3(24 /* sched_yield */, 0, 0, 0);
+    struct rmi_msg m;
+    rmi_msg_init(&m, RMI_OP_YIELD);
+    rmi_doorbell(&m);
+}
+
+static inline void rmi_sleep_ms(uint32_t ms) {
+    struct rmi_msg m;
+    rmi_msg_init(&m, RMI_OP_SLEEP);
+    m.aux[0] = ms;
+    rmi_doorbell(&m);
+}
+
+static inline void *rmi_vm_map(uint64_t len) {
+    struct rmi_msg m;
+    rmi_msg_init(&m, RMI_OP_VM_MAP);
+    m.aux[0] = len;
+    if (rmi_doorbell(&m) != RMI_OK) return (void *)0;
+    return (void *)(uintptr_t)m.aux[0];
+}
+
+static inline int rmi_vm_unmap(void *addr, uint64_t len) {
+    struct rmi_msg m;
+    rmi_msg_init(&m, RMI_OP_VM_UNMAP);
+    m.aux[0] = (uint64_t)(uintptr_t)addr;
+    m.aux[1] = len;
+    return rmi_doorbell(&m);
 }
 
 #ifdef __cplusplus

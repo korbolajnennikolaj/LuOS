@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 korbolajnennikolaj
 
-//! Root RMI library for Rust servants on LuOS (RMI 1.0 / LuOS 0.11.4).
+//! Root RMI library for Rust servants on LuOS (RMI 1.0 / LuOS 0.11.7).
 //!
 //! The library is `no_std` and allocation free. A servant is a static
 //! ELF that the kernel starts in ring 3 (argv = [path, space name]) and
@@ -21,10 +21,27 @@
 
 #![no_std]
 
+extern crate alloc;
+
+pub mod audio;
+pub mod console;
+pub mod fs;
+pub mod gpu;
+pub mod input;
+pub mod io;
+pub mod logger;
+pub mod mem;
+pub mod pci;
+pub mod process;
+pub mod scheduler;
+pub mod service;
+pub mod storage;
+pub mod time;
+pub mod usb;
+
 use core::arch::asm;
 
 pub const DOORBELL_NR: u64 = 0x4C55_4F53;
-pub const EXIT_NR: u64 = 60;
 pub const MSG_VERSION: u32 = 1;
 pub const MSG_BUF_MAX: usize = 64 * 1024;
 pub const NAME_MAX: usize = 64;
@@ -48,19 +65,45 @@ pub const OP_PUBLISH: u32 = 20;
 pub const OP_SUBSCRIBE: u32 = 21;
 pub const OP_UNSUBSCRIBE: u32 = 22;
 pub const OP_POLL_EVENT: u32 = 23;
+pub const OP_VM_MAP: u32 = 29;
+pub const OP_VM_UNMAP: u32 = 30;
+pub const OP_EXIT: u32 = 31;
+pub const OP_SLEEP: u32 = 32;
+pub const OP_YIELD: u32 = 33;
 
 pub const OK: i32 = 0;
 pub const ERR_INVAL: i32 = -1;
+pub const ERR_NOMEM: i32 = -2;
 pub const ERR_NOENT: i32 = -3;
+pub const ERR_EXIST: i32 = -4;
+pub const ERR_ACCESS: i32 = -5;
+pub const ERR_NOIMPL: i32 = -6;
+pub const ERR_BUSY: i32 = -7;
+pub const ERR_IO: i32 = -8;
 pub const ERR_TOOBIG: i32 = -9;
 pub const ERR_TIMEOUT: i32 = -10;
+pub const ERR_NOTLOADED: i32 = -12;
 pub const ERR_PROTO: i32 = -13;
+pub const ERR_NOSPACE: i32 = -14;
+pub const ERR_PERM: i32 = -15;
+pub const ERR_INTR: i32 = -16;
+pub const ERR_NOSYS: i32 = -17;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
     Named = 1,
     Global = 2,
     File = 3,
+}
+
+pub(crate) fn space_cache(cache: &core::sync::atomic::AtomicU64, name: &str) -> Result<Space, i32> {
+    let v = cache.load(core::sync::atomic::Ordering::Acquire);
+    if v != 0 {
+        return Ok(Space(v));
+    }
+    let sp = Space::import(Kind::Named, name)?;
+    cache.store(sp.0, core::sync::atomic::Ordering::Release);
+    Ok(sp)
 }
 
 /// A typed value; `Str`/`Bytes` borrow their data from the caller (to
@@ -569,18 +612,11 @@ pub fn version() -> Result<u64, i32> {
     Ok(m.aux[0])
 }
 
-/// Leaves the servant through the exit syscall.
+/// Leaves the servant through the RMI doorbell.
 pub fn exit(code: i32) -> ! {
+    let mut m = Msg::new(OP_EXIT);
+    m.aux[0] = code as u32 as u64;
     loop {
-        unsafe {
-            asm!(
-                "syscall",
-                in("rax") EXIT_NR,
-                in("rdi") code as u64,
-                lateout("rcx") _,
-                lateout("r11") _,
-                options(nostack)
-            );
-        }
+        m.ring();
     }
 }

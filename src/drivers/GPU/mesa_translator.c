@@ -912,7 +912,7 @@ static void mesa_host_task(void *arg) {
     mesa_host_gen = mesa_prime_gen;
     mesa_host_card = mesa_prime_resolved;
     mesa_boot_nrets = 0;
-    int pid = proc_spawn(MESA_HOST_BIN, 1, argv, e, env, &p);
+    int pid = proc_spawn_abi(MESA_HOST_BIN, 1, argv, e, env, PROC_ABI_LINUX, &p);
     if (pid < 0) {
         LOG_WARNING("mesa: host spawn failed (%d) - GL/Vulkan batches queue up", pid);
         mesa_failed_v = true;

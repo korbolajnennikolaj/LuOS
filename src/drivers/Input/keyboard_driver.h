@@ -144,4 +144,7 @@ typedef struct keyboard_driver {
 struct keyboard_driver *return_keyboard_driver(void);
 struct driver *return_meta_keyboard_driver(void);
 
+typedef void (*keyboard_event_listener_t)(const struct key_event *ev);
+void keyboard_add_listener(keyboard_event_listener_t fn);
+
 #endif

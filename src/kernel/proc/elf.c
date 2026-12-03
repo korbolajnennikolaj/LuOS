@@ -219,6 +219,10 @@ int elf_exec(struct process *p, const char *path, int argc, const char *const *a
     }
     r = elf_read_headers(f, img);
     if (r) goto out;
+    if (p->abi == PROC_ABI_RMI && img->interp[0]) {
+        r = -LX_ENOEXEC;
+        goto out;
+    }
 
     uint64_t base = 0;
     if (img->eh.e_type == ET_DYN) {

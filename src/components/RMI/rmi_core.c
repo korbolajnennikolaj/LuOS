@@ -1036,6 +1036,9 @@ void rmi_init(void) {
         g->default_access = RMI_ACCESS_PUBLIC_RW;
         if (rmi_space_add(g) != RMI_OK) rmi_space_release(g);
     }
+    rmi_space_usb_init();
+    rmi_space_audio_init();
+    rmi_space_keyboard_init();
     LOG_INFO("rmi: %s ready, %d named space(s), global space reserved", rmi_version(), count);
 }
 

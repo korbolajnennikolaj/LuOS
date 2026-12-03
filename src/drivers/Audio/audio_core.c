@@ -68,6 +68,21 @@ static volatile int audio_default_playback = -1;
 static volatile int audio_default_capture = -1;
 static volatile uint8_t audio_default_pinned = 0;
 
+#define AUDIO_MAX_LISTENERS 4
+static audio_device_listener_t audio_device_listeners[AUDIO_MAX_LISTENERS];
+static uint8_t audio_device_listener_count;
+
+void audio_add_device_listener(audio_device_listener_t fn) {
+    if (!fn || audio_device_listener_count >= AUDIO_MAX_LISTENERS) return;
+    for (uint8_t i = 0; i < audio_device_listener_count; i++)
+        if (audio_device_listeners[i] == fn) return;
+    audio_device_listeners[audio_device_listener_count++] = fn;
+}
+
+static void audio_notify_devices(int added, struct audio_device *dev) {
+    for (uint8_t i = 0; i < audio_device_listener_count; i++) audio_device_listeners[i](added, dev);
+}
+
 static volatile uint32_t audio_route_mask = 0;
 static volatile uint8_t audio_route_manual = 0;
 static volatile uint8_t audio_route_live = 0;
@@ -728,6 +743,7 @@ int audio_core_add_device(struct audio_device *dev) {
              dev->has_direction[AUDIO_DIR_PLAYBACK] ? " playback" : "",
              dev->has_direction[AUDIO_DIR_CAPTURE] ? " capture" : "",
              make_default ? " (default)" : "");
+    audio_notify_devices(1, dev);
     return slot;
 }
 
@@ -786,6 +802,7 @@ void audio_core_remove_device(struct audio_device *dev) {
     LOG_INFO("audio%d: \"%s\" removed%s%s", slot, dev->name, was_routed ? ", dropped from route" : "",
              was_default ? ", default device changed" : "");
     if (was_default && new_default >= 0) LOG_INFO("audio%d is now the default device", new_default);
+    audio_notify_devices(0, dev);
 }
 
 int audio_core_register_backend(const struct audio_backend *backend) {

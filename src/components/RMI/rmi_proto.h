@@ -45,6 +45,11 @@ enum rmi_op {
     RMI_OP_CHECK = 26,
     RMI_OP_MAP = 27,
     RMI_OP_BUFFER_PTR = 28,
+    RMI_OP_VM_MAP = 29,
+    RMI_OP_VM_UNMAP = 30,
+    RMI_OP_EXIT = 31,
+    RMI_OP_SLEEP = 32,
+    RMI_OP_YIELD = 33,
     RMI_OP__MAX
 };
 

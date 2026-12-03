@@ -227,29 +227,47 @@ scripts/          # linker script and build helpers
 | Core kernel idea | Implement the main userspace with an RMI connector |
 | OHCI hardware testing | Buy a real OHCI device and test the driver against real hardware, not just emulation |
 
-## RMI — Runtime Machine Interface (0.11.4)
+## RMI — Runtime Machine Interface (0.11.7)
 
 `src/components/RMI` holds RMI, LuOS' bridge between executables of different kinds — Lua and MicroPython
-scripts, C/C++ and Rust servants running in ring 3, and the kernel itself — and the primary way those
-worlds talk to the kernel. Instead of a classic calling-convention ABI, programs share *spaces*: named
-collections of typed variables, functions and events, each with an explicit access role (owner/private
-vs. public read/write).
+scripts, C/C++ and Rust servants running in ring 3, and the kernel itself — and the only way user programs
+talk to the kernel. Instead of a classic calling-convention ABI, programs share *spaces*: named collections
+of typed variables, functions and events, each with an explicit access role (owner/private vs. public
+read/write).
 
-* `RMI_NAMED` spaces (`kernel`, `memory`, `power`, ...) are compiled into the kernel and loaded by it at boot.
+* `RMI_NAMED` spaces are compiled into the kernel and loaded by it at boot.
 * `RMI_GLOBAL` spaces are named reservations created on demand (`scratch`, `audio.bus`).
 * `RMI_FILE` spaces are described by a `.rmi` text file anywhere on a mounted filesystem. The kernel never
   loads them by itself: `rmi import /path/to/x.rmi` does, and the servant behind the space (a Lua or
   MicroPython script, or a static ELF built from C/C++/Rust) is started in ring 3 the first time something
   in the space is triggered.
 
-Every language in the kernel describes itself in `.rmi` and consumes `.rmi` through its root library:
-`src/lua/luos_rmi.c` (Lua), `micropython/ports/luos/modrmi.c` (MicroPython), `userspace/rmi/libc`
-(C/C++, ring 3) and `userspace/rmi/rust` (Rust). Shared memory buffers, asynchronous calls and event
-subscriptions are part of every binding. The Linux ABI stays reserved for the GPU stack; RMI uses its own
-doorbell syscall (`0x4C554F53`, "LUOS" in hex).
+Named spaces in 0.11.7: `kernel`, `memory`, `power`, `time`, `console`, `display`, `fs`, `storage`, `pci`,
+`usb`, `audio`, `gpu`, `keyboard`, `mouse`, `process`, `logger`, `scheduler`, `service`. Every space is
+read-only by default; functions that change state carry `public_rw`, and raw kernel-only operations stay
+`private`. File descriptors, process handles and audio routes are owned by the calling process and checked
+on every call.
 
-Shell: `rmi`, `rmi list`, `rmi import <file.rmi>`, `rmi call <space> <fn> [args]`, `rmi selftest`.
-Example: `examples/rmi/rootfs/rmi/audio_server` (Lua server + C volume servant). Full description:
+The `gpu` space exposes the Mesa command layer: `client_open`, `call_gl` (`call_opengl_func`), `call_gl_int`, `call_vk` (`call_vulkan_func`),
+`call_vk_raw` (`call_vulkan_func_raw`), `batch_begin`/`batch_gl`/`batch_vk`/`batch_flush`/`batch_result`, plus `gl_commands`,
+`vk_commands`, `gl_sig`, `vk_sig` and `api_info`. GL and Vulkan arguments travel as typed records in
+`args:bytes` (`int`, `float`, `double`, input bytes, output size, NULL); a Vulkan payload can also be
+passed raw with its pointer map. The C and Rust libraries wrap this into typed helpers.
+
+Every language consumes `.rmi` through its root library: `src/lua/luos_rmi.c` (Lua),
+`micropython/ports/luos/modrmi.c` (MicroPython), `userspace/rmi/libc` (C/C++, ring 3, a freestanding libc
+with `math`, `ctype`, `stdio`, `stdlib`, `string`, `time` and `unistd`) and `userspace/rmi/rust` (Rust,
+`no_std` + `alloc` with `console`, `fs`, `io`, `process`, `time`, `input`, `gpu`, `audio`, `usb`, `storage`,
+`pci`, `logger`, `scheduler` and `service` modules). Shared memory buffers, asynchronous calls and event
+subscriptions are part of every binding.
+
+The Linux syscall ABI is reserved for the Mesa/GPU stack. Every other ring-3 program is spawned with the RMI
+ABI: its only syscall is the RMI doorbell (`0x4C554F53`, "LUOS" in hex); Linux syscall numbers return
+`ENOSYS`. RMI binaries are static ELF files without a `PT_INTERP`; `rmi exec PATH [ARGS...]` runs one, and a
+`.rmi` manifest starts one through `@binary`.
+
+Shell: `rmi`, `rmi list`, `rmi info <space>`, `rmi import <file.rmi>`, `rmi call <space> <fn> [args]`,
+`rmi exec <binary> [args...]`, `rmi selftest`.
 
 ## License
 

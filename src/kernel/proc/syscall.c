@@ -596,6 +596,16 @@ void syscall_handler(struct registers *regs, void *fx) {
         regs->rax = (uint64_t)-LX_ENOSYS;
         return;
     }
+    struct process *p = (struct process *)t->proc;
+    if (p->abi == PROC_ABI_RMI && regs->rax != RMI_DOORBELL_NR) {
+        if (!p->abi_warned) {
+            p->abi_warned = 1;
+            LOG_WARNING("pid %d (%s): Linux syscall %llu denied, RMI only", p->pid, p->name,
+                        (unsigned long long)regs->rax);
+        }
+        regs->rax = (uint64_t)-LX_ENOSYS;
+        return;
+    }
     uint64_t nr = regs->rax, a0 = regs->rdi, a1 = regs->rsi, a2 = regs->rdx;
     long rv = syscall_dispatch(regs);
     regs->rax = (uint64_t)rv;

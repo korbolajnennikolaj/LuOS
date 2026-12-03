@@ -175,8 +175,23 @@ static char *kstrdup_n(const char *s) {
     return d;
 }
 
-int proc_spawn(const char *path, int argc, const char *const *argv, int envc, const char *const *envp,
-               struct process **out) {
+struct process *proc_find_pid(int pid) {
+    if (pid <= 0) return NULL;
+    uint64_t f = spin_lock_irqsave(&proc_table_lock);
+    struct process *found = NULL;
+    for (int i = 0; i < PROC_TABLE_MAX; i++) {
+        struct process *p = proc_table[i];
+        if (p && p->pid == pid && !p->done) {
+            found = p;
+            break;
+        }
+    }
+    spin_unlock_irqrestore(&proc_table_lock, f);
+    return found;
+}
+
+int proc_spawn_abi(const char *path, int argc, const char *const *argv, int envc, const char *const *envp, int abi,
+                   struct process **out) {
     if (out) *out = NULL;
     if (!path || !path[0]) return -LX_ENOENT;
     if (argc > PROC_MAX_ARGS || envc > PROC_MAX_ARGS) return -LX_E2BIG;
@@ -184,6 +199,7 @@ int proc_spawn(const char *path, int argc, const char *const *argv, int envc, co
     struct process *p = kmalloc(sizeof(*p));
     if (!p) return -LX_ENOMEM;
     memset(p, 0, sizeof(*p));
+    p->abi = abi == PROC_ABI_LINUX ? PROC_ABI_LINUX : PROC_ABI_RMI;
     if (mm_init(&p->mm) != 0) {
         kfree(p);
         return -LX_ENOMEM;
@@ -238,7 +254,8 @@ int proc_spawn(const char *path, int argc, const char *const *argv, int envc, co
 
     p->threads = 1;
     p->refs = 2;
-    p->ppid = 0;
+    struct process *parent = proc_current();
+    p->ppid = parent ? parent->pid : 0;
     proc_table_add(p);
 
     struct task *t = task_create_user(p->name, user_main, c, PRIO_DEFAULT, p, p->mm.pml4, USER_KSTACK_SIZE, 1);
@@ -265,6 +282,11 @@ int proc_spawn(const char *path, int argc, const char *const *argv, int envc, co
     if (out) *out = p;
     else proc_put(p);
     return p->pid;
+}
+
+int proc_spawn(const char *path, int argc, const char *const *argv, int envc, const char *const *envp,
+               struct process **out) {
+    return proc_spawn_abi(path, argc, argv, envc, envp, PROC_ABI_RMI, out);
 }
 
 int proc_wait(struct process *p, int *status) {

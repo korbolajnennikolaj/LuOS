@@ -18,6 +18,10 @@
 
 #include <stddef.h>
 
+#ifdef RMI_HAVE_LIBC
+#include <string.h>
+#endif
+
 #ifndef RMI_HAVE_LIBC
 void *memcpy(void *dst, const void *src, size_t n) {
     unsigned char *d = (unsigned char *)dst;

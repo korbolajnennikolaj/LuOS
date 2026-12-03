@@ -213,7 +213,17 @@ vbios-dump:
 vbios-list:
 	@python3 userspace/sysroot/vbios.py list $(VBIOS_DIR)
 
-$(INITFS_DEFAULT): userspace/sysroot/mkinitfs.py userspace/sysroot/vbios.py userspace/sysroot/firmware.list userspace/mesa/mesa_host.c $(VBIOS_FILES)
+RMI_LIBC = userspace/rmi/libc/librmi.a
+RMI_HELLO = examples/rmi/rootfs/hello
+
+$(RMI_LIBC):
+	@$(MAKE) -C userspace/rmi/libc
+
+$(RMI_HELLO): userspace/rmi/examples/hello.c $(RMI_LIBC)
+	@$(MAKE) -C userspace/rmi/examples hello
+	@cp userspace/rmi/examples/hello $@
+
+$(INITFS_DEFAULT): userspace/sysroot/mkinitfs.py userspace/sysroot/vbios.py userspace/sysroot/firmware.list userspace/mesa/mesa_host.c $(VBIOS_FILES) $(RMI_HELLO)
 	@mkdir -p $(dir $@)
 	@echo "[FS]  Built-in filesystem ($(INITFS_PROFILE), firmware: $(or $(INITFS_FW_TAG),none)) from Ubuntu packages -> $@"
 	@echo "[FS]  Firmware groups are packed into one compressed /lib/firmware.zip in the image, read on the fly"

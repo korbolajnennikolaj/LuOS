@@ -4,6 +4,7 @@
 #include "rmi_internal.h"
 #include "components/Interruptions/isr.h"
 #include "components/Memory/heap.h"
+#include "components/Memory/pmm.h"
 #include "kernel/proc/linux_abi.h"
 #include "kernel/proc/process.h"
 #include "kernel/scheduler/scheduler.h"
@@ -394,6 +395,48 @@ static int handle(struct process *p, struct rmi_msg *m, uint8_t *buf) {
 
         case RMI_OP_BUFFER_PTR:
             r = RMI_ERR_PERM;
+            break;
+
+        case RMI_OP_VM_MAP: {
+            uint64_t len = m->aux[0];
+            if (!len || (len & (PAGE_SIZE - 1)) || len > (1ULL << 30)) {
+                r = RMI_ERR_INVAL;
+                break;
+            }
+            uint64_t addr = 0;
+            int mr = mm_map(&p->mm, 0, len, LX_PROT_READ | LX_PROT_WRITE,
+                            LX_MAP_PRIVATE | LX_MAP_ANONYMOUS, NULL, 0, 0, &addr);
+            if (mr) {
+                r = RMI_ERR_NOMEM;
+                break;
+            }
+            m->aux[0] = addr;
+            break;
+        }
+
+        case RMI_OP_VM_UNMAP: {
+            uint64_t addr = m->aux[0];
+            uint64_t len = m->aux[1];
+            if (!addr || addr >= USER_LIMIT || !len || (addr & (PAGE_SIZE - 1)) || (len & (PAGE_SIZE - 1)) ||
+                addr + len > USER_LIMIT) {
+                r = RMI_ERR_INVAL;
+                break;
+            }
+            int mr = mm_unmap(&p->mm, addr, len);
+            if (mr) r = RMI_ERR_INVAL;
+            break;
+        }
+
+        case RMI_OP_EXIT:
+            proc_exit_group((int)(m->aux[0] & 0xFF));
+            break;
+
+        case RMI_OP_SLEEP:
+            scheduler_sleep_ms(m->aux[0]);
+            break;
+
+        case RMI_OP_YIELD:
+            scheduler_yield();
             break;
 
         default:

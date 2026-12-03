@@ -340,4 +340,7 @@ uint64_t audio_uptime_ms(void);
 
 int audio_generate_tone(int dev_idx, uint32_t freq_hz, uint32_t duration_ms, uint8_t amplitude);
 
+typedef void (*audio_device_listener_t)(int added, struct audio_device *dev);
+void audio_add_device_listener(audio_device_listener_t fn);
+
 #endif

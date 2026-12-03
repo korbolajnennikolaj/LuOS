@@ -192,10 +192,10 @@ static const struct rmi_sym_def kernel_syms[] = {
     RMI_FUNC_DEF("uptime_ms", RMI_ACCESS_PUBLIC_READ, kfn_uptime_ms, NULL, "() -> int"),
     RMI_FUNC_DEF("cpu_vendor", RMI_ACCESS_PUBLIC_READ, kfn_cpu_vendor, NULL, "() -> str"),
     RMI_FUNC_DEF("time", RMI_ACCESS_PUBLIC_READ, kfn_time, NULL, "() -> str"),
-    RMI_FUNC_DEF("print", RMI_ACCESS_PUBLIC_READ, kfn_print, NULL, "(...)"),
-    RMI_FUNC_DEF("log", RMI_ACCESS_PUBLIC_READ, kfn_log, NULL, "(...)"),
-    RMI_FUNC_DEF("sleep", RMI_ACCESS_PUBLIC_READ, kfn_sleep, NULL, "(ms:int)"),
-    RMI_FUNC_DEF("yield", RMI_ACCESS_PUBLIC_READ, kfn_yield, NULL, "()"),
+    RMI_FUNC_DEF("print", RMI_ACCESS_PUBLIC_RW, kfn_print, NULL, "(...)"),
+    RMI_FUNC_DEF("log", RMI_ACCESS_PUBLIC_RW, kfn_log, NULL, "(...)"),
+    RMI_FUNC_DEF("sleep", RMI_ACCESS_PUBLIC_RW, kfn_sleep, NULL, "(ms:int)"),
+    RMI_FUNC_DEF("yield", RMI_ACCESS_PUBLIC_RW, kfn_yield, NULL, "()"),
     RMI_SYM_LAST,
 };
 

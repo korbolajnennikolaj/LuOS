@@ -142,7 +142,7 @@ int rmi_servant_start(struct rmi_space *sp) {
     f = spin_lock_irqsave(&rmi_lock);
     spawning_space = sp;
     spin_unlock_irqrestore(&rmi_lock, f);
-    int r = proc_spawn(sp->impl, 2, argv, 0, NULL, &p);
+    int r = proc_spawn_abi(sp->impl, 2, argv, 0, NULL, PROC_ABI_RMI, &p);
     if (r < 0) {
         f = spin_lock_irqsave(&rmi_lock);
         spawning_space = NULL;

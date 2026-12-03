@@ -62,6 +62,17 @@ static struct keyboard_driver vkbd;
 
 static enum KEYBOARD_TYPE last_key_source = PS2_KEYBOARD;
 
+#define VKBD_MAX_LISTENERS 4
+static keyboard_event_listener_t vkbd_listeners[VKBD_MAX_LISTENERS];
+static uint8_t vkbd_listener_count;
+
+void keyboard_add_listener(keyboard_event_listener_t fn) {
+    if (!fn || vkbd_listener_count >= VKBD_MAX_LISTENERS) return;
+    for (uint8_t i = 0; i < vkbd_listener_count; i++)
+        if (vkbd_listeners[i] == fn) return;
+    vkbd_listeners[vkbd_listener_count++] = fn;
+}
+
 #define FOR_EACH_BACKEND(idx) \
     for (uint8_t idx = 0; idx < vkbd.backend_count; idx++)
 
@@ -363,6 +374,8 @@ static bool vkbd_get_key_event(struct key_event *out) {
         out->shift = st ? st->is_shift_pressed : false;
         out->alt = st ? st->is_alt_pressed : false;
     }
+
+    for (uint8_t i = 0; i < vkbd_listener_count; i++) vkbd_listeners[i](out);
 
     return true;
 }

@@ -270,7 +270,7 @@ void help_row(uint32_t color, const char *left, const char *right);
 void help_section(const char *title);
 
 void shell_proc_help(void) {
-    help_section("User programs (Linux x86-64 ELF, built-in Mesa)");
+    help_section("User programs (RMI x86-64 ELF, built-in Mesa)");
     help_row(LIMINE_COLOR_AMBER, "exec [VAR=V] PROG [ARGS] - run, wait", "procs - running processes");
     help_row(LIMINE_COLOR_AMBER, "setenv VAR=V / unsetenv VAR - env", "env - environment for exec");
     help_row(LIMINE_COLOR_AMBER, "strace on|off - log every syscall", "linux-devs - Linux drivers, /dev");

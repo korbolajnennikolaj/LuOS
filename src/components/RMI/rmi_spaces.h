@@ -50,6 +50,9 @@ _Static_assert(sizeof(struct rmi_space_def) % _Alignof(struct rmi_space_def) == 
 #define RMI_BUF_DEF(nm, acc, size_text) { nm, RMI_SYM_VAR, RMI_BYTES, NULL, acc, NULL, NULL, size_text, RMI_SYM_SHARED }
 
 void rmi_init(void);
+void rmi_space_usb_init(void);
+void rmi_space_audio_init(void);
+void rmi_space_keyboard_init(void);
 
 #ifdef __cplusplus
 }

@@ -75,7 +75,6 @@ extern void luos_lua_test(lua_State *L);
 #include "kernel/console.h"
 
 #include "mp_luos.h"
-#include "mp_kernel.h"
 
 static lua_State *g_lua = (void*)0;
 static int g_mpy_ready = 0;
@@ -174,269 +173,8 @@ static void draw_system_info(struct limine_video_driver* video, struct rtc_drive
 }
 
 static struct limine_video_driver* g_bind_video = (void*)0;
-static struct rtc_driver* g_bind_rtc = (void*)0;
 static struct pit_driver* g_bind_pit = (void*)0;
 static struct tsc_driver* g_bind_tsc = (void*)0;
-
-static int lua_kernel_print(lua_State *L) {
-    const char *text = luaL_checkstring(L, 1);
-    if (g_bind_video) {
-        g_bind_video->printf(text, LIMINE_COLOR_WHITE);
-        g_bind_video->printf("\n", LIMINE_COLOR_WHITE);
-    } else {
-        printf("%s\n", text);
-    }
-    return 0;
-}
-
-static int lua_kernel_print_color(lua_State *L) {
-    const char *text = luaL_checkstring(L, 1);
-    lua_Integer r = luaL_checkinteger(L, 2);
-    lua_Integer g = luaL_checkinteger(L, 3);
-    lua_Integer b = luaL_checkinteger(L, 4);
-
-    uint32_t color = 0xFF000000u
-                   | ((uint32_t)(r & 0xFF) << 16)
-                   | ((uint32_t)(g & 0xFF) << 8)
-                   | ((uint32_t)(b & 0xFF));
-
-    if (g_bind_video) {
-        g_bind_video->printf(text, color);
-        g_bind_video->printf("\n", color);
-    } else {
-        printf("%s\n", text);
-    }
-    return 0;
-}
-
-static int lua_kernel_clear(lua_State *L) {
-    (void)L;
-    if (g_bind_video) {
-        g_bind_video->clear(LIMINE_COLOR_BLACK);
-    }
-    return 0;
-}
-
-static int lua_kernel_help(lua_State *L) {
-    (void)L;
-
-    if (!g_bind_video) {
-        printf("kernel.* API — LuOS Kernel Lua bindings\n");
-        return 0;
-    }
-
-    uint32_t c_head = 0xFF55FFFF;
-    uint32_t c_name = 0xFF55FF55;
-    uint32_t c_sep = 0xFFAAAAAA;
-    uint32_t c_desc = 0xFFFFFFFF;
-    uint32_t c_line = 0xFF5555FF;
-
-    g_bind_video->printf("\n", 0);
-    g_bind_video->printf("================================================\n", c_line);
-    g_bind_video->printf("   kernel.*  —  LuOS Lua API  (" KERNEL_VERSION ")\n", c_head);
-    g_bind_video->printf("================================================\n", c_line);
-
-#define KHELP(sig, desc) \
-    g_bind_video->printf("  kernel.", c_sep); \
-    g_bind_video->printf(sig, c_name); \
-    g_bind_video->printf(desc, c_desc);
-
-    g_bind_video->printf("\n [Output]\n", c_head);
-    KHELP("print(text)", "         print text in white\n");
-    KHELP("print_color(text,r,g,b)", " print with RGB(0-255) color\n");
-    KHELP("clear()", "              clear screen to black\n");
-    KHELP("fastfetch()", "           show system info panel\n");
-    KHELP("help()", "               show this help\n");
-
-    g_bind_video->printf("\n [System]\n", c_head);
-    KHELP("version()", "            kernel version string\n");
-    KHELP("get_cpu_vendor()", "     CPU vendor string via CPUID\n");
-    KHELP("has_apic()", "           true/false — APIC present\n");
-    KHELP("has_sse()", "            true/false — SSE present\n");
-    KHELP("has_avx()", "            true/false — AVX present\n");
-
-    g_bind_video->printf("\n [Time]\n", c_head);
-    KHELP("get_time()", "         {hours,minutes,seconds} RTC\n");
-    KHELP("get_tsc_ms()", "       uptime milliseconds via TSC\n");
-    KHELP("sleep_ms(n)", "         sleep n ms (TSC/PIT fallback)\n");
-
-    g_bind_video->printf("\n [Memory]\n", c_head);
-    KHELP("get_ram_mb()", "       {total_mb, free_mb, used_mb}\n");
-    KHELP("get_heap_stats()", "   {total, used, free} in bytes\n");
-    KHELP("kmalloc_test(size)", "   alloc+free size bytes, return addr\n");
-
-#undef KHELP
-
-    g_bind_video->printf("\n================================================\n", c_line);
-    g_bind_video->printf(" Example: kernel.version()  kernel.get_time()\n", c_sep);
-    g_bind_video->printf(" In REPL: lua>  kernel.help()\n", c_sep);
-    g_bind_video->printf("================================================\n\n", c_line);
-
-    return 0;
-}
-
-static int lua_kernel_get_time(lua_State *L) {
-    if (!g_bind_rtc) {
-        lua_pushnil(L);
-        lua_pushstring(L, "RTC driver not available");
-        return 2;
-    }
-    struct system_time *t = g_bind_rtc->get_rtc_time();
-
-    lua_createtable(L, 0, 3);
-
-    lua_pushinteger(L, (lua_Integer)t->hours);
-    lua_setfield(L, -2, "hours");
-
-    lua_pushinteger(L, (lua_Integer)t->minutes);
-    lua_setfield(L, -2, "minutes");
-
-    lua_pushinteger(L, (lua_Integer)t->seconds);
-    lua_setfield(L, -2, "seconds");
-
-    return 1;
-}
-
-static int lua_kernel_get_cpu_vendor(lua_State *L) {
-    char vendor[13];
-    cpuid_get_vendor(vendor);
-    vendor[12] = '\0';
-    lua_pushstring(L, vendor);
-    return 1;
-}
-
-static int lua_kernel_get_ram_mb(lua_State *L) {
-    uint64_t free_pages = pmm_free_page_count();
-    uint64_t used_pages = pmm_used_pages();
-    uint64_t total_pages = free_pages + used_pages;
-
-    lua_Integer total_mb = (lua_Integer)(total_pages / 256);
-    lua_Integer free_mb = (lua_Integer)(free_pages / 256);
-    lua_Integer used_mb = (lua_Integer)(used_pages / 256);
-
-    lua_createtable(L, 0, 3);
-
-    lua_pushinteger(L, total_mb);
-    lua_setfield(L, -2, "total_mb");
-
-    lua_pushinteger(L, free_mb);
-    lua_setfield(L, -2, "free_mb");
-
-    lua_pushinteger(L, used_mb);
-    lua_setfield(L, -2, "used_mb");
-
-    return 1;
-}
-
-static int lua_kernel_sleep_ms(lua_State *L) {
-    lua_Integer ms = luaL_checkinteger(L, 1);
-    if (ms <= 0) return 0;
-
-    if (g_bind_tsc) {
-        g_bind_tsc->sleep_tsc_ms((unsigned int)ms);
-    } else if (g_bind_pit) {
-        g_bind_pit->sleep_pit_ms((unsigned int)ms);
-    }
-    return 0;
-}
-
-static int lua_kernel_get_heap_stats(lua_State *L) {
-    uint64_t total = heap_get_total();
-    uint64_t used = heap_get_used();
-    uint64_t free = (total > used) ? (total - used) : 0;
-
-    lua_createtable(L, 0, 3);
-
-    lua_pushinteger(L, (lua_Integer)total);
-    lua_setfield(L, -2, "total");
-
-    lua_pushinteger(L, (lua_Integer)used);
-    lua_setfield(L, -2, "used");
-
-    lua_pushinteger(L, (lua_Integer)free);
-    lua_setfield(L, -2, "free");
-
-    return 1;
-}
-
-static int lua_kernel_kmalloc_test(lua_State *L) {
-    lua_Integer size = luaL_checkinteger(L, 1);
-    if (size <= 0 || size > 64 * 1024 * 1024) {
-        lua_pushinteger(L, 0);
-        return 1;
-    }
-
-    void *ptr = kmalloc((size_t)size);
-    if (!ptr) {
-        lua_pushinteger(L, 0);
-        return 1;
-    }
-
-    kfree(ptr);
-    lua_pushinteger(L, (lua_Integer)(uintptr_t)ptr);
-    return 1;
-}
-
-static int lua_kernel_get_tsc_ms(lua_State *L) {
-    if (!g_bind_tsc) {
-        lua_pushinteger(L, 0);
-        return 1;
-    }
-    uint64_t ms = g_bind_tsc->get_tsc_uptime_ms();
-    lua_pushinteger(L, (lua_Integer)ms);
-    return 1;
-}
-
-static int lua_kernel_has_apic(lua_State *L) {
-    lua_pushboolean(L, cpuid_has_apic());
-    return 1;
-}
-
-static int lua_kernel_has_sse(lua_State *L) {
-    struct cpuid_result info = cpuid_get_processor_info();
-    lua_pushboolean(L, (info.edx & CPUID_FEATURE_SSE) != 0);
-    return 1;
-}
-
-static int lua_kernel_has_avx(lua_State *L) {
-    struct cpuid_result info = cpuid_get_processor_info();
-    lua_pushboolean(L, (info.ecx & CPUID_FEATURE_AVX) != 0);
-    return 1;
-}
-
-static int lua_kernel_version(lua_State *L) {
-    lua_pushstring(L, "LuOS Kernel " KERNEL_VERSION " (" LUA_VERSION " " KERNEL_COMPILATION_DATE " " KERNEL_COMPILER ")");
-    return 1;
-}
-
-static int lua_kernel_input(lua_State *L) {
-    const char *prompt = luaL_optstring(L, 1, "");
-    char line[512];
-
-    int n = luos_console_readline(prompt, line, sizeof(line));
-    if (n < 0) {
-        lua_pushnil(L);
-        return 1;
-    }
-    lua_pushlstring(L, line, (size_t)n);
-    return 1;
-}
-
-static int lua_kernel_getkey(lua_State *L) {
-    int c = luos_console_getkey();
-    if (c < 0) {
-        lua_pushnil(L);
-        return 1;
-    }
-    char ch = (char)c;
-    lua_pushlstring(L, &ch, 1);
-    return 1;
-}
-
-static int lua_kernel_has_key(lua_State *L) {
-    lua_pushboolean(L, luos_console_has_key());
-    return 1;
-}
 
 static void cmd_mouse_test(struct limine_video_driver *video, struct mouse_driver *mouse, struct tsc_driver *tsc)
 {
@@ -564,41 +302,10 @@ static void cmd_mouse_test(struct limine_video_driver *video, struct mouse_drive
 
 static void cmd_fastfetch(struct limine_video_driver* video);
 
-static int lua_kernel_fastfetch(lua_State *L) {
-    (void)L;
-    cmd_fastfetch(g_bind_video);
-    return 0;
-}
-
-static const luaL_Reg kernel_lib[] = {
-    { "print", lua_kernel_print },
-    { "print_color", lua_kernel_print_color },
-    { "clear", lua_kernel_clear },
-    { "help", lua_kernel_help },
-    { "get_time", lua_kernel_get_time },
-    { "get_cpu_vendor", lua_kernel_get_cpu_vendor },
-    { "get_ram_mb", lua_kernel_get_ram_mb },
-    { "sleep_ms", lua_kernel_sleep_ms },
-    { "get_heap_stats", lua_kernel_get_heap_stats },
-    { "kmalloc_test", lua_kernel_kmalloc_test },
-    { "get_tsc_ms", lua_kernel_get_tsc_ms },
-    { "has_apic", lua_kernel_has_apic },
-    { "has_sse", lua_kernel_has_sse },
-    { "has_avx", lua_kernel_has_avx },
-    { "version", lua_kernel_version },
-    { "fastfetch", lua_kernel_fastfetch },
-    { "input", lua_kernel_input },
-    { "getkey", lua_kernel_getkey },
-    { "has_key", lua_kernel_has_key },
-    { NULL, NULL }
-};
-
-
 #define HELP_COL1 44
 
 void help_row(uint32_t color, const char *left, const char *right);
 void help_section(const char *title);
-void luos_register_gpu_libs(lua_State *L);
 #include "lua/luos_rmi.h"
 int shell_rmi_command(const char *cmd);
 
@@ -668,9 +375,9 @@ static void help_grp_gpu(void) {
 static void help_grp_script(void) {
     help_section("Lua / Python (gl.* vk.* gpu.* registered)");
     help_row(LIMINE_COLOR_CYAN, "lua - Lua REPL", "lua-run CODE - run one line");
-    help_row(LIMINE_COLOR_CYAN, "lua-file F - run a .lua file", "lua-test / lua-kernel-test");
+    help_row(LIMINE_COLOR_CYAN, "lua-file F - run a .lua file", "lua-test / rmi selftest");
     help_row(LIMINE_COLOR_LIGHT_MAGENTA, "python (py) - MicroPython REPL", "python-run CODE - run one line");
-    help_row(LIMINE_COLOR_LIGHT_MAGENTA, "python-file F - run a .py file", "python-test / python-kernel-test");
+    help_row(LIMINE_COLOR_LIGHT_MAGENTA, "python-file F - run a .py file", "python-test / rmi selftest");
     help_row(LIMINE_COLOR_CYAN, "run FILE - run .lua or .py by ext", "lua-io-test - io.read() test");
 }
 
@@ -762,140 +469,6 @@ static void cmd_help(const char *arg) {
         }
     }
     printf_color(LIMINE_COLOR_LIGHT_RED, "help: unknown group '%s' (type 'help' for the list)\n", arg);
-}
-
-static void luos_register_kernel_lib(lua_State *L) {
-    lua_newtable(L);
-
-    const luaL_Reg *p = kernel_lib;
-    for (; p->name != (void*)0; p++) {
-        lua_pushcfunction(L, p->func);
-        lua_setfield(L, -2, p->name);
-    }
-
-    lua_setglobal(L, "kernel");
-}
-
-static void cmd_lua_kernel_bindings_test(struct limine_video_driver* video) {
-    if (!g_lua) {
-        video->printf("Lua not initialized!\n", LIMINE_COLOR_LIGHT_RED);
-        return;
-    }
-
-    printf_color(LIMINE_COLOR_LIGHT_BLUE, "============================================\n");
-    printf_color(LIMINE_COLOR_CYAN, "   kernel.* Bindings Test Suite\n");
-    printf_color(LIMINE_COLOR_LIGHT_BLUE, "============================================\n\n");
-
-    printf_color(LIMINE_COLOR_AMBER, "[1] kernel.version():\n");
-    luos_lua_dostring(g_lua, "print('  ' .. kernel.version())");
-
-    printf_color(LIMINE_COLOR_AMBER, "[2] kernel.get_cpu_vendor():\n");
-    luos_lua_dostring(g_lua, "print('  CPU: ' .. kernel.get_cpu_vendor())");
-
-    printf_color(LIMINE_COLOR_AMBER, "[3] kernel.get_time():\n");
-    luos_lua_dostring(g_lua,
-        "local t = kernel.get_time()\n"
-        "print(string.format('  Time: %02d:%02d:%02d', t.hours, t.minutes, t.seconds))"
-    );
-
-    printf_color(LIMINE_COLOR_AMBER, "[4] kernel.get_ram_mb():\n");
-    luos_lua_dostring(g_lua,
-        "local r = kernel.get_ram_mb()\n"
-        "print('  Total: ' .. r.total_mb .. ' MB')\n"
-        "print('  Free:  ' .. r.free_mb  .. ' MB')\n"
-        "print('  Used:  ' .. r.used_mb  .. ' MB')"
-    );
-
-    printf_color(LIMINE_COLOR_AMBER, "[5] kernel.get_heap_stats():\n");
-    luos_lua_dostring(g_lua,
-        "local h = kernel.get_heap_stats()\n"
-        "print('  Heap total: ' .. h.total .. ' bytes')\n"
-        "print('  Heap used:  ' .. h.used  .. ' bytes')\n"
-        "print('  Heap free:  ' .. h.free  .. ' bytes')"
-    );
-
-    printf_color(LIMINE_COLOR_AMBER, "[6] kernel.get_tsc_ms():\n");
-    luos_lua_dostring(g_lua,
-        "local ms = kernel.get_tsc_ms()\n"
-        "print('  Uptime: ' .. ms .. ' ms')"
-    );
-
-    printf_color(LIMINE_COLOR_AMBER, "[7] CPU feature flags:\n");
-    luos_lua_dostring(g_lua,
-        "print('  APIC: ' .. tostring(kernel.has_apic()))\n"
-        "print('  SSE:  ' .. tostring(kernel.has_sse()))\n"
-        "print('  AVX:  ' .. tostring(kernel.has_avx()))"
-    );
-
-    printf_color(LIMINE_COLOR_AMBER, "[8] kernel.kmalloc_test(256):\n");
-    luos_lua_dostring(g_lua,
-        "local addr = kernel.kmalloc_test(256)\n"
-        "if addr ~= 0 then\n"
-        "  print('  [PASS] allocated at 0x' .. string.format('%X', addr))\n"
-        "else\n"
-        "  print('  [FAIL] kmalloc returned 0')\n"
-        "end"
-    );
-
-    printf_color(LIMINE_COLOR_AMBER, "[9] kernel.print / kernel.print_color:\n");
-    luos_lua_dostring(g_lua, "kernel.print('  Hello from kernel.print!')");
-    luos_lua_dostring(g_lua, "kernel.print_color('  Colored text (green)!', 0, 255, 0)");
-    luos_lua_dostring(g_lua, "kernel.print_color('  Colored text (cyan)!',  0, 255, 255)");
-
-    printf_color(LIMINE_COLOR_AMBER, "[10] kernel.sleep_ms(100) [TSC]:\n");
-    luos_lua_dostring(g_lua,
-        "local t0 = kernel.get_tsc_ms()\n"
-        "kernel.sleep_ms(100)\n"
-        "local t1 = kernel.get_tsc_ms()\n"
-        "local delta = t1 - t0\n"
-        "print('  Slept ~' .. delta .. ' ms (expected ~100)')\n"
-        "if delta >= 80 and delta <= 200 then\n"
-        "  print('  [PASS]')\n"
-        "else\n"
-        "  print('  [WARN] delta out of expected range')\n"
-        "end"
-    );
-
-    printf_color(LIMINE_COLOR_AMBER, "[11] kernel.fastfetch():\n");
-    luos_lua_dostring(g_lua, "kernel.fastfetch()");
-
-    printf_color(LIMINE_COLOR_AMBER, "[12] kernel.help():\n");
-    luos_lua_dostring(g_lua, "kernel.help()");
-
-    printf_color(LIMINE_COLOR_AMBER, "[13] kernel.clear():\n");
-    luos_lua_dostring(g_lua,
-        "kernel.sleep_ms(400)\n"
-        "kernel.clear()\n"
-        "kernel.print_color('  Screen cleared by kernel.clear()!', 0, 255, 128)\n"
-        "kernel.print('  Restoring in 1 second...')\n"
-        "kernel.sleep_ms(1000)"
-    );
-    video->clear(LIMINE_COLOR_BLACK);
-    draw_header(video);
-
-    printf_color(LIMINE_COLOR_AMBER, "[14] Complex Lua script using kernel API:\n");
-    luos_lua_dostring(g_lua,
-        "local function fib(n)\n"
-        "  if n < 2 then return n end\n"
-        "  return fib(n-1) + fib(n-2)\n"
-        "end\n"
-        "local t0 = kernel.get_tsc_ms()\n"
-        "local result = fib(25)\n"
-        "local t1 = kernel.get_tsc_ms()\n"
-        "local ram  = kernel.get_ram_mb()\n"
-        "local time = kernel.get_time()\n"
-        "kernel.print_color('  === Kernel API Report ===', 0, 200, 255)\n"
-        "print('  fib(25) = ' .. result)\n"
-        "print('  Computed in: ' .. (t1 - t0) .. ' ms')\n"
-        "print('  Free RAM:    ' .. ram.free_mb .. ' MB')\n"
-        "print(string.format('  Kernel time: %02d:%02d:%02d',\n"
-        "      time.hours, time.minutes, time.seconds))\n"
-        "kernel.print_color('  CPU: ' .. kernel.get_cpu_vendor(), 255, 200, 0)"
-    );
-
-    printf_color(LIMINE_COLOR_LIGHT_BLUE, "\n============================================\n");
-    printf_color(LIMINE_COLOR_LIGHT_GREEN, "  kernel.* binding tests complete!\n");
-    printf_color(LIMINE_COLOR_LIGHT_BLUE, "============================================\n\n");
 }
 
 static void cmd_lua_test(struct limine_video_driver* video) {
@@ -1364,56 +937,6 @@ static void cmd_python_test(struct limine_video_driver* video) {
 
     printf_color(LIMINE_COLOR_LIGHT_BLUE, "============================================\n");
     printf_color(LIMINE_COLOR_LIGHT_GREEN, "     Test suite complete.\n");
-    printf_color(LIMINE_COLOR_LIGHT_BLUE, "============================================\n\n");
-}
-
-static void cmd_python_kernel_bindings_test(struct limine_video_driver* video) {
-    if (!g_mpy_ready) {
-        video->printf("MicroPython not initialized!\n", LIMINE_COLOR_LIGHT_RED);
-        return;
-    }
-
-    printf_color(LIMINE_COLOR_LIGHT_BLUE, "============================================\n");
-    printf_color(LIMINE_COLOR_CYAN,       "   kernel.* Bindings Test Suite (Python)\n");
-    printf_color(LIMINE_COLOR_LIGHT_BLUE, "============================================\n\n");
-
-    printf_color(LIMINE_COLOR_AMBER, "[1] kernel.version():\n");
-    mp_luos_exec_str("import kernel; print(' ', kernel.version())\n");
-
-    printf_color(LIMINE_COLOR_AMBER, "[2] kernel.get_cpu_vendor():\n");
-    mp_luos_exec_str("import kernel; print('  CPU:', kernel.get_cpu_vendor())\n");
-
-    printf_color(LIMINE_COLOR_AMBER, "[3] kernel.get_time():\n");
-    mp_luos_exec_str("import kernel; t = kernel.get_time(); print('  Time: {:02d}:{:02d}:{:02d}'.format(t['hours'], t['minutes'], t['seconds']))\n");
-
-    printf_color(LIMINE_COLOR_AMBER, "[4] kernel.get_ram_mb():\n");
-    mp_luos_exec_str("import kernel; r = kernel.get_ram_mb(); print('  Total:', r['total_mb'], 'MB'); print('  Free: ', r['free_mb'],  'MB'); print('  Used: ', r['used_mb'],  'MB')\n");
-
-    printf_color(LIMINE_COLOR_AMBER, "[5] kernel.get_heap_stats():\n");
-    mp_luos_exec_str("import kernel; h = kernel.get_heap_stats(); print('  Heap total:', h['total'], 'bytes'); print('  Heap used: ', h['used'],  'bytes'); print('  Heap free: ', h['free'],  'bytes')\n");
-
-    printf_color(LIMINE_COLOR_AMBER, "[6] kernel.get_tsc_ms():\n");
-    mp_luos_exec_str("import kernel; ms = kernel.get_tsc_ms(); print('  Uptime:', ms, 'ms')\n");
-
-    printf_color(LIMINE_COLOR_AMBER, "[7] CPU feature flags:\n");
-    mp_luos_exec_str("import kernel; print('  APIC:', kernel.has_apic()); print('  SSE: ', kernel.has_sse()); print('  AVX: ', kernel.has_avx())\n");
-
-    printf_color(LIMINE_COLOR_AMBER, "[8] kernel.kmalloc_test(256):\n");
-    mp_luos_exec_str("import kernel; addr = kernel.kmalloc_test(256)\nif addr != 0:\n    print('  [PASS] allocated at 0x{:X}'.format(addr))\nelse:\n    print('  [FAIL] kmalloc returned 0')\n");
-
-    printf_color(LIMINE_COLOR_AMBER, "[9] kernel.print / kernel.print_color:\n");
-    mp_luos_exec_str("import kernel; kernel.print('  Hello from kernel.print!')\n");
-    mp_luos_exec_str("import kernel; kernel.print_color('  Colored text (green)!', 0, 255, 0)\n");
-    mp_luos_exec_str("import kernel; kernel.print_color('  Colored text (cyan)!',  0, 255, 255)\n");
-
-    printf_color(LIMINE_COLOR_AMBER, "[10] kernel.sleep_ms(100) [TSC]:\n");
-    mp_luos_exec_str("import kernel\nt0 = kernel.get_tsc_ms()\nkernel.sleep_ms(100)\nt1 = kernel.get_tsc_ms()\ndelta = t1 - t0\nprint('  Slept ~', delta, 'ms (expected ~100)')\nif 80 <= delta <= 200:\n    print('  [PASS]')\nelse:\n    print('  [WARN] delta out of expected range')\n");
-
-    printf_color(LIMINE_COLOR_AMBER, "[11] kernel.help():\n");
-    mp_luos_exec_str("import kernel; kernel.help()\n");
-
-    printf_color(LIMINE_COLOR_LIGHT_BLUE, "============================================\n");
-    printf_color(LIMINE_COLOR_LIGHT_GREEN, "     kernel.* bindings test complete.\n");
     printf_color(LIMINE_COLOR_LIGHT_BLUE, "============================================\n\n");
 }
 
@@ -3241,17 +2764,11 @@ static void shell_entry(void *arg) {
     struct mouse_driver* mouse = get_self_driver(MOUSE_DRIVER, VIRTUAL_MOUSE);
 
     g_bind_video = video;
-    g_bind_rtc = rtc;
     g_bind_pit = pit;
     g_bind_tsc = tsc;
-    mp_kernel_bind(video, rtc, pit, tsc);
     mesa_start_async();
 
-    if (g_lua) {
-        luos_register_kernel_lib(g_lua);
-        luos_register_gpu_libs(g_lua);
-        luos_register_rmi_lib(g_lua);
-    }
+    if (g_lua) luos_register_rmi_lib(g_lua);
 
     session_start_tsc = tsc ? tsc->get_tsc_ms() : 0;
 
@@ -3400,7 +2917,6 @@ static void shell_entry(void *arg) {
         else if (str_cmp(cmd_buffer, "hpet") == 0) { cmd_hpet(video); }
 
         else if (str_cmp(cmd_buffer, "lua-test") == 0) { cmd_lua_test(video); }
-        else if (str_cmp(cmd_buffer, "lua-kernel-test") == 0) { cmd_lua_kernel_bindings_test(video); }
         else if (str_cmp(cmd_buffer, "lua") == 0) { cmd_lua_repl(video, kbd); }
         else if (str_starts_with(cmd_buffer, "lua-run ")) {
             if (g_lua) {
@@ -3420,9 +2936,6 @@ static void shell_entry(void *arg) {
         }
         else if (str_cmp(cmd_buffer, "python-test") == 0 || str_cmp(cmd_buffer, "py-test") == 0) {
             cmd_python_test(video);
-        }
-        else if (str_cmp(cmd_buffer, "python-kernel-test") == 0 || str_cmp(cmd_buffer, "py-kernel-test") == 0) {
-            cmd_python_kernel_bindings_test(video);
         }
         else if (str_starts_with(cmd_buffer, "python-run ")) {
             if (g_mpy_ready) {

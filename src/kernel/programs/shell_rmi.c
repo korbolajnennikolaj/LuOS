@@ -20,6 +20,8 @@
 #include "components/RMI/rmi.h"
 #include "components/RMI/rmi_internal.h"
 #include "components/logger.h"
+#include "kernel/proc/process.h"
+#include "kernel/proc/syscall.h"
 #include "lua/luos_rmi.h"
 
 #include <stdio.h>
@@ -131,6 +133,7 @@ static void usage(void) {
     printf("  rmi call <space> <fn> [args...]  call a function\n");
     printf("  rmi describe <space>             print the canonical .rmi text\n");
     printf("  rmi check <file.rmi>             validate a .rmi file\n");
+    printf("  rmi exec <binary> [args...]      run an RMI binary (RMI ABI only)\n");
     printf("  rmi selftest                     Lua <-> kernel <-> ring-3 round trip\n");
 }
 
@@ -166,6 +169,12 @@ static int selftest(void) {
         "assert(type(v) == 'string', 'async wait value')\n"
         "print('  async version     = ' .. v)\n"
         "print('  describe(scratch): ' .. #ok(rmi.describe(g), 'describe') .. ' bytes')\n"
+        "local t = ok(rmi.import(rmi.NAMED, 'time'), 'import time')\n"
+        "print('  time.uptime_ms   = ' .. ok(t:get('uptime_ms'), 'time.uptime_ms'))\n"
+        "local c = ok(rmi.import(rmi.NAMED, 'console'), 'import console')\n"
+        "print('  console.width    = ' .. ok(c:get('width'), 'console.width'))\n"
+        "local fs = ok(rmi.import(rmi.NAMED, 'fs'), 'import fs')\n"
+        "print('  fs.mounts bytes  = ' .. #ok(fs:call('mounts'), 'fs.mounts'))\n"
         "print('  rmi.selftest: PASS')\n";
     struct lua_State *L = luos_lua_init();
     if (!L) {
@@ -202,6 +211,19 @@ int shell_rmi_command(const char *cmd) {
     }
     if (strcmp(op, "selftest") == 0) {
         selftest();
+        return 1;
+    }
+    if ((strcmp(op, "exec") == 0 || strcmp(op, "run") == 0) && argc >= 3) {
+        struct process *p = NULL;
+        int pid = proc_spawn_abi(av[2], argc - 2, (const char *const *)(av + 2), 0, NULL, PROC_ABI_RMI, &p);
+        if (pid < 0) {
+            printf("  rmi exec '%s' failed: %d\n", av[2], pid);
+            return 1;
+        }
+        int status = 0;
+        proc_wait(p, &status);
+        proc_put(p);
+        printf("  [pid %d exited with %d]\n", pid, status);
         return 1;
     }
     if (strcmp(op, "import") == 0 && argc >= 3) {
