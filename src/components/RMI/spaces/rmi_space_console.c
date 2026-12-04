@@ -3,6 +3,7 @@
 
 #include "components/RMI/rmi_spaces.h"
 #include "drivers/Video/limine_video_driver.h"
+#include "kernel/console.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -39,10 +40,11 @@ static struct limine_video_driver *video(void) {
 
 static int cfn_write(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, int cap) {
     (void)ctx;
-    struct limine_video_driver *v = video();
-    if (!v || !v->printf) return RMI_ERR_IO;
     const char *s = arg_str(a, n, 0, "");
-    v->printf(s, LIMINE_COLOR_WHITE);
+    /* Go through the kernel console, not the raw video driver: this keeps
+     * the console cursor/scroll state consistent and mirrors the text to
+     * the serial log, exactly like kernel printf(). */
+    luos_console_write(s);
     return ret_int(ret, cap, (int64_t)strlen(s));
 }
 

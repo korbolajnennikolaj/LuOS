@@ -637,7 +637,9 @@ int rmi_get(rmi_space_t h, const char *name, rmi_value_t *out) {
             if (rr < 0) rmi_value_free(&v);
             *out = v;
             rmi_space_unref(sp);
-            return rmi_set_error(rr);
+            /* rmi_shm_read() returns the byte count, not an RMI status;
+             * a successful read must be reported as RMI_OK. */
+            return rmi_set_error(rr < 0 ? rr : RMI_OK);
         }
         if (sym->flags & RMI_SYM_DYNAMIC) {
             rmi_fn_t fn = sym->fn;
@@ -680,7 +682,8 @@ int rmi_set(rmi_space_t h, const char *name, const rmi_value_t *v) {
         }
         r = rmi_shm_write(sym, v->u.b.data, v->u.b.len, 0);
         rmi_space_unref(sp);
-        return rmi_set_error(r);
+        /* Same as above: a positive write length is success. */
+        return rmi_set_error(r < 0 ? r : RMI_OK);
     }
     if (sym->flags & RMI_SYM_DYNAMIC) {
         rmi_fn_t fn = sym->fn;

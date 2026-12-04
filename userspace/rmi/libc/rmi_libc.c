@@ -326,6 +326,12 @@ int fflush(FILE *stream) {
     return 0;
 }
 
+/* Rust's slice comparison lowers to bcmp(); the freestanding libc only
+ * had memcmp(), which left Rust servants with an unresolved symbol. */
+int bcmp(const void *a, const void *b, size_t n) {
+    return memcmp(a, b, n);
+}
+
 void *memcpy(void *dst, const void *src, size_t n) {
     unsigned char *d = (unsigned char *)dst;
     const unsigned char *s = (const unsigned char *)src;

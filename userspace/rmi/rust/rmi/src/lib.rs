@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 korbolajnennikolaj
 
-//! Root RMI library for Rust servants on LuOS (RMI 1.0 / LuOS 0.11.7).
+//! Root RMI library for Rust servants on LuOS (RMI 1.0 / LuOS 0.11.9).
 //!
 //! The library is `no_std` and allocation free. A servant is a static
 //! ELF that the kernel starts in ring 3 (argv = [path, space name]) and
@@ -22,6 +22,8 @@
 #![no_std]
 
 extern crate alloc;
+
+use alloc::string::String;
 
 pub mod audio;
 pub mod console;
@@ -57,7 +59,13 @@ pub const OP_IMPORT: u32 = 2;
 pub const OP_GET: u32 = 7;
 pub const OP_SET: u32 = 8;
 pub const OP_CALL: u32 = 12;
+pub const OP_VAR: u32 = 9;
+pub const OP_BUFFER: u32 = 10;
+pub const OP_ACCESS: u32 = 11;
 pub const OP_EXPORT: u32 = 15;
+pub const OP_DESCRIBE: u32 = 24;
+pub const OP_PARSE: u32 = 25;
+pub const OP_CHECK: u32 = 26;
 pub const OP_ATTACH: u32 = 16;
 pub const OP_RECV: u32 = 18;
 pub const OP_REPLY: u32 = 19;
@@ -388,7 +396,14 @@ impl Space {
     pub fn import(kind: Kind, name_or_path: &str) -> Result<Space, i32> {
         let mut m = Msg::new(OP_IMPORT);
         m.aux[0] = kind as u64;
-        set_path(&mut m, name_or_path)?;
+        if kind == Kind::File {
+            set_path(&mut m, name_or_path)?;
+        } else {
+            /* The kernel reads NAMED/GLOBAL names from msg.name and only
+             * FILE paths from msg.path; sending a name in path made every
+             * named-space import fail with ERR_NOENT. */
+            set_name(&mut m, name_or_path)?;
+        }
         if m.ring() != OK {
             return Err(m.status);
         }
@@ -418,6 +433,69 @@ impl Space {
         let n = encode(payload_mut(), &[v])?;
         point_at_payload(&mut m, n);
         ok(m.ring())
+    }
+
+    /// Declares a variable in this space (`rmi_var` in the C API).
+    /// `ty` is one of the RMI type numbers (0=nil .. 5=bytes).
+    pub fn var(&self, name: &str, ty: i32, init: Option<Value<'_>>, access: i32) -> Result<(), i32> {
+        let mut m = Msg::new(OP_VAR);
+        m.space = self.0;
+        set_name(&mut m, name)?;
+        m.aux[0] = ty as u64;
+        m.aux[1] = access as i64 as u64;
+        if let Some(v) = init {
+            let n = encode(payload_mut(), &[v])?;
+            point_at_payload(&mut m, n);
+        }
+        ok(m.ring())
+    }
+
+    /// Allocates a shared buffer (`rmi_buffer` in the C API).
+    pub fn buffer(&self, name: &str, size: u32) -> Result<(), i32> {
+        let mut m = Msg::new(OP_BUFFER);
+        m.space = self.0;
+        set_name(&mut m, name)?;
+        m.aux[0] = size as u64;
+        ok(m.ring())
+    }
+
+    /// Reads the access role of a symbol.
+    pub fn access_get(&self, name: &str) -> Result<i32, i32> {
+        let mut m = Msg::new(OP_ACCESS);
+        m.space = self.0;
+        set_name(&mut m, name)?;
+        m.aux[0] = -1i64 as u64;
+        let st = m.ring();
+        if st != OK {
+            return Err(st);
+        }
+        Ok(m.aux[1] as u32 as i32)
+    }
+
+    /// Changes the access role of a symbol.
+    pub fn access_set(&self, name: &str, access: i32) -> Result<(), i32> {
+        let mut m = Msg::new(OP_ACCESS);
+        m.space = self.0;
+        set_name(&mut m, name)?;
+        m.aux[0] = access as i64 as u64;
+        ok(m.ring())
+    }
+
+    /// Writes the canonical .rmi description into `out`; returns its length.
+    pub fn describe(&self, out: &mut [u8]) -> Result<usize, i32> {
+        let mut m = Msg::new(OP_DESCRIBE);
+        m.space = self.0;
+        point_at_payload(&mut m, 0);
+        let st = m.ring();
+        if st != OK {
+            return Err(st);
+        }
+        let n = m.buf_len as usize;
+        if n > out.len() {
+            return Err(ERR_TOOBIG);
+        }
+        out[..n].copy_from_slice(payload(n));
+        Ok(n)
     }
 
     /// Calls `fn_name`; the return values borrow the doorbell payload.
@@ -586,6 +664,50 @@ impl Space {
             }
             None => 0,
         }
+    }
+}
+
+/// Parses a .rmi description (`rmi_parse` in the C API).
+pub fn parse(name: &str, text: &str, base_dir: &str) -> Result<Space, i32> {
+    let mut m = Msg::new(OP_PARSE);
+    set_name(&mut m, name)?;
+    set_path(&mut m, base_dir)?;
+    let bytes = text.as_bytes();
+    if bytes.len() >= MSG_BUF_MAX {
+        return Err(ERR_TOOBIG);
+    }
+    payload_mut()[..bytes.len()].copy_from_slice(bytes);
+    point_at_payload(&mut m, bytes.len());
+    let st = m.ring();
+    if st != OK {
+        return Err(st);
+    }
+    if m.space == 0 {
+        return Err(ERR_PROTO);
+    }
+    Ok(Space(m.space))
+}
+
+/// Validates a .rmi description; returns the error text or None.
+pub fn check(text: &str) -> Option<String> {
+    let mut m = Msg::new(OP_CHECK);
+    let bytes = text.as_bytes();
+    if bytes.len() >= MSG_BUF_MAX {
+        return Some("description too large".into());
+    }
+    payload_mut()[..bytes.len()].copy_from_slice(bytes);
+    point_at_payload(&mut m, bytes.len());
+    if m.ring() != OK {
+        return Some("doorbell failed".into());
+    }
+    let n = m.buf_len as usize;
+    if n > 1 && payload(n)[0] != 0 {
+        match core::str::from_utf8(&payload(n)[..n - 1]) {
+            Ok(s) => Some(String::from(s)),
+            Err(_) => Some(String::from("invalid UTF-8 in the error text")),
+        }
+    } else {
+        None
     }
 }
 

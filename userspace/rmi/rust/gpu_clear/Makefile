@@ -2,7 +2,7 @@
 # Copyright (c) 2026 korbolajnennikolaj
 
 RUSTC ?= rustc
-RUSTFLAGS = --edition 2021 --crate-type bin -C panic=abort
+RUSTFLAGS = --edition 2021 --crate-type bin -C panic=abort -C linker-features=-lld
 RMI_LIB = ../../../../librmi_rust.rlib
 LIBC = ../../libc
 

@@ -55,7 +55,16 @@ static void strncpy_(char *dst, const char *src, size_t cap) {
 #include <string.h>
 #define cstrlen strlen
 #define strcmp_ strcmp
-#define strncpy_ strncpy
+/* strncpy() with a NULL source is undefined behaviour, and the doorbell
+ * helpers below pass NULL whenever an operation has no name or path.
+ * Keep the same "copy at most cap-1 bytes and terminate" semantics as
+ * the freestanding build instead of calling libc strncpy(). */
+static void strncpy_(char *dst, const char *src, size_t cap) {
+    size_t i = 0;
+    if (src)
+        for (; src[i] && i + 1 < cap; i++) dst[i] = src[i];
+    if (cap) dst[i] = '\0';
+}
 #endif
 
 /* ---------------------------------------------------------------- */
@@ -708,17 +717,18 @@ int rmi_subscribe(rmi_space_t sp, const char *event, rmi_event_fn_t cb, void *ct
 }
 
 int rmi_unsubscribe(rmi_space_t sp, const char *event, int sub_id) {
-    int r = RMI_OK;
+    int r = sub_id > 0 ? RMI_ERR_NOENT : RMI_OK;
     for (int i = 0; i < 32; i++) {
         if (!subs[i].fn || subs[i].sp != sp) continue;
         if (sub_id > 0 && subs[i].id != sub_id) continue;
         if (event && *event && strcmp_(subs[i].event, event) != 0) continue;
         uint64_t aux[4] = {(uint64_t)(uint32_t)subs[i].id, 0, 0, 0};
         if (door(RMI_OP_UNSUBSCRIBE, sp, event, NULL, NULL, 0, 0, aux) != RMI_OK) r = RMI_ERR_NOENT;
+        else r = RMI_OK;
         subs[i].fn = NULL;
-        if (sub_id > 0) return RMI_OK;
+        if (sub_id > 0) return r;
     }
-    return sub_id > 0 ? r : RMI_OK;
+    return r;
 }
 
 int rmi_publish(rmi_space_t sp, const char *event, const rmi_value_t *args, int nargs) {

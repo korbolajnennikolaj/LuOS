@@ -4,6 +4,8 @@
 #include "components/RMI/rmi_spaces.h"
 #include "components/Memory/heap.h"
 #include "drivers/GPU/gpu_core.h"
+#include "drivers/GPU/mesa.h"
+#include "drivers/GPU/mesa_gl_defs.h"
 #include "drivers/GPU/mesa_sigs.h"
 #include "kernel/proc/process.h"
 
@@ -446,7 +448,13 @@ static int gl_build(const struct mesa_gl_sig *sig, const uint8_t *args, uint32_t
                 cargs[i] = used;
                 used += len;
             } else if (type == RMI_GPU_ARG_OUT || (type == 255 && is_out_arg)) {
-                cargs[i] = 0xFFFF;
+                /* An output pointer: leave a zero blob offset so
+                 * mesa_compile_gl() allocates a result area of the
+                 * requested size and rewrites this argument to it.
+                 * 0xFFFF used to send the call to the pixel staging
+                 * buffer instead, which broke every non-pixel query
+                 * (glGenTextures, glGenFramebuffers, ...). */
+                cargs[i] = 0;
                 uint32_t want = len ? len : 4;
                 if (want > out_len) out_len = want;
             } else {
@@ -478,7 +486,10 @@ static int gl_build(const struct mesa_gl_sig *sig, const uint8_t *args, uint32_t
     if (sig->out_kind == M_OUT_CSTR && out_len < 256) out_len = 256;
     if (sig->out_kind != M_OUT_NONE && out_len == 0) out_len = 4;
     uint32_t rc = out_len + 4 + (sig->has_ret ? 8 : 0);
-    if (rc > 4096) rc = 4096;
+    /* The frame result area is 4 KiB.  Clamping here used to make the
+     * host write past the end of the result area when a caller asked for
+     * a larger glReadPixels buffer; refuse instead of overflowing. */
+    if (rc > 4096) return RMI_ERR_TOOBIG;
     *rcap = (uint16_t)rc;
     *plen = data_off + used;
     return RMI_OK;
@@ -539,7 +550,7 @@ static int vk_build(const struct mesa_vk_sig *sig, const uint8_t *args, uint32_t
     }
     if (out_len == 0) out_len = 8;
     uint32_t rc = out_len + 4 + (sig->has_ret ? 8 : 0);
-    if (rc > 4096) rc = 4096;
+    if (rc > 4096) return RMI_ERR_TOOBIG;
     *rcap = (uint16_t)rc;
     *plen = 8 + used;
     return RMI_OK;
@@ -694,6 +705,52 @@ static int gfn_client_open(void *ctx, const rmi_value_t *a, int n, rmi_value_t *
 
 static int gfn_client_close(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, int cap) {
     return client_close(ctx, a, n, ret, cap);
+}
+
+/* Read the current GL framebuffer back.  call_gl() cannot return pixel
+ * data: glReadPixels writes into the host's pixel staging buffer and a
+ * follow-up MESA_PIX command is needed to copy it into the kernel.  The
+ * Lua/MicroPython gl library does this internally; expose the same pair
+ * to C/Rust servants as one call. */
+static int gfn_read_pixels(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, int cap) {
+    (void)ctx;
+    int id = (int)arg_int(a, n, 0, -1);
+    int x = (int)arg_int(a, n, 1, 0);
+    int y = (int)arg_int(a, n, 2, 0);
+    int w = (int)arg_int(a, n, 3, 0);
+    int h = (int)arg_int(a, n, 4, 0);
+    if (w <= 0 || h <= 0 || w > 2048 || h > 2048) return RMI_ERR_INVAL;
+    uint64_t need = (uint64_t)w * (uint64_t)h * 4;
+    if (need > MESA_PIX_MAX) return RMI_ERR_TOOBIG;
+    int slot = client_find(id, current_pid());
+    if (slot < 0) return RMI_ERR_NOENT;
+    if (rmi_gpu_clients[slot].batch_open) return RMI_ERR_BUSY;
+    int r = gpu_cmd_begin(id);
+    if (r) return RMI_ERR_IO;
+    rmi_gpu_clients[slot].batch_open = 1;
+    uint64_t args[7] = { (uint64_t)(uint32_t)x, (uint64_t)(uint32_t)y,
+                         (uint64_t)(uint32_t)w, (uint64_t)(uint32_t)h,
+                         0x1908 /* GL_RGBA */, 0x1401 /* GL_UNSIGNED_BYTE */, 0 };
+    /* glReadPixels takes 7 arguments; the 7th travels in the payload. */
+    uint8_t payload[8];
+    uint64_t marker = 0xFFFF;
+    memcpy(payload, &marker, sizeof(marker));
+    r = gpu_cmd_gl(id, GPU_CMD_GL_READ_PIXELS, 7, args, payload, sizeof(payload), 0);
+    if (r) {
+        rmi_gpu_clients[slot].batch_open = 0;
+        return RMI_ERR_IO;
+    }
+    uint64_t pixargs[1] = { need };
+    r = gpu_cmd_gl(id, GPU_CMD_MESA_PIX, 1, pixargs, NULL, 0, 0);
+    if (r) {
+        rmi_gpu_clients[slot].batch_open = 0;
+        return RMI_ERR_IO;
+    }
+    r = gpu_flush(id, 15000);
+    rmi_gpu_clients[slot].batch_open = 0;
+    if (r) return RMI_ERR_IO;
+    if (cap < 1) return RMI_ERR_TOOBIG;
+    return rmi_value_set_bytes(&ret[0], mesa_pix_data(), (uint32_t)need) == RMI_OK ? 1 : RMI_ERR_NOMEM;
 }
 
 static int gfn_call_gl(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, int cap) {
@@ -883,6 +940,8 @@ static const struct rmi_sym_def gpu_syms[] = {
     RMI_FUNC_DEF("call_gl", RMI_ACCESS_PUBLIC_RW, gfn_call_gl, NULL, "(client:int, name:str, args:bytes) -> bytes"),
     RMI_FUNC_DEF("call_opengl_func", RMI_ACCESS_PUBLIC_RW, gfn_call_gl, NULL, "(client:int, name:str, args:bytes) -> bytes"),
     RMI_FUNC_DEF("call_gl_int", RMI_ACCESS_PUBLIC_RW, gfn_call_gl_int, NULL, "(client:int, name:str, args:bytes) -> int"),
+    RMI_FUNC_DEF("read_pixels", RMI_ACCESS_PUBLIC_RW, gfn_read_pixels, NULL,
+                 "(client:int, x:int, y:int, width:int, height:int) -> bytes"),
     RMI_FUNC_DEF("call_opengl_func_int", RMI_ACCESS_PUBLIC_RW, gfn_call_gl_int, NULL,
                  "(client:int, name:str, args:bytes) -> int"),
     RMI_FUNC_DEF("call_vk", RMI_ACCESS_PUBLIC_RW, gfn_call_vk, NULL, "(client:int, name:str, args:bytes) -> bytes"),

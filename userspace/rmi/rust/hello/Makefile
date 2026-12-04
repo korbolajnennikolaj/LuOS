@@ -8,7 +8,7 @@ LIBC = ../../libc
 all: hello
 
 hello: hello.rs $(RMI_LIB) $(LIBC)/librmi.a
-	$(RUSTC) --edition 2021 --crate-type bin -C panic=abort --extern rmi=$(RMI_LIB) \
+	$(RUSTC) --edition 2021 --crate-type bin -C panic=abort -C linker-features=-lld --extern rmi=$(RMI_LIB) \
 		-C link-arg=-nostdlib -C link-arg=-static \
 		-C link-arg=$(LIBC)/rmi_start.o -C link-arg=$(LIBC)/librmi.a \
 		-C link-arg=-Wl,-Ttext-segment=0x400000 -C link-arg=-Wl,--build-id=none \

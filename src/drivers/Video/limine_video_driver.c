@@ -539,6 +539,14 @@ struct limine_video_driver limine_loaded_driver = {
 };
 
 struct limine_video_driver* return_limine_video_driver(void) {
+    /* This is both the driver init hook and a getter used by the RMI
+     * console/display spaces.  Re-running the body after the console has
+     * been moved to a DRM framebuffer would retarget the driver back to
+     * the boot Limine framebuffer, making every later console write go to
+     * an invisible buffer.  Initialise once, then just hand out the driver. */
+    static bool video_initialized;
+    if (video_initialized) return &limine_loaded_driver;
+
     struct limine_framebuffer_request* req = get_framebuffer_request();
     if (!req || !req->response || req->response->framebuffer_count < 1) {
         LOG_ERROR("bootloader provided no framebuffer");
@@ -571,6 +579,7 @@ struct limine_video_driver* return_limine_video_driver(void) {
     if (!scroll_cache)
         LOG_WARNING("framebuffer larger than %ux%u, scroll cache disabled (slower scrolling)",
                     SCROLL_CACHE_MAX_WIDTH, SCROLL_CACHE_MAX_HEIGHT);
+    video_initialized = true;
     return &limine_loaded_driver;
 }
 

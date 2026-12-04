@@ -11,7 +11,7 @@
 extern "C" {
 #endif
 
-#define RMI_VERSION_STRING "RMI 1.0 (LuOS 0.11.8)"
+#define RMI_VERSION_STRING "RMI 1.0 (LuOS 0.11.9)"
 #define RMI_PROTO_VERSION 1u
 
 #define RMI_NAME_MAX 64

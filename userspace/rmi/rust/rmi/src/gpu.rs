@@ -278,6 +278,22 @@ impl Client {
         Ok(cstr(&bytes))
     }
 
+    /// Reads RGBA pixels from the current framebuffer.  This pairs
+    /// glReadPixels with the kernel's MESA_PIX staging copy; a plain
+    /// `call_gl("glReadPixels", ...)` only fills the host staging buffer.
+    pub fn read_pixels(&self, x: i64, y: i64, width: i64, height: i64) -> Result<Vec<u8>, i32> {
+        let mut out = [Value::Nil; MAX_RET];
+        let n = self.space.call(
+            "read_pixels",
+            &[Value::Int(self.id as i64), Value::Int(x), Value::Int(y), Value::Int(width), Value::Int(height)],
+            &mut out,
+        )?;
+        match out[0] {
+            Value::Bytes(b) if n > 0 => Ok(b.to_vec()),
+            _ => Err(crate::ERR_PROTO),
+        }
+    }
+
     pub fn gen_buffers(&self, count: i64) -> Result<Vec<u32>, i32> {
         let bytes = self.call_gl(
             "glGenBuffers",

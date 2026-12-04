@@ -302,6 +302,11 @@ static int handle(struct process *p, struct rmi_msg *m, uint8_t *buf) {
             }
             uint64_t f = spin_lock_irqsave(&rmi_lock);
             struct rmi_symbol *ev = rmi_sym_find_kind(sp, m->name, RMI_SYM_EVENT);
+            /* Global spaces create events on demand, exactly like the
+             * in-kernel rmi_subscribe() path; without this a ring-3
+             * subscriber always got NOENT on a fresh global event. */
+            if (!ev && sp->kind == RMI_GLOBAL)
+                ev = rmi_sym_add(sp, m->name, RMI_SYM_EVENT, RMI_NIL, rmi_access_default_for(sp), who);
             int id = ev ? rmi_event_subscribe(sp, ev, who, NULL, NULL, NULL, 0, p) : RMI_ERR_NOENT;
             spin_unlock_irqrestore(&rmi_lock, f);
             rmi_space_unref(sp);
