@@ -1436,6 +1436,7 @@ static int xhci_init(struct xhci_controller *x, int idx) {
 
     uint32_t hcs1 = rd32(x->base_addr, 0x04);
     x->max_slots = hcs1 & 0xFF;
+    if (x->max_slots > MAX_SLOTS) x->max_slots = MAX_SLOTS;
     uint32_t maxp = (hcs1 >> 24) & 0xFF;
     x->max_ports = maxp;
 

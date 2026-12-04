@@ -392,7 +392,7 @@ static int arg_next(struct rmi_argbuf *b, uint8_t *type, uint64_t *scalar, const
     }
     if (*type == RMI_GPU_ARG_BYTES) {
         if (ab_read(b, len, 4)) return RMI_ERR_INVAL;
-        if (b->pos + *len > b->len) return RMI_ERR_INVAL;
+        if ((uint64_t)b->pos + *len > b->len) return RMI_ERR_INVAL;
         *data = b->p + b->pos;
         b->pos += *len;
         return RMI_OK;
@@ -441,7 +441,7 @@ static int gl_build(const struct mesa_gl_sig *sig, const uint8_t *args, uint32_t
         bool is_out_arg = (i == sig->out_arg || i == sig->out2_arg);
         if (sig->types[i] == M_T_P) {
             if (type == RMI_GPU_ARG_BYTES) {
-                if (data_off + used + len > GPU_BATCH_PAYLOAD) return RMI_ERR_TOOBIG;
+                if ((uint64_t)data_off + used + len > GPU_BATCH_PAYLOAD) return RMI_ERR_TOOBIG;
                 if (len) memcpy(payload + data_off + used, data, len);
                 cargs[i] = used;
                 used += len;
@@ -517,7 +517,7 @@ static int vk_build(const struct mesa_vk_sig *sig, const uint8_t *args, uint32_t
             if (want > out_len) out_len = want;
         } else if (is_ptr) {
             if (type == RMI_GPU_ARG_BYTES) {
-                if (8 + used + len > GPU_BATCH_PAYLOAD) return RMI_ERR_TOOBIG;
+                if (8u + (uint64_t)used + len > GPU_BATCH_PAYLOAD) return RMI_ERR_TOOBIG;
                 if (len) memcpy(payload + 8 + used, data, len);
                 cargs[i] = used;
                 used += len;

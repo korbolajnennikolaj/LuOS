@@ -395,7 +395,7 @@ static rmi_space_t rmi_no_space(int err) {
     return 0;
 }
 
-static rmi_space_t import_file(const char *path, rmi_principal_t who) {
+static rmi_space_t import_file(const char *path, rmi_principal_t who, int depth) {
     char norm[RMI_PATH_MAX];
     if (rootfs_is_mounted()) rootfs_normalize_path(path, norm, sizeof(norm));
     else snprintf(norm, sizeof(norm), "%s", path);
@@ -415,7 +415,8 @@ static rmi_space_t import_file(const char *path, rmi_principal_t who) {
     if (r < 0) return rmi_no_space(r);
     char dir[RMI_PATH_MAX];
     rmi_dir_of(norm, dir, sizeof(dir));
-    rmi_space_t h = rmi_parse(NULL, text, dir);
+    rmi_space_t h = depth >= RMI_IMPORT_DEPTH_MAX ? (rmi_set_error(RMI_ERR_INVAL), (rmi_space_t)0)
+                                                : rmi_parse_depth(NULL, text, dir, depth + 1);
     kfree(text);
     if (!h) return 0;
     struct rmi_space *sp = rmi_space_ref(h);
@@ -428,6 +429,10 @@ static rmi_space_t import_file(const char *path, rmi_principal_t who) {
 }
 
 rmi_space_t rmi_import(rmi_space_kind_t kind, const char *name_or_path) {
+    return rmi_import_depth(kind, name_or_path, 0);
+}
+
+rmi_space_t rmi_import_depth(rmi_space_kind_t kind, const char *name_or_path, int depth) {
     if (!name_or_path || !name_or_path[0]) return rmi_no_space(RMI_ERR_INVAL);
     rmi_principal_t who = rmi_principal_current();
     if (kind == RMI_NAMED) {
@@ -459,7 +464,7 @@ rmi_space_t rmi_import(rmi_space_kind_t kind, const char *name_or_path) {
         LOG_DEBUG("rmi: global space '%s' reserved", name_or_path);
         return rmi_space_handle(ns);
     }
-    if (kind == RMI_FILE) return import_file(name_or_path, who);
+    if (kind == RMI_FILE) return import_file(name_or_path, who, depth);
     return rmi_no_space(RMI_ERR_INVAL);
 }
 
@@ -698,6 +703,7 @@ int rmi_set(rmi_space_t h, const char *name, const rmi_value_t *v) {
 
 int rmi_var(rmi_space_t h, const char *name, rmi_type_t type, const rmi_value_t *init, int access) {
     if (!name_ok(name) || type < RMI_NIL || type > RMI_BYTES) return rmi_set_error(RMI_ERR_INVAL);
+    if (access & ~RMI_ACCESS_MASK) return rmi_set_error(RMI_ERR_INVAL);
     struct rmi_space *sp = rmi_space_ref(h);
     if (!sp) return rmi_set_error(RMI_ERR_NOENT);
     rmi_principal_t who = rmi_principal_current();

@@ -1348,9 +1348,12 @@ static void usb_parse_config(struct usb_device *dev, const uint8_t *cfg, uint16_
     bool in_hid = false;
 
     while (ptr < end) {
+        if (ptr + 2 > end) break;
         uint8_t dlen = ptr[0];
         uint8_t dtype = ptr[1];
         if (dlen == 0 || ptr + dlen > end) break;
+        if (dtype == 0x04 && dlen < 9) break;
+        if (dtype == 0x05 && dlen < 7) break;
 
         if (dtype == 0x04) {
             uint8_t i_class = ptr[5];

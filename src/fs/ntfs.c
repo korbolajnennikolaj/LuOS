@@ -114,6 +114,7 @@ static bool attr_name_is(const uint8_t *attr, const uint16_t *name, uint8_t name
     uint8_t len = attr[9];
     if (len != name_len) return false;
     if (len == 0) return true;
+    if ((uint32_t)rd16(attr + 10) + 2u * len > rd32(attr + 4)) return false;
     const uint8_t *n = attr + rd16(attr + 10);
     for (uint8_t i = 0; i < len; i++)
         if (rd16(n + i * 2) != name[i]) return false;
@@ -253,6 +254,7 @@ static int find_attr(ntfs_fs_t *fs, uint64_t recno, const uint8_t *rec, uint32_t
         if (rd32(e) != type) continue;
         uint8_t nlen = e[6];
         if (nlen != name_len) continue;
+        if ((uint32_t)e[7] + 2u * nlen > elen) continue;
         bool same = true;
         for (uint8_t i = 0; i < nlen && same; i++)
             if (rd16(e + e[7] + i * 2) != name[i]) same = false;
@@ -367,7 +369,7 @@ static int index_scan(ntfs_fs_t *fs, uint64_t recno, ntfs_index_cb cb, void *ctx
         const uint8_t *h = root.value + 16;
         uint32_t eoff = rd32(h);
         uint32_t ilen = rd32(h + 4);
-        if (16u + ilen <= root.value_length && eoff < ilen)
+        if (16u + (uint64_t)ilen <= root.value_length && eoff < ilen)
             stop = scan_entries(fs, h + eoff, h + ilen, cb, ctx);
     }
     attr_free(&root);

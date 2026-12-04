@@ -11,7 +11,7 @@
 extern "C" {
 #endif
 
-#define RMI_VERSION_STRING "RMI 1.0 (LuOS 0.11.7)"
+#define RMI_VERSION_STRING "RMI 1.0 (LuOS 0.11.8)"
 #define RMI_PROTO_VERSION 1u
 
 #define RMI_NAME_MAX 64
@@ -149,6 +149,9 @@ const char *rmi_strerror(int err);
 const char *rmi_version(void);
 
 rmi_space_t rmi_import(rmi_space_kind_t kind, const char *name_or_path);
+rmi_space_t rmi_import_depth(rmi_space_kind_t kind, const char *name_or_path, int depth);
+#define RMI_IMPORT_DEPTH_MAX 8
+#define RMI_ACCESS_MASK (RMI_OWNER_READ | RMI_OWNER_WRITE | RMI_PUBLIC_READ | RMI_PUBLIC_WRITE)
 int rmi_unload(rmi_space_t sp);
 int rmi_list(rmi_space_kind_t kind, rmi_space_t *out, int max);
 int rmi_info(rmi_space_t sp, struct rmi_space_info *info);
@@ -178,6 +181,7 @@ int rmi_poll(uint32_t timeout_ms);
 
 int rmi_describe(rmi_space_t sp, char *buf, size_t cap);
 rmi_space_t rmi_parse(const char *name, const char *text, const char *base_dir);
+rmi_space_t rmi_parse_depth(const char *name, const char *text, const char *base_dir, int depth);
 const char *rmi_check(const char *text);
 
 rmi_space_t rmi_attach(const char *name);

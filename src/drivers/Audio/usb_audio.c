@@ -356,11 +356,8 @@ static void ua_read_clock_rates(struct ua_device *ua, struct ua_alt *a) {
 
     if (a->clock_id && ua_control(ua, 0xA1, UA2_RANGE, val, idx, 2, buf) == 0) {
         uint16_t n = (uint16_t)(buf[0] | (buf[1] << 8));
+        if (n > (UA_CTL_MAX - 2) / 12) n = (UA_CTL_MAX - 2) / 12;
         uint16_t want = (uint16_t)(2 + 12 * n);
-        if (n > 0 && want > UA_CTL_MAX) {
-            n = (UA_CTL_MAX - 2) / 12;
-            want = (uint16_t)(2 + 12 * n);
-        }
         if (n > 0 && ua_control(ua, 0xA1, UA2_RANGE, val, idx, want, buf) == 0) {
             for (uint16_t i = 0; i < n; i++) {
                 uint32_t mn = ua_le32(buf + 2 + 12 * i);

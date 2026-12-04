@@ -227,7 +227,7 @@ scripts/          # linker script and build helpers
 | Core kernel idea | Implement the main userspace with an RMI connector |
 | OHCI hardware testing | Buy a real OHCI device and test the driver against real hardware, not just emulation |
 
-## RMI — Runtime Machine Interface (0.11.7)
+## RMI — Runtime Machine Interface (0.11.8)
 
 `src/components/RMI` holds RMI, LuOS' bridge between executables of different kinds — Lua and MicroPython
 scripts, C/C++ and Rust servants running in ring 3, and the kernel itself — and the only way user programs
@@ -242,7 +242,7 @@ read/write).
   MicroPython script, or a static ELF built from C/C++/Rust) is started in ring 3 the first time something
   in the space is triggered.
 
-Named spaces in 0.11.7: `kernel`, `memory`, `power`, `time`, `console`, `display`, `fs`, `storage`, `pci`,
+Named spaces in 0.11.8: `kernel`, `memory`, `power`, `time`, `console`, `display`, `fs`, `storage`, `pci`,
 `usb`, `audio`, `gpu`, `keyboard`, `mouse`, `process`, `logger`, `scheduler`, `service`. Every space is
 read-only by default; functions that change state carry `public_rw`, and raw kernel-only operations stay
 `private`. File descriptors, process handles and audio routes are owned by the calling process and checked

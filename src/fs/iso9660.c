@@ -235,7 +235,7 @@ static int dir_find(iso9660_fs_t *fs, uint32_t dir_extent_lba, uint32_t dir_data
     uint32_t off = 0;
     while (off < dir_data_length && off < buf_len) {
         uint8_t reclen = buf[off];
-        if (reclen == 0 || off + reclen > buf_len) {
+        if (reclen < 34 || off + reclen > buf_len || reclen - 33 < buf[off + 32]) {
             off = (off + ISO9660_BLOCK_SIZE) & ~(ISO9660_BLOCK_SIZE - 1);
             continue;
         }
@@ -354,7 +354,7 @@ static int iso9660_op_readdir(fs_dir_t *dir, fs_dirent_t *out) {
 
     while (it->offset < it->data_len && it->offset < it->buf_len) {
         uint8_t reclen = it->buf[it->offset];
-        if (reclen == 0 || it->offset + reclen > it->buf_len) {
+        if (reclen < 34 || it->offset + reclen > it->buf_len || reclen - 33 < it->buf[it->offset + 32]) {
             it->offset = (it->offset + ISO9660_BLOCK_SIZE) & ~(ISO9660_BLOCK_SIZE - 1);
             continue;
         }

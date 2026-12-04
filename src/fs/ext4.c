@@ -67,6 +67,7 @@ static int extent_find_block(ext4_fs_t *fs, const ext4_inode_raw_t *inode, uint3
     memcpy(local, inode->i_block, 60);
     uint8_t *buf = local;
     bool buf_is_heap = false;
+    uint32_t depth = 0;
 
     *out_pblk = 0;
     if (out_unwritten) *out_unwritten = false;
@@ -75,6 +76,8 @@ static int extent_find_block(ext4_fs_t *fs, const ext4_inode_raw_t *inode, uint3
         ext4_extent_header_t eh;
         memcpy(&eh, buf, sizeof(eh));
         if (eh.eh_magic != EXT4_EXTENT_MAGIC) { if (buf_is_heap) kfree(buf); return FS_ERR_CORRUPT; }
+        uint32_t max_entries = (uint32_t)((buf_is_heap ? fs->block_size : sizeof(local)) - 12) / 12;
+        if (eh.eh_entries > max_entries) { if (buf_is_heap) kfree(buf); return FS_ERR_CORRUPT; }
 
         if (eh.eh_depth == 0) {
             for (uint16_t i = 0; i < eh.eh_entries; i++) {
@@ -112,6 +115,7 @@ static int extent_find_block(ext4_fs_t *fs, const ext4_inode_raw_t *inode, uint3
         if (buf_is_heap) kfree(buf);
         buf = newbuf;
         buf_is_heap = true;
+        if (++depth > 8) { kfree(buf); return FS_ERR_CORRUPT; }
     }
 }
 
@@ -171,7 +175,7 @@ static int dir_find(ext4_fs_t *fs, const ext4_inode_raw_t *dir, const char *name
         }
 
         ext4_dirent_raw_t *de = (ext4_dirent_raw_t *)(blockbuf + off);
-        if (de->rec_len < 8) break;
+        if (de->rec_len < 8 || off + de->rec_len > fs->block_size || de->name_len > de->rec_len - 8) break;
 
         if (de->inode != 0 && de->name_len == name_len && memcmp(de->name, name, name_len) == 0) {
             *out_inode = de->inode;
@@ -439,6 +443,11 @@ int ext4_mount(struct block_device *dev, fs_t *out) {
 
     uint64_t blocks_count = sb.s_blocks_count_lo;
     if (fs->has_64bit) blocks_count |= ((uint64_t)sb.s_blocks_count_hi << 32);
+    if (sb.s_blocks_per_group == 0 || sb.s_inodes_per_group == 0) {
+        LOG_ERROR("%s: invalid ext4 group geometry", dev->name);
+        kfree(fs);
+        return FS_ERR_CORRUPT;
+    }
     fs->num_groups = (uint32_t)((blocks_count + sb.s_blocks_per_group - 1) / sb.s_blocks_per_group);
 
     out->type = FS_TYPE_EXT4;

@@ -209,7 +209,8 @@ static uint32_t alloc_cluster(fat32_fs_t *fs) {
 
 static void free_chain(fat32_fs_t *fs, uint32_t start) {
     uint32_t cluster = start;
-    while (cluster >= 2 && cluster < FAT32_CLUSTER_EOC_MIN) {
+    uint32_t chain_guard = 0;
+    while (cluster >= 2 && cluster < FAT32_CLUSTER_EOC_MIN && ++chain_guard <= fs->total_clusters + 1) {
         uint32_t next = get_fat_entry(fs, cluster);
         set_fat_entry(fs, cluster, FAT32_CLUSTER_FREE);
         cluster = next;
@@ -411,7 +412,9 @@ static bool name_exists_83(fat32_fs_t *fs, uint32_t dir_cluster, const uint8_t n
     uint32_t entries = fs->cluster_size / 32;
     bool found = false;
 
-    while (cluster >= 2 && cluster < FAT32_CLUSTER_EOC_MIN && !found) {
+    uint32_t chain_guard = 0;
+
+    while (cluster >= 2 && cluster < FAT32_CLUSTER_EOC_MIN && !found && ++chain_guard <= fs->total_clusters + 1) {
         if (read_cluster(fs, cluster, buf) != FS_OK) break;
         for (uint32_t i = 0; i < entries; i++) {
             uint8_t *raw = buf + i * 32;
@@ -483,7 +486,9 @@ static int find_in_dir(fat32_fs_t *fs, uint32_t dir_cluster, const char *name,
     uint32_t cluster = dir_cluster;
     bool done = false;
 
-    while (cluster >= 2 && cluster < FAT32_CLUSTER_EOC_MIN && !done) {
+    uint32_t chain_guard = 0;
+
+    while (cluster >= 2 && cluster < FAT32_CLUSTER_EOC_MIN && !done && ++chain_guard <= fs->total_clusters + 1) {
         if (read_cluster(fs, cluster, buf) != FS_OK) { kfree(buf); return FS_ERR_IO; }
 
         for (uint32_t i = 0; i < entries; i++) {
@@ -580,7 +585,9 @@ static int find_free_slot_run(fat32_fs_t *fs, uint32_t dir_cluster, uint32_t nee
     uint32_t cluster = dir_cluster;
     uint32_t last_cluster = 0;
 
-    while (cluster >= 2 && cluster < FAT32_CLUSTER_EOC_MIN) {
+    uint32_t chain_guard = 0;
+
+    while (cluster >= 2 && cluster < FAT32_CLUSTER_EOC_MIN && ++chain_guard <= fs->total_clusters + 1) {
         if (read_cluster(fs, cluster, buf) != FS_OK) { kfree(buf); return FS_ERR_IO; }
 
         uint32_t run_start = 0, run_len = 0;
@@ -808,12 +815,14 @@ static uint32_t file_load_runs(fat32_fs_t *fs, fat32_file_t *ff, uint32_t *out_c
     uint32_t last = 0;
     ff->run_count = 0;
     ff->runs_valid = true;
-    while (cluster >= 2 && cluster < FAT32_CLUSTER_EOC_MIN) {
+    uint32_t chain_guard = 0;
+    while (cluster >= 2 && cluster < FAT32_CLUSTER_EOC_MIN && ++chain_guard <= fs->total_clusters + 1) {
         last = cluster;
         count++;
         runs_append(ff, cluster);
         cluster = get_fat_entry(fs, cluster);
     }
+    if (count > fs->total_clusters) { ff->run_count = 0; ff->runs_valid = false; if (out_count) *out_count = 0; return 0; }
     if (out_count) *out_count = count;
     return last;
 }

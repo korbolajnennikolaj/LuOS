@@ -433,7 +433,6 @@ static long sys_sched_getaffinity(uint64_t pid, uint64_t len, uint64_t mask) {
     int cpus = scheduler_core_count();
     for (int i = 0; i < cpus && i < 1024; i++) m[i / 8] |= (uint8_t)(1u << (i % 8));
     uint64_t n = len > sizeof(m) ? sizeof(m) : len;
-    n = (n + 7) & ~7ULL;
     if (copy_to_user(mask, m, n)) return -LX_EFAULT;
     return (long)n;
 }

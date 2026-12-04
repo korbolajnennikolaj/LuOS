@@ -463,7 +463,7 @@ long rmi_doorbell(struct registers *r) {
     uint32_t len = m.buf_len < cap ? m.buf_len : cap;
     uint8_t *buf = kmalloc((size_t)cap + 1);
     if (!buf) return -LX_ENOMEM;
-    buf[cap] = '\0';
+    buf[len] = '\0';
     if (len && (!m.buf || copy_from_user(buf, m.buf, len))) {
         kfree(buf);
         return -LX_EFAULT;

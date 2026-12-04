@@ -29,8 +29,11 @@ const char *rmi_access_name(int access, char *buf, size_t cap) {
             };
             for (size_t i = 0; i < 4; i++) {
                 if (!(access & bits[i].bit)) continue;
+                if (o + 1 >= cap) break;
                 int n = snprintf(buf + o, cap - o, "%s%s", o ? "," : "", bits[i].n);
-                if (n > 0) o += (size_t)n;
+                if (n < 0) break;
+                if ((size_t)n >= cap - o) { o = cap - 1; break; }
+                o += (size_t)n;
             }
             break;
         }
@@ -370,7 +373,7 @@ static int parse_line(struct lexer *lx, struct parse_ctx *c) {
     return RMI_OK;
 }
 
-static int parse_text(struct rmi_space *sp, const char *text, const char *base_dir, char *err, size_t err_cap) {
+static int parse_text(struct rmi_space *sp, const char *text, const char *base_dir, int depth, char *err, size_t err_cap) {
     struct parse_ctx c;
     memset(&c, 0, sizeof(c));
     c.sp = sp;
@@ -390,7 +393,8 @@ static int parse_text(struct rmi_space *sp, const char *text, const char *base_d
     if (sp) sp->nimports = c.imports;
     if (sp && c.imports) {
         for (int i = 0; i < c.imports; i++) {
-            rmi_space_t dep = rmi_import(RMI_FILE, sp->imports[i]);
+            rmi_space_t dep = depth >= RMI_IMPORT_DEPTH_MAX ? (rmi_set_error(RMI_ERR_INVAL), (rmi_space_t)0)
+                                                   : rmi_import_depth(RMI_FILE, sp->imports[i], depth + 1);
             if (!dep) {
                 if (err) snprintf(err, err_cap, "cannot import '%s' (%s)", sp->imports[i], rmi_strerror(rmi_errno()));
                 return RMI_ERR_IO;
@@ -402,7 +406,7 @@ static int parse_text(struct rmi_space *sp, const char *text, const char *base_d
 
 int rmi_format_build(struct rmi_space *sp, const char *text) {
     char err[160];
-    int r = parse_text(sp, text, sp->dir[0] ? sp->dir : NULL, err, sizeof(err));
+    int r = parse_text(sp, text, sp->dir[0] ? sp->dir : NULL, 0, err, sizeof(err));
     if (r != RMI_OK) LOG_WARNING("rmi: %s: %s", sp->name, err);
     return r;
 }
@@ -411,17 +415,21 @@ const char *rmi_check(const char *text) {
     static char err[160];
     err[0] = '\0';
     if (!text) return "no text";
-    parse_text(NULL, text, NULL, err, sizeof(err));
+    parse_text(NULL, text, NULL, 0, err, sizeof(err));
     return err[0] ? err : NULL;
 }
 
 rmi_space_t rmi_parse(const char *name, const char *text, const char *base_dir) {
+    return rmi_parse_depth(name, text, base_dir, 0);
+}
+
+rmi_space_t rmi_parse_depth(const char *name, const char *text, const char *base_dir, int depth) {
     if (!text) {
         rmi_set_error(RMI_ERR_INVAL);
         return 0;
     }
     char err[160];
-    int r = parse_text(NULL, text, base_dir, err, sizeof(err));
+    int r = parse_text(NULL, text, base_dir, depth, err, sizeof(err));
     if (r != RMI_OK) {
         LOG_WARNING("rmi: invalid description: %s", err);
         rmi_set_error(r);
@@ -434,7 +442,7 @@ rmi_space_t rmi_parse(const char *name, const char *text, const char *base_dir) 
     }
     if (base_dir) snprintf(sp->dir, sizeof(sp->dir), "%s", base_dir);
     else rootfs_normalize_path(".", sp->dir, sizeof(sp->dir));
-    r = parse_text(sp, text, sp->dir, err, sizeof(err));
+    r = parse_text(sp, text, sp->dir, 0, err, sizeof(err));
     if (r == RMI_OK && name) snprintf(sp->name, sizeof(sp->name), "%s", name);
     if (r == RMI_OK && (!sp->lang || sp->lang == RMI_LANG_NONE) && sp->impl[0]) sp->lang = RMI_LANG_C;
     if (r == RMI_OK) r = rmi_space_add(sp);

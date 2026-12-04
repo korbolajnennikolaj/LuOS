@@ -151,6 +151,7 @@ static int write_inode(ext2_fs_t *fs, uint32_t ino, const ext2_inode_t *in) {
 }
 
 static int bitmap_bit(ext2_fs_t *fs, uint64_t bitmap_block, uint32_t bit, int *value) {
+    if (bit >= fs->block_size * 8u) return FS_ERR_CORRUPT;
     if (fs->dev->read_sectors(fs->dev, bitmap_block * fs->sectors_per_block, fs->sectors_per_block, fs->scratch) != 0)
         return FS_ERR_IO;
     *value = (fs->scratch[bit / 8] >> (bit % 8)) & 1;
@@ -158,6 +159,7 @@ static int bitmap_bit(ext2_fs_t *fs, uint64_t bitmap_block, uint32_t bit, int *v
 }
 
 static int bitmap_set(ext2_fs_t *fs, uint64_t bitmap_block, uint32_t bit, int on) {
+    if (bit >= fs->block_size * 8u) return FS_ERR_CORRUPT;
     if (fs->dev->read_sectors(fs->dev, bitmap_block * fs->sectors_per_block, fs->sectors_per_block, fs->scratch) != 0)
         return FS_ERR_IO;
     uint32_t byte = bit / 8;
@@ -1275,7 +1277,8 @@ int ext2_mount(struct block_device *dev, fs_t *out) {
     fs->has_filetype = (sb.s_feature_incompat & EXT2_FEATURE_INCOMPAT_FILETYPE) != 0;
     fs->has_journal = (sb.s_feature_compat & EXT2_FEATURE_COMPAT_HAS_JOURNAL) != 0;
 
-    if (fs->blocks_per_group == 0 || fs->inodes_per_group == 0 || fs->block_size > 4096) {
+    if (fs->blocks_per_group == 0 || fs->inodes_per_group == 0 || fs->block_size > 4096 ||
+        fs->blocks_per_group > 8u * fs->block_size || fs->inodes_per_group > 8u * fs->block_size) {
         kfree(fs);
         return FS_ERR_CORRUPT;
     }
