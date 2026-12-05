@@ -46,6 +46,10 @@ static int handle(struct process *p, struct rmi_msg *m, uint8_t *buf) {
     uint32_t cap = m->buf_cap < RMI_MSG_BUF_MAX ? m->buf_cap : RMI_MSG_BUF_MAX;
     uint32_t len = m->buf_len < cap ? m->buf_len : cap;
     rmi_value_t vals[RMI_MAX_ARGS + RMI_MAX_RET];
+    /* The decoder only fills the argument part; the return area is handed
+     * to kernel handlers as-is.  Without this memset a handler that sets
+     * a STR/BYTES result could kfree() a stale stack pointer. */
+    memset(vals, 0, sizeof(vals));
     int n = 0;
     int r = RMI_OK;
 
@@ -94,7 +98,12 @@ static int handle(struct process *p, struct rmi_msg *m, uint8_t *buf) {
                 r = RMI_ERR_NOENT;
                 break;
             }
-            r = rmi_ensure_loaded(sp);
+            /* Loading a space starts its servant (or runs its script);
+             * only the owner/kernel/servant may trigger that. */
+            if (who != RMI_PRINCIPAL_KERNEL && who != sp->owner && !rmi_is_servant(sp, who))
+                r = RMI_ERR_PERM;
+            else
+                r = rmi_ensure_loaded(sp);
             rmi_space_unref(sp);
             break;
         }
@@ -237,6 +246,29 @@ static int handle(struct process *p, struct rmi_msg *m, uint8_t *buf) {
                 break;
             }
             if (sp->kind == RMI_NAMED) {
+                rmi_space_unref(sp);
+                r = RMI_ERR_PERM;
+                break;
+            }
+            /* Only the owner of the space (or the servant the kernel just
+             * spawned for it) may become its servant.  Previously any
+             * ring-3 process could attach to a FILE/GLOBAL space and then
+             * intercept every call addressed to it. */
+            int allowed = (who == RMI_PRINCIPAL_KERNEL) || (who == sp->owner);
+            if (!allowed) {
+                uint64_t fl = spin_lock_irqsave(&rmi_lock);
+                struct rmi_servant *cur = sp->srv;
+                allowed = cur && cur->alive && cur->proc == p;
+                spin_unlock_irqrestore(&rmi_lock, fl);
+            }
+            /* The servant binary is spawned by the kernel and calls ATTACH
+             * before rmi_servant_start() has necessarily published
+             * srv->proc.  Allow the process that is being spawned for this
+             * space (matching the implementation path) during that window. */
+            if (!allowed && rmi_servant_spawning(sp) && p->exe[0] && sp->impl[0] &&
+                strcmp(p->exe, sp->impl) == 0)
+                allowed = 1;
+            if (!allowed) {
                 rmi_space_unref(sp);
                 r = RMI_ERR_PERM;
                 break;
@@ -387,7 +419,9 @@ static int handle(struct process *p, struct rmi_msg *m, uint8_t *buf) {
             uint64_t f = spin_lock_irqsave(&rmi_lock);
             struct rmi_symbol *sym = rmi_sym_find_kind(sp, m->name, RMI_SYM_VAR);
             if (!sym || !(sym->flags & RMI_SYM_SHARED)) r = RMI_ERR_NOENT;
-            else if (rmi_access_check(sym, who, false) != RMI_OK) r = RMI_ERR_ACCESS;
+            /* The mapping is installed read-write, so require write
+             * access, not just PUBLIC_READ. */
+            else if (rmi_access_check(sym, who, true) != RMI_OK) r = RMI_ERR_ACCESS;
             else r = rmi_shm_map_fd(sym, p);
             spin_unlock_irqrestore(&rmi_lock, f);
             rmi_space_unref(sp);

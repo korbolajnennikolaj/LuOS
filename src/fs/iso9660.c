@@ -166,7 +166,7 @@ static void rr_scan(iso9660_fs_t *fs, const uint8_t *recp, char *name, size_t na
         if (!ce_len || ce_off >= ISO9660_BLOCK_SIZE) break;
         if (!ce_buf) ce_buf = kmalloc(ISO9660_BLOCK_SIZE);
         if (!ce_buf || read_iso_block(fs, ce_lba, ce_buf) != FS_OK) break;
-        if (ce_off + ce_len > ISO9660_BLOCK_SIZE) ce_len = ISO9660_BLOCK_SIZE - ce_off;
+        if (ce_len > ISO9660_BLOCK_SIZE - ce_off) ce_len = ISO9660_BLOCK_SIZE - ce_off;
         area = ce_buf + ce_off;
         len = ce_len;
     }

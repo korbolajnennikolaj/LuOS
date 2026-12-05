@@ -70,6 +70,11 @@ int rmi_value_dup(const rmi_value_t *src, rmi_value_t *dst) {
         if (!p) return RMI_ERR_NOMEM;
         memcpy(p, src->u.s, n);
         dst->u.s = p;
+        /* Keep the byte length in sync with the shortened string.  A STR
+         * decoded from the wire carries the wire length in u.b.len; if it
+         * contains an embedded NUL the duplicate is shorter, and a later
+         * STR->BYTES coercion used to copy past the new allocation. */
+        dst->u.b.len = (uint32_t)(n - 1);
     } else if (src->type == RMI_BYTES && src->u.b.len) {
         uint8_t *p = kmalloc(src->u.b.len);
         if (!p) return RMI_ERR_NOMEM;

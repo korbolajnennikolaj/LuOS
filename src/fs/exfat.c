@@ -1298,7 +1298,14 @@ static void load_bitmap(exfat_fs_t *fs) {
         LOG_WARNING("%s: allocation bitmap missing or too small, mounting read-only", fs->dev->name);
         return;
     }
-    uint32_t clusters = clusters_for(fs, fs->bitmap_length);
+    /* clusters_for() returns uint32_t; a bitmap length taken from the
+     * image can be much larger and used to be truncated silently, making
+     * the buffer smaller than the loop below expects.  Do the arithmetic
+     * in 64 bits and reject a bitmap that is larger than necessary. */
+    uint64_t clusters64 = (fs->bitmap_length + fs->cluster_size - 1) / fs->cluster_size;
+    if (clusters64 == 0 || clusters64 > UINT32_MAX) return;
+    if (fs->bitmap_length > need + fs->cluster_size) return;
+    uint32_t clusters = (uint32_t)clusters64;
     uint8_t *bm = kmalloc((size_t)clusters * fs->cluster_size);
     if (!bm) return;
     memset(bm, 0, (size_t)clusters * fs->cluster_size);

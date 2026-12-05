@@ -247,7 +247,7 @@ void rmi_proc_exit_hook(struct process *p) {
     while (puts-- > 0) proc_put(p);
 }
 
-int rmi_servant_call(struct rmi_space *sp, int sym_index, rmi_principal_t caller, const rmi_value_t *args,
+int rmi_servant_call(struct rmi_space *sp, const char *fn, rmi_principal_t caller, const rmi_value_t *args,
                      int nargs, rmi_value_t *ret, int cap, int *nret) {
     if (nret) *nret = 0;
     struct rmi_servant *srv = sp->srv;
@@ -257,7 +257,7 @@ int rmi_servant_call(struct rmi_space *sp, int sym_index, rmi_principal_t caller
         srv = sp->srv;
         if (!srv || !srv->attached || !srv->alive) return RMI_ERR_NOTLOADED;
     }
-    if (sym_index < 0 || sym_index >= sp->nsyms) return RMI_ERR_NOENT;
+    if (!fn || !fn[0]) return RMI_ERR_NOENT;
 
     int size = rmi_wire_size(args, nargs);
     if (size < 0) return size;
@@ -272,7 +272,7 @@ int rmi_servant_call(struct rmi_space *sp, int sym_index, rmi_principal_t caller
     req->args_len = (uint32_t)rmi_wire_encode(req->args, (uint32_t)size, args, nargs);
     req->nargs = nargs;
     req->caller = caller;
-    strncpy(req->fn, sp->syms[sym_index].name, sizeof(req->fn) - 1);
+    strncpy(req->fn, fn, sizeof(req->fn) - 1);
 
     uint64_t f = spin_lock_irqsave(&rmi_lock);
     if (!srv->attached || !srv->alive) {

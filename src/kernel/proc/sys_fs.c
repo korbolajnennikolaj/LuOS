@@ -62,6 +62,9 @@ static long do_write(struct ufile *f, uint64_t ubuf, uint64_t n, int64_t off, bo
     if (f->ops->write_user && !positional) return f->ops->write_user(f, ubuf, n);
     if ((f->flags & LX_O_ACCMODE) == LX_O_RDONLY) return -LX_EBADF;
     if (positional ? !f->ops->pwrite : !f->ops->write) return -LX_EINVAL;
+    /* pwrite64/pwritev take a signed offset; a negative value used to be
+     * cast to uint64_t and reach the filesystem as a huge position. */
+    if (positional && off < 0) return -LX_EINVAL;
     if (!n) return 0;
     if (!user_range_ok(ubuf, n)) return -LX_EFAULT;
 

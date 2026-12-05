@@ -508,6 +508,22 @@ bool limine_video_take_damage(uint32_t rect[4])
     return any;
 }
 
+/* The firmware (Limine) scanout buffer.  While the console may have been
+ * retargeted to a DRM framebuffer by the GPU stack, this one stays mapped
+ * to the boot framebuffer; RMI display.blit() draws into it so that a
+ * ring-3 software renderer is visible without a KMS present. */
+bool limine_video_fw_info(uint8_t** pixels, uint32_t* width, uint32_t* height, uint32_t* pitch)
+{
+    if (!firmware_base || !firmware_width || !firmware_height) return false;
+    uint64_t flags = spin_lock_irqsave(&video_lock);
+    if (pixels) *pixels = firmware_base;
+    if (width) *width = (uint32_t)firmware_width;
+    if (height) *height = (uint32_t)firmware_height;
+    if (pitch) *pitch = (uint32_t)firmware_pitch;
+    spin_unlock_irqrestore(&video_lock, flags);
+    return true;
+}
+
 bool limine_video_fb_info(uint8_t** pixels, uint32_t* width, uint32_t* height, uint32_t* pitch)
 {
     if (!backbuffer || !screen_width || !screen_height) return false;

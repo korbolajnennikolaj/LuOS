@@ -87,7 +87,14 @@ static int sfn_read(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, in
     uint32_t count = (uint32_t)arg_int(a, n, 2, 1);
     if (!count || count > RMI_STORAGE_MAX_SECTORS) return RMI_ERR_INVAL;
     if (!d->sector_size || lba >= d->sector_count || count > d->sector_count - lba) return RMI_ERR_INVAL;
-    uint32_t bytes = count * d->sector_size;
+    /* sector_size comes from the device (possibly a USB bridge).  Reject
+     * absurd values and do the byte count in 64 bits so count*sector_size
+     * cannot wrap into a small kmalloc. */
+    if (d->sector_size < 512 || d->sector_size > 4096 ||
+        (d->sector_size & (d->sector_size - 1)) != 0) return RMI_ERR_IO;
+    uint64_t bytes64 = (uint64_t)count * (uint64_t)d->sector_size;
+    if (bytes64 > 65024u) return RMI_ERR_TOOBIG;
+    uint32_t bytes = (uint32_t)bytes64;
     uint8_t *buf = kmalloc(bytes);
     if (!buf) return RMI_ERR_NOMEM;
     int r = block_cache_read(d, lba, count, buf);
@@ -129,7 +136,7 @@ static const struct rmi_sym_def storage_syms[] = {
     RMI_VAR_GETTER("count", RMI_INT, RMI_ACCESS_PUBLIC_READ, sget_count, NULL),
     RMI_FUNC_DEF("devices", RMI_ACCESS_PUBLIC_READ, sfn_devices, NULL, "() -> str"),
     RMI_FUNC_DEF("info", RMI_ACCESS_PUBLIC_READ, sfn_info, NULL, "(index:int) -> str"),
-    RMI_FUNC_DEF("read", RMI_ACCESS_PUBLIC_READ, sfn_read, NULL, "(index:int, lba:int, count:int) -> bytes"),
+    RMI_FUNC_DEF("read", RMI_ACCESS_PRIVATE, sfn_read, NULL, "(index:int, lba:int, count:int) -> bytes"),
     RMI_FUNC_DEF("write", RMI_ACCESS_PRIVATE, sfn_write, NULL, "(index:int, lba:int, data:bytes) -> int"),
     RMI_FUNC_DEF("flush", RMI_ACCESS_PUBLIC_RW, sfn_flush, NULL, "(index:int) -> int"),
     RMI_SYM_LAST,

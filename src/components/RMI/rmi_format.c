@@ -196,7 +196,7 @@ static int parse_typed(const char *word, char *name, size_t ncap, int *type, uin
         const char *close = strchr(bracket, ']');
         if (!close || *type != RMI_BYTES) return RMI_ERR_INVAL;
         *arr = (uint32_t)strtoul(bracket + 1, NULL, 10);
-        if (*arr == 0 || *arr > (32u << 20)) return RMI_ERR_INVAL;
+        if (*arr == 0 || *arr > RMI_MAX_BYTES) return RMI_ERR_INVAL;
     }
     return RMI_OK;
 }

@@ -114,6 +114,8 @@ int proc_spawn(const char *path, int argc, const char *const *argv, int envc, co
 int proc_spawn_abi(const char *path, int argc, const char *const *argv, int envc, const char *const *envp, int abi,
                    struct process **out);
 struct process *proc_find_pid(int pid);
+struct process *proc_find_pid_ref(int pid);
+struct process *proc_at_ref(int index);
 int proc_wait(struct process *p, int *status);
 void proc_put(struct process *p);
 

@@ -122,11 +122,12 @@ static bool attr_name_is(const uint8_t *attr, const uint16_t *name, uint8_t name
 }
 
 static int segment_load(const uint8_t *attr, uint32_t attr_len, ntfs_attr_t *out, bool first) {
+    if (attr_len < 24) return FS_ERR_CORRUPT;
     if (!attr[8]) {
         if (!first) return FS_OK;
         uint32_t vlen = rd32(attr + 16);
         uint16_t voff = rd16(attr + 20);
-        if ((uint32_t)voff + vlen > attr_len) return FS_ERR_CORRUPT;
+        if ((uint64_t)voff + vlen > attr_len) return FS_ERR_CORRUPT;
         out->resident = true;
         out->flags = rd16(attr + 12);
         out->value = kmalloc(vlen ? vlen : 1);
@@ -211,7 +212,7 @@ static const uint8_t *record_find(const uint8_t *rec, uint32_t size, uint32_t ty
         uint32_t t = rd32(a);
         if (t == NTFS_AT_END) break;
         uint32_t len = rd32(a + 4);
-        if (len < 16 || off + len > size) break;
+        if (len < 16 || len > size - off) break;
         if (t == type && attr_name_is(a, name, name_len) && (instance < 0 || rd16(a + 14) == (uint16_t)instance))
             return a;
         off += len;
@@ -394,7 +395,7 @@ static int index_scan(ntfs_fs_t *fs, uint64_t recno, ntfs_index_cb cb, void *ctx
             if (memcmp(block, "INDX", 4) != 0 || apply_fixup(block, fs->index_record_size) != FS_OK) continue;
             uint32_t eoff = rd32(block + 24);
             uint32_t ilen = rd32(block + 28);
-            if (24u + ilen > fs->index_record_size || eoff >= ilen) continue;
+            if ((uint64_t)24 + ilen > fs->index_record_size || eoff >= ilen) continue;
             stop = scan_entries(fs, block + 24 + eoff, block + 24 + ilen, cb, ctx);
         }
         if (block) kfree(block);

@@ -103,6 +103,48 @@ static int dfn_clear(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, i
     return ret_int(ret, cap, 0);
 }
 
+/* Draw a block of 32-bit pixels (0x00RRGGBB, alpha ignored) into the
+ * firmware framebuffer, optionally scaled by an integer factor.  This is
+ * the fast path for RMI programs that render on the CPU (DOOM, emulators,
+ * software renderers): each call carries at most RMI_MSG_BUF_MAX bytes,
+ * so a client splits a frame into horizontal strips and calls blit() once
+ * per strip.  Pixels are written straight into the scanout buffer; there
+ * is no copy through the GPU stack. */
+static int dfn_blit(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, int cap) {
+    (void)ctx;
+    int64_t dx = arg_int(a, n, 0, 0);
+    int64_t dy = arg_int(a, n, 1, 0);
+    int64_t w = arg_int(a, n, 2, 0);
+    int64_t h = arg_int(a, n, 3, 0);
+    int64_t scale = arg_int(a, n, 4, 1);
+    if (n < 6 || a[5].type != RMI_BYTES || !a[5].u.b.data) return RMI_ERR_INVAL;
+    const uint8_t *px = a[5].u.b.data;
+    uint32_t len = a[5].u.b.len;
+    if (w <= 0 || h <= 0 || scale < 1 || scale > 8) return RMI_ERR_INVAL;
+    if (w > 4096 || h > 4096) return RMI_ERR_INVAL;
+    if ((uint64_t)w * (uint64_t)h * 4u > (uint64_t)len) return RMI_ERR_INVAL;
+    if (dx < 0 || dy < 0) return RMI_ERR_INVAL;
+
+    uint8_t *fb = NULL;
+    uint32_t fw = 0, fh = 0, pitch = 0;
+    if (!limine_video_fw_info(&fb, &fw, &fh, &pitch) || !fb || !fw || !fh) return RMI_ERR_IO;
+    if ((uint64_t)dx >= fw || (uint64_t)dy >= fh) return RMI_ERR_INVAL;
+    if ((uint64_t)dx + (uint64_t)w * (uint64_t)scale > fw) return RMI_ERR_INVAL;
+    if ((uint64_t)dy + (uint64_t)h * (uint64_t)scale > fh) return RMI_ERR_INVAL;
+
+    for (int64_t y = 0; y < h; y++) {
+        const uint32_t *src = (const uint32_t *)(px + (uint64_t)y * (uint64_t)w * 4u);
+        for (int64_t s = 0; s < scale; s++) {
+            uint32_t *dst = (uint32_t *)(fb + (uint64_t)(dy + y * scale + s) * pitch + (uint64_t)dx * 4u);
+            for (int64_t x = 0; x < w; x++) {
+                uint32_t p = src[x] | 0xFF000000u;
+                for (int64_t k = 0; k < scale; k++) dst[x * scale + k] = p;
+            }
+        }
+    }
+    return ret_int(ret, cap, 0);
+}
+
 static const struct rmi_sym_def display_syms[] = {
     RMI_VAR_GETTER("width", RMI_INT, RMI_ACCESS_PUBLIC_READ, dget_width, NULL),
     RMI_VAR_GETTER("height", RMI_INT, RMI_ACCESS_PUBLIC_READ, dget_height, NULL),
@@ -111,6 +153,8 @@ static const struct rmi_sym_def display_syms[] = {
     RMI_FUNC_DEF("info", RMI_ACCESS_PUBLIC_READ, dfn_info, NULL, "() -> str"),
     RMI_FUNC_DEF("set_resolution", RMI_ACCESS_PUBLIC_RW, dfn_set_resolution, NULL, "(width:int, height:int) -> int"),
     RMI_FUNC_DEF("clear", RMI_ACCESS_PUBLIC_RW, dfn_clear, NULL, "() -> int"),
+    RMI_FUNC_DEF("blit", RMI_ACCESS_PUBLIC_RW, dfn_blit, NULL,
+                 "(x:int, y:int, w:int, h:int, scale:int, pixels:bytes) -> int"),
     RMI_SYM_LAST,
 };
 

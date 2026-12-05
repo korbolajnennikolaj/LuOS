@@ -157,6 +157,21 @@ static int kfn_pressed(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret,
     return ret_int(ret, cap, k->is_key_pressed((uint8_t)arg_int(a, n, 0, 0)) ? 1 : 0);
 }
 
+static int kfn_pressed_mask(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, int cap) {
+    (void)ctx;
+    (void)a;
+    (void)n;
+    struct keyboard_driver *k = kbd();
+    if (!k || !k->is_key_pressed) return RMI_ERR_NOIMPL;
+    uint8_t mask[16];
+    memset(mask, 0, sizeof(mask));
+    for (int sc = 0; sc < 128; sc++) {
+        if (k->is_key_pressed((uint8_t)sc)) mask[sc >> 3] |= (uint8_t)(1u << (sc & 7));
+    }
+    if (cap < 1) return RMI_ERR_TOOBIG;
+    return rmi_value_set_bytes(&ret[0], mask, sizeof(mask)) == RMI_OK ? 1 : RMI_ERR_NOMEM;
+}
+
 static int kfn_char(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, int cap) {
     (void)ctx;
     struct keyboard_driver *k = kbd();
@@ -200,6 +215,7 @@ static const struct rmi_sym_def keyboard_syms[] = {
     RMI_FUNC_DEF("get_key", RMI_ACCESS_PUBLIC_RW, kfn_get_key, NULL, "() -> int"),
     RMI_FUNC_DEF("key_event", RMI_ACCESS_PUBLIC_RW, kfn_key_event, NULL, "() -> str"),
     RMI_FUNC_DEF("pressed", RMI_ACCESS_PUBLIC_READ, kfn_pressed, NULL, "(scancode:int) -> int"),
+    RMI_FUNC_DEF("pressed_mask", RMI_ACCESS_PUBLIC_READ, kfn_pressed_mask, NULL, "() -> bytes"),
     RMI_FUNC_DEF("char", RMI_ACCESS_PUBLIC_READ, kfn_char, NULL, "(scancode:int) -> int"),
     RMI_FUNC_DEF("set_leds", RMI_ACCESS_PUBLIC_RW, kfn_set_leds, NULL, "(caps:int, num:int, scroll:int) -> int"),
     RMI_FUNC_DEF("state", RMI_ACCESS_PUBLIC_READ, kfn_state, NULL, "() -> str"),

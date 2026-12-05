@@ -44,6 +44,22 @@ int proc_count(void) {
     return n;
 }
 
+/* Same lookups, but return a reference the caller must drop with
+ * proc_put().  RMI's process space copies fields after releasing the
+ * table lock, so it must keep the process alive across that window. */
+struct process *proc_at_ref(int index) {
+    int n = 0;
+    struct process *r = NULL;
+    uint64_t f = spin_lock_irqsave(&proc_table_lock);
+    for (int i = 0; i < PROC_TABLE_MAX; i++) {
+        if (!proc_table[i]) continue;
+        if (n++ == index) { r = proc_table[i]; break; }
+    }
+    if (r) __atomic_fetch_add(&r->refs, 1, __ATOMIC_ACQ_REL);
+    spin_unlock_irqrestore(&proc_table_lock, f);
+    return r;
+}
+
 struct process *proc_at(int index) {
     int n = 0;
     struct process *r = NULL;
@@ -173,6 +189,22 @@ static char *kstrdup_n(const char *s) {
     char *d = kmalloc(n + 1);
     if (d) memcpy(d, s, n + 1);
     return d;
+}
+
+struct process *proc_find_pid_ref(int pid) {
+    if (pid <= 0) return NULL;
+    uint64_t f = spin_lock_irqsave(&proc_table_lock);
+    struct process *found = NULL;
+    for (int i = 0; i < PROC_TABLE_MAX; i++) {
+        struct process *p = proc_table[i];
+        if (p && p->pid == pid && !p->done) {
+            found = p;
+            break;
+        }
+    }
+    if (found) __atomic_fetch_add(&found->refs, 1, __ATOMIC_ACQ_REL);
+    spin_unlock_irqrestore(&proc_table_lock, f);
+    return found;
 }
 
 struct process *proc_find_pid(int pid) {

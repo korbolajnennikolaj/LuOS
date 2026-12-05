@@ -3,6 +3,7 @@
 
 #include "components/RMI/rmi_spaces.h"
 #include "drivers/Input/mouse_driver.h"
+#include "kernel/programs/service_mouse_updater.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -111,6 +112,30 @@ static int mfn_type(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, in
     return ret_str(ret, cap, t == USB_MOUSE ? "usb" : t == PS2_MOUSE ? "ps2" : t == VIRTUAL_MOUSE ? "virtual" : "none");
 }
 
+/* Accumulated relative motion since the previous take().  The kernel's
+ * mouse updater service absorbs every PS/2 packet and clears the
+ * backend's deltas; a ring-3 consumer therefore cannot poll mouse.x/y
+ * (they are always ~0) but must drain the updater's own accumulator.
+ * Returns 15 bytes: int32 dx, int32 dy, int32 wheel, then three bytes
+ * for left/right/middle buttons. */
+static int mfn_take(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, int cap) {
+    (void)ctx;
+    (void)a;
+    (void)n;
+    mouse_sample_t s;
+    memset(&s, 0, sizeof(s));
+    mouse_updater_take(&s);
+    uint8_t b[15];
+    memcpy(b, &s.dx, 4);
+    memcpy(b + 4, &s.dy, 4);
+    memcpy(b + 8, &s.wheel, 4);
+    b[12] = s.btn_left ? 1 : 0;
+    b[13] = s.btn_right ? 1 : 0;
+    b[14] = s.btn_middle ? 1 : 0;
+    if (cap < 1) return RMI_ERR_TOOBIG;
+    return rmi_value_set_bytes(&ret[0], b, sizeof(b)) == RMI_OK ? 1 : RMI_ERR_NOMEM;
+}
+
 static const struct rmi_sym_def mouse_syms[] = {
     RMI_VAR_GETTER("x", RMI_INT, RMI_ACCESS_PUBLIC_READ, mget_x, NULL),
     RMI_VAR_GETTER("y", RMI_INT, RMI_ACCESS_PUBLIC_READ, mget_y, NULL),
@@ -120,6 +145,7 @@ static const struct rmi_sym_def mouse_syms[] = {
     RMI_VAR_GETTER("middle", RMI_INT, RMI_ACCESS_PUBLIC_READ, mget_middle, NULL),
     RMI_FUNC_DEF("state", RMI_ACCESS_PUBLIC_READ, mfn_state, NULL, "() -> str"),
     RMI_FUNC_DEF("reset", RMI_ACCESS_PUBLIC_RW, mfn_reset, NULL, "() -> int"),
+    RMI_FUNC_DEF("take", RMI_ACCESS_PUBLIC_READ, mfn_take, NULL, "() -> bytes"),
     RMI_FUNC_DEF("type", RMI_ACCESS_PUBLIC_READ, mfn_type, NULL, "() -> str"),
     RMI_SYM_LAST,
 };

@@ -215,7 +215,7 @@ int rmi_access_check(const struct rmi_symbol *sym, rmi_principal_t who, bool wri
 bool rmi_is_servant(struct rmi_space *sp, rmi_principal_t who);
 int rmi_access_default_for(struct rmi_space *sp);
 
-int rmi_dispatch_call(struct rmi_space *sp, int sym_index, rmi_principal_t caller, const rmi_value_t *args,
+int rmi_dispatch_call(struct rmi_space *sp, const char *fname, rmi_principal_t caller, const rmi_value_t *args,
                       int nargs, rmi_value_t *ret, int cap, int *nret);
 int rmi_ensure_loaded(struct rmi_space *sp);
 int rmi_servant_spawning(struct rmi_space *sp);
@@ -266,7 +266,7 @@ void rmi_future_put(struct rmi_future *fut);
 int rmi_call_as(rmi_space_t h, const char *fn, rmi_principal_t who, const rmi_value_t *args, int nargs, rmi_value_t *ret,
                 int cap, int *nret);
 
-int rmi_servant_call(struct rmi_space *sp, int sym_index, rmi_principal_t caller, const rmi_value_t *args,
+int rmi_servant_call(struct rmi_space *sp, const char *fn, rmi_principal_t caller, const rmi_value_t *args,
                      int nargs, rmi_value_t *ret, int cap, int *nret);
 int rmi_servant_start(struct rmi_space *sp);
 struct rmi_servant *rmi_servant_attach(struct rmi_space *sp, struct process *proc);
@@ -280,6 +280,8 @@ void rmi_proc_exit_hook(struct process *p);
 int rmi_shm_create(struct rmi_symbol *sym, uint32_t size);
 void rmi_shm_destroy(struct rmi_symbol *sym);
 int rmi_shm_read(struct rmi_symbol *sym, void *buf, uint32_t n, uint64_t off);
+int rmi_shm_read_ufile(struct ufile *f, void *buf, uint32_t n, uint64_t off);
+int rmi_shm_write_ufile(struct ufile *f, const void *buf, uint32_t n, uint64_t off);
 int rmi_shm_write(struct rmi_symbol *sym, const void *buf, uint32_t n, uint64_t off);
 void *rmi_shm_kernel_ptr(struct rmi_symbol *sym, uint32_t index);
 int rmi_shm_map_fd(struct rmi_symbol *sym, struct process *proc);

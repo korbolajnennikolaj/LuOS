@@ -301,7 +301,8 @@ static int ext4_op_readdir(fs_dir_t *dir, fs_dirent_t *out) {
         }
 
         ext4_dirent_raw_t *de = (ext4_dirent_raw_t *)(it->blockbuf + off);
-        if (de->rec_len < 8) return FS_ERR_CORRUPT;
+        if (de->rec_len < 8 || off + de->rec_len > fs->block_size) return FS_ERR_CORRUPT;
+        if (de->name_len > de->rec_len - 8) { it->pos += de->rec_len; continue; }
         it->pos += de->rec_len;
 
         if (de->inode == 0 || de->name_len == 0) continue;

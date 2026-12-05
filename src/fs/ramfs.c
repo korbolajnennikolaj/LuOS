@@ -9,6 +9,7 @@
 #include <string.h>
 
 #define RAMFS_MIN_CAPACITY 256u
+#define RAMFS_MAX_FILE_SIZE (256u << 20)
 
 static ramfs_node_t *node_new(const char *name, bool is_dir) {
     ramfs_node_t *n = kmalloc(sizeof(ramfs_node_t));
@@ -101,8 +102,12 @@ static int resolve_parent(ramfs_fs_t *fs, const char *path, ramfs_node_t **paren
 
 static int node_reserve(ramfs_fs_t *fs, ramfs_node_t *n, uint64_t size) {
     if (size <= n->capacity) return FS_OK;
+    if (size > RAMFS_MAX_FILE_SIZE) return FS_ERR_NOSPACE;
     uint64_t cap = n->capacity ? n->capacity : RAMFS_MIN_CAPACITY;
-    while (cap < size) cap *= 2;
+    while (cap < size) {
+        if (cap > UINT64_MAX / 2) return FS_ERR_NOSPACE;
+        cap *= 2;
+    }
     uint8_t *p = krealloc(n->data, (size_t)cap);
     if (!p) return FS_ERR_NOSPACE;
     memset(p + n->capacity, 0, (size_t)(cap - n->capacity));
@@ -190,6 +195,8 @@ static int64_t ramfs_op_write(fs_file_t *f, const void *buf, uint64_t size) {
     ramfs_node_t *n = rf->node;
     if (size == 0) return 0;
 
+    if (f->pos > RAMFS_MAX_FILE_SIZE || size > RAMFS_MAX_FILE_SIZE - f->pos)
+        return FS_ERR_NOSPACE;
     uint64_t end = f->pos + size;
     if (end > n->size) {
         int r = node_resize(rf->fs, n, end);

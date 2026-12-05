@@ -41,6 +41,21 @@ void rmi_shm_destroy(struct rmi_symbol *sym) {
     sym->shm_size = 0;
 }
 
+/* Same copy, but through a referenced ufile.  rmi_get()/rmi_set() take a
+ * reference to the memfd under the RMI lock, drop the lock, and only then
+ * touch the pages: the symbol itself may be removed in between. */
+int rmi_shm_read_ufile(struct ufile *f, void *buf, uint32_t n, uint64_t off) {
+    if (!f || !buf) return RMI_ERR_INVAL;
+    int64_t r = f->ops->pread(f, buf, n, off);
+    return r < 0 ? RMI_ERR_IO : (int)r;
+}
+
+int rmi_shm_write_ufile(struct ufile *f, const void *buf, uint32_t n, uint64_t off) {
+    if (!f || !buf) return RMI_ERR_INVAL;
+    int64_t r = f->ops->pwrite(f, buf, n, off);
+    return r < 0 ? RMI_ERR_IO : (int)r;
+}
+
 int rmi_shm_read(struct rmi_symbol *sym, void *buf, uint32_t n, uint64_t off) {
     if (!sym->shm || !buf) return RMI_ERR_INVAL;
     if (off >= sym->shm_size) return 0;

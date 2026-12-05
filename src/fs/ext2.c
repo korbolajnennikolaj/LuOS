@@ -122,6 +122,7 @@ static int read_inode(ext2_fs_t *fs, uint32_t ino, ext2_inode_t *out) {
     uint64_t block = gd.bg_inode_table + byte_off / fs->block_size;
     uint32_t off = (uint32_t)(byte_off % fs->block_size);
 
+    if (off + sizeof(ext2_inode_t) > fs->block_size) return FS_ERR_CORRUPT;
     if (fs->dev->read_sectors(fs->dev, block * fs->sectors_per_block, fs->sectors_per_block, fs->scratch) != 0) {
         LOG_ERROR("%s: failed to read inode %u", fs->dev->name, ino);
         return FS_ERR_IO;
@@ -142,6 +143,7 @@ static int write_inode(ext2_fs_t *fs, uint32_t ino, const ext2_inode_t *in) {
     uint64_t block = gd.bg_inode_table + byte_off / fs->block_size;
     uint32_t off = (uint32_t)(byte_off % fs->block_size);
 
+    if (off + sizeof(ext2_inode_t) > fs->block_size) return FS_ERR_CORRUPT;
     if (fs->dev->read_sectors(fs->dev, block * fs->sectors_per_block, fs->sectors_per_block, fs->scratch) != 0)
         return FS_ERR_IO;
     memcpy(fs->scratch + off, in, sizeof(ext2_inode_t) <= fs->inode_size ? sizeof(ext2_inode_t) : fs->inode_size);
@@ -984,7 +986,8 @@ static int ext2_op_readdir(fs_dir_t *dir, fs_dirent_t *out) {
         }
 
         ext2_dirent_t *de = (ext2_dirent_t *)(it->blockbuf + off);
-        if (de->rec_len < EXT2_DIR_MIN_REC_LEN || off + de->rec_len > fs->block_size) {
+        if (de->rec_len < EXT2_DIR_MIN_REC_LEN || off + de->rec_len > fs->block_size ||
+            de->name_len > de->rec_len - 8) {
             it->pos = (uint64_t)(lblk + 1) * fs->block_size;
             continue;
         }
@@ -1274,6 +1277,22 @@ int ext2_mount(struct block_device *dev, fs_t *out) {
     fs->blocks_count = sb.s_blocks_count;
     fs->inode_size = (sb.s_rev_level >= 1 && sb.s_inode_size >= sizeof(ext2_inode_t)) ? sb.s_inode_size : EXT2_GOOD_OLD_INODE_SIZE;
     fs->desc_size = (sb.s_rev_level >= 1 && sb.s_desc_size >= EXT2_DESC_SIZE_V0) ? sb.s_desc_size : EXT2_DESC_SIZE_V0;
+    /* The inode and group-descriptor sizes come from the image.  They are
+     * used to address a buffer of one block, so they must fit in a block
+     * and be a power of two; otherwise read_inode/write_inode walk past
+     * the scratch buffer. */
+    if (sb.s_rev_level >= 1) {
+        if (sb.s_inode_size < 128 || sb.s_inode_size > fs->block_size ||
+            (sb.s_inode_size & (sb.s_inode_size - 1)) != 0) {
+            kfree(fs);
+            return FS_ERR_CORRUPT;
+        }
+        if (sb.s_desc_size < EXT2_DESC_SIZE_V0 || sb.s_desc_size > fs->block_size ||
+            (sb.s_desc_size & (sb.s_desc_size - 1)) != 0) {
+            kfree(fs);
+            return FS_ERR_CORRUPT;
+        }
+    }
     fs->has_filetype = (sb.s_feature_incompat & EXT2_FEATURE_INCOMPAT_FILETYPE) != 0;
     fs->has_journal = (sb.s_feature_compat & EXT2_FEATURE_COMPAT_HAS_JOURNAL) != 0;
 

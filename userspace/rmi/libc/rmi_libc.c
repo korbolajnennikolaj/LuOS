@@ -676,6 +676,8 @@ int close(int fd) {
 long read(int fd, void *buf, size_t n) {
     rmi_space_t sp = space_named(&sp_fs, "fs");
     if (!sp) return -1;
+    /* The fs space caps one read at RMI_FS_MAX_READ (60000) bytes. */
+    if (n > 60000) n = 60000;
     rmi_value_t a[2], ret[1];
     memset(a, 0, sizeof(a));
     memset(ret, 0, sizeof(ret));
@@ -918,13 +920,24 @@ int fclose(FILE *f) {
 size_t fread(void *ptr, size_t size, size_t n, FILE *f) {
     if (!f || !ptr || !size) return 0;
     size_t want = size * n;
-    long got = read(f->fd, ptr, want);
-    if (got < 0) {
-        f->err = 1;
-        return 0;
+    size_t got = 0;
+    /* The RMI fs space returns at most RMI_MSG_BUF_MAX (64 KiB) per call,
+     * so a large read (a DOOM WAD lump, for example) arrives in several
+     * pieces.  fread() must behave like POSIX fread(): keep going until
+     * the whole request is satisfied or EOF. */
+    while (got < want) {
+        long r = read(f->fd, (unsigned char *)ptr + got, want - got);
+        if (r < 0) {
+            f->err = 1;
+            break;
+        }
+        if (r == 0) {
+            f->eof = 1;
+            break;
+        }
+        got += (size_t)r;
     }
-    if ((size_t)got < want) f->eof = 1;
-    return (size_t)got / size;
+    return got / size;
 }
 
 size_t fwrite(const void *ptr, size_t size, size_t n, FILE *f) {

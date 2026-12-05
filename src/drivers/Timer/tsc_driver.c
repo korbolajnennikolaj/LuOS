@@ -292,6 +292,14 @@ static uint64_t tsc_from_pit_driver(void) {
 }
 
 struct tsc_driver* return_tsc_driver(){
+    /* The TSC frequency never changes at runtime, but this accessor used
+     * to recalibrate (HPET + PM timer + PIT, ~90 ms and one log line) on
+     * every call.  Anything that reads the clock through RMI -- DOOM's
+     * 35 Hz game loop, for example -- would spend almost all of its time
+     * recalibrating.  Calibrate once and cache the result. */
+    static int calibrated = 0;
+    if (calibrated && tsc_ticks_per_ms) return &tsc_driver_loaded;
+
     uint64_t val[TSC_MAX_SOURCES] = { 0 };
     uint64_t period_fs = 0;
     volatile uint64_t *hpet = tsc_find_hpet(&period_fs);
@@ -322,6 +330,7 @@ struct tsc_driver* return_tsc_driver(){
              (unsigned long long)tsc_ticks_per_ms, (unsigned long long)(tsc_ticks_per_ms / 1000),
              hpet ? "present" : "absent");
 
+    calibrated = 1;
     return &tsc_driver_loaded;
 };
 

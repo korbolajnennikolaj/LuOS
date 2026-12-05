@@ -278,7 +278,12 @@ static struct ps2_keyboard_state *keyboard_get_state(void) {
 
 static bool keyboard_is_key_pressed(uint8_t scancode) {
     if (scancode >= 128) return false;
-    return key_held[scancode];
+    /* Extended (E0-prefixed) keys such as the arrow keys and the numeric
+     * keypad cursor block live in ext_held[], not in key_held[].  Report
+     * them here too so a caller that asks "is scancode X held?" (the RMI
+     * keyboard space, and through it DOOM's input polling) sees the arrow
+     * keys as well. */
+    return key_held[scancode] || ext_held[scancode];
 }
 
 static bool keyboard_is_ext_key_pressed(uint16_t ext_code) {
