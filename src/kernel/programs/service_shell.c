@@ -45,6 +45,7 @@ static void shell_term_print(const char *s, uint32_t color);
 #include "components/Memory/vmm.h"
 #include "components/Memory/heap.h"
 #include "kernel/proc/initfs.h"
+#include "components/RMI/rmi_internal.h"
 #include "components/ACPI/acpi.h"
 #include "components/ACPI/power.h"
 #include "components/ACPI/hpet_acpi.h"
@@ -76,8 +77,13 @@ extern void luos_lua_test(lua_State *L);
 
 #include "mp_luos.h"
 
-static lua_State *g_lua = (void*)0;
-static int g_mpy_ready = 0;
+/* No interpreter is kept between commands: every one-shot command (lua-run,
+ * lua-file, run, python-run, python-file and the test suites) opens its own
+ * Lua state or MicroPython runtime and closes it when the script has ended,
+ * so no global, no module and no byte of interpreter heap survives into the
+ * next script.  These flags only record what the boot probe found. */
+static int g_lua_ok = 0;
+static int g_mpy_ok = 0;
 
 static int str_cmp(const char* a, const char* b) {
     while (*a && *b && *a == *b) { a++; b++; }
@@ -167,7 +173,7 @@ static void draw_system_info(struct limine_video_driver* video, struct rtc_drive
     video->printf(vendor, LIMINE_COLOR_LIGHT_MAGENTA);
 
     video->printf(" | Lua: ", LIMINE_COLOR_LIGHT_GRAY);
-    video->printf(g_lua ? "OK" : "N/A", g_lua ? LIMINE_COLOR_LIGHT_GREEN : LIMINE_COLOR_LIGHT_RED);
+    video->printf(g_lua_ok ? "OK" : "N/A", g_lua_ok ? LIMINE_COLOR_LIGHT_GREEN : LIMINE_COLOR_LIGHT_RED);
 
     video->printf("\n----------------------------------------------------------------\n", LIMINE_COLOR_DARK_GRAY);
 }
@@ -379,6 +385,7 @@ static void help_grp_script(void) {
     help_row(LIMINE_COLOR_LIGHT_MAGENTA, "python (py) - MicroPython REPL", "python-run CODE - run one line");
     help_row(LIMINE_COLOR_LIGHT_MAGENTA, "python-file F - run a .py file", "python-test / rmi selftest");
     help_row(LIMINE_COLOR_CYAN, "run FILE - run .lua or .py by ext", "lua-io-test - io.read() test");
+    help_row(LIMINE_COLOR_CYAN, "rmi - spaces: list, info, call, get, set", "rmi space [NAME [SYMBOL]] - inspect");
 }
 
 static void help_grp_timers(void) {
@@ -471,8 +478,67 @@ static void cmd_help(const char *arg) {
     printf_color(LIMINE_COLOR_LIGHT_RED, "help: unknown group '%s' (type 'help' for the list)\n", arg);
 }
 
+/* Opens a Lua state with the LuOS libraries and its RMI host. */
+static lua_State *shell_lua_open(void) {
+    lua_State *L = luos_lua_init();
+    if (L) luos_register_rmi_lib(L);
+    return L;
+}
+
+/* Closes a state opened with shell_lua_open(): RMI drops the callbacks the
+ * script exported into it, then the state and all it allocated is freed. */
+static void shell_lua_close(lua_State *L) {
+    if (!L) return;
+    luos_rmi_release_state(L);
+    luos_lua_close(L);
+}
+
+/* Starts the MicroPython runtime for one command or REPL session: a fresh
+ * heap and no module state.  Returns 0 when the runtime is up. */
+static int shell_mpy_begin(void) {
+    if (mp_luos_init() != 0) return -1;
+    /* The one MicroPython interpreter may be in use by the script servant
+     * of a Python space right now: wait for it like any other caller. */
+    int r = rmi_script_runtime_enter("micropython");
+    if (r != RMI_OK) {
+        printf_color(LIMINE_COLOR_LIGHT_RED, "python: the interpreter is busy (%s)\n", rmi_strerror(r));
+        return -1;
+    }
+    return 0;
+}
+
+/* Ends a runtime started with shell_mpy_begin(): RMI forgets the callbacks
+ * the scripts exported into it and the heap is freed. */
+static void shell_mpy_end(void) {
+    rmi_script_runtime_leave("micropython");
+    mp_luos_deinit();
+}
+
+/* Runs one Lua chunk in a state of its own, closed when it has ended. */
+static void cmd_lua_run(const char *code) {
+    lua_State *L = shell_lua_open();
+    if (!L) {
+        printf_color(LIMINE_COLOR_LIGHT_RED, "lua: out of memory\n");
+        return;
+    }
+    luos_lua_dostring(L, code);
+    shell_lua_close(L);
+}
+
+/* Runs one line of Python in a runtime of its own, freed when it has ended. */
+static void cmd_python_run(const char *code) {
+    if (shell_mpy_begin() != 0) {
+        printf_color(LIMINE_COLOR_LIGHT_RED, "python: out of memory\n");
+        return;
+    }
+    mp_luos_exec_str(code);
+    shell_mpy_end();
+}
+
 static void cmd_lua_test(struct limine_video_driver* video) {
-    if (!g_lua) {
+    /* one state for the whole suite, closed after its last chunk */
+    lua_State *L = shell_lua_open();
+    if (!L) {
         video->printf("Lua not initialized!\n", LIMINE_COLOR_LIGHT_RED);
         return;
     }
@@ -483,44 +549,44 @@ static void cmd_lua_test(struct limine_video_driver* video) {
     printf_color(LIMINE_COLOR_LIGHT_BLUE, "============================================\n\n");
 
     printf_color(LIMINE_COLOR_AMBER, "[1] Basic types and print:\n");
-    luos_lua_dostring(g_lua, "print('  Hello from Lua on LuOS!')");
-    luos_lua_dostring(g_lua, "print('  Version: ' .. _VERSION)");
-    luos_lua_dostring(g_lua, "print('  nil = ' .. tostring(nil))");
-    luos_lua_dostring(g_lua, "print('  true = ' .. tostring(true))");
-    luos_lua_dostring(g_lua, "print('  42 = ' .. tostring(42))");
-    luos_lua_dostring(g_lua, "print('  3.14 = ' .. tostring(3.14))");
+    luos_lua_dostring(L, "print('  Hello from Lua on LuOS!')");
+    luos_lua_dostring(L, "print('  Version: ' .. _VERSION)");
+    luos_lua_dostring(L, "print('  nil = ' .. tostring(nil))");
+    luos_lua_dostring(L, "print('  true = ' .. tostring(true))");
+    luos_lua_dostring(L, "print('  42 = ' .. tostring(42))");
+    luos_lua_dostring(L, "print('  3.14 = ' .. tostring(3.14))");
     printf("\n");
 
     printf_color(LIMINE_COLOR_AMBER, "[2] Arithmetic:\n");
-    luos_lua_dostring(g_lua, "print('  2 + 2 = ' .. (2 + 2))");
-    luos_lua_dostring(g_lua, "print('  7 * 8 = ' .. (7 * 8))");
-    luos_lua_dostring(g_lua, "print('  100 / 3 = ' .. (100 / 3))");
-    luos_lua_dostring(g_lua, "print('  100 // 3 = ' .. (100 // 3))");
-    luos_lua_dostring(g_lua, "print('  2^10 = ' .. (2^10))");
-    luos_lua_dostring(g_lua, "print('  17 % 5 = ' .. (17 % 5))");
+    luos_lua_dostring(L, "print('  2 + 2 = ' .. (2 + 2))");
+    luos_lua_dostring(L, "print('  7 * 8 = ' .. (7 * 8))");
+    luos_lua_dostring(L, "print('  100 / 3 = ' .. (100 / 3))");
+    luos_lua_dostring(L, "print('  100 // 3 = ' .. (100 // 3))");
+    luos_lua_dostring(L, "print('  2^10 = ' .. (2^10))");
+    luos_lua_dostring(L, "print('  17 % 5 = ' .. (17 % 5))");
     printf("\n");
 
     printf_color(LIMINE_COLOR_AMBER, "[3] Strings:\n");
-    luos_lua_dostring(g_lua, "print('  len(\"LuOS\") = ' .. #'LuOS')");
-    luos_lua_dostring(g_lua, "print('  upper = ' .. string.upper('hello'))");
-    luos_lua_dostring(g_lua, "print('  sub = ' .. string.sub('LuOS Kernel', 1, 4))");
-    luos_lua_dostring(g_lua, "print('  rep = ' .. string.rep('*', 10))");
-    luos_lua_dostring(g_lua, "print('  format = ' .. string.format('%d + %d = %d', 2, 3, 5))");
-    luos_lua_dostring(g_lua, "print('  find = ' .. tostring(string.find('Hello World', 'World')))");
+    luos_lua_dostring(L, "print('  len(\"LuOS\") = ' .. #'LuOS')");
+    luos_lua_dostring(L, "print('  upper = ' .. string.upper('hello'))");
+    luos_lua_dostring(L, "print('  sub = ' .. string.sub('LuOS Kernel', 1, 4))");
+    luos_lua_dostring(L, "print('  rep = ' .. string.rep('*', 10))");
+    luos_lua_dostring(L, "print('  format = ' .. string.format('%d + %d = %d', 2, 3, 5))");
+    luos_lua_dostring(L, "print('  find = ' .. tostring(string.find('Hello World', 'World')))");
     printf("\n");
 
     printf_color(LIMINE_COLOR_AMBER, "[4] Tables:\n");
-    luos_lua_dostring(g_lua,
+    luos_lua_dostring(L,
         "local t = {10, 20, 30, 40, 50}\n"
         "local sum = 0\n"
         "for i, v in ipairs(t) do sum = sum + v end\n"
         "print('  sum{10..50} = ' .. sum)"
     );
-    luos_lua_dostring(g_lua,
+    luos_lua_dostring(L,
         "local t = {name='LuOS', ver='0.6', lang='Lua'}\n"
         "print('  name=' .. t.name .. ' ver=' .. t.ver .. ' lang=' .. t.lang)"
     );
-    luos_lua_dostring(g_lua,
+    luos_lua_dostring(L,
         "local t = {}\n"
         "for i = 1, 100 do t[i] = i * i end\n"
         "print('  t[100] = ' .. t[100] .. ' (should be 10000)')"
@@ -528,14 +594,14 @@ static void cmd_lua_test(struct limine_video_driver* video) {
     printf("\n");
 
     printf_color(LIMINE_COLOR_AMBER, "[5] Functions & Recursion:\n");
-    luos_lua_dostring(g_lua,
+    luos_lua_dostring(L,
         "local function fib(n)\n"
         "  if n < 2 then return n end\n"
         "  return fib(n-1) + fib(n-2)\n"
         "end\n"
         "print('  fib(20) = ' .. fib(20))"
     );
-    luos_lua_dostring(g_lua,
+    luos_lua_dostring(L,
         "local function fact(n)\n"
         "  if n <= 1 then return 1 end\n"
         "  return n * fact(n-1)\n"
@@ -545,20 +611,20 @@ static void cmd_lua_test(struct limine_video_driver* video) {
     printf("\n");
 
     printf_color(LIMINE_COLOR_AMBER, "[6] Math library:\n");
-    luos_lua_dostring(g_lua, "print('  pi = ' .. math.pi)");
-    luos_lua_dostring(g_lua, "print('  sqrt(144) = ' .. math.sqrt(144))");
-    luos_lua_dostring(g_lua, "print('  sin(pi/2) = ' .. math.sin(math.pi/2))");
-    luos_lua_dostring(g_lua, "print('  cos(0) = ' .. math.cos(0))");
-    luos_lua_dostring(g_lua, "print('  log(e) = ' .. math.log(math.exp(1)))");
-    luos_lua_dostring(g_lua, "print('  floor(3.7) = ' .. math.floor(3.7))");
-    luos_lua_dostring(g_lua, "print('  ceil(3.2) = ' .. math.ceil(3.2))");
-    luos_lua_dostring(g_lua, "print('  abs(-42) = ' .. math.abs(-42))");
-    luos_lua_dostring(g_lua, "print('  max(1,5,3) = ' .. math.max(1,5,3))");
-    luos_lua_dostring(g_lua, "print('  random(1,100) = ' .. math.random(1,100))");
+    luos_lua_dostring(L, "print('  pi = ' .. math.pi)");
+    luos_lua_dostring(L, "print('  sqrt(144) = ' .. math.sqrt(144))");
+    luos_lua_dostring(L, "print('  sin(pi/2) = ' .. math.sin(math.pi/2))");
+    luos_lua_dostring(L, "print('  cos(0) = ' .. math.cos(0))");
+    luos_lua_dostring(L, "print('  log(e) = ' .. math.log(math.exp(1)))");
+    luos_lua_dostring(L, "print('  floor(3.7) = ' .. math.floor(3.7))");
+    luos_lua_dostring(L, "print('  ceil(3.2) = ' .. math.ceil(3.2))");
+    luos_lua_dostring(L, "print('  abs(-42) = ' .. math.abs(-42))");
+    luos_lua_dostring(L, "print('  max(1,5,3) = ' .. math.max(1,5,3))");
+    luos_lua_dostring(L, "print('  random(1,100) = ' .. math.random(1,100))");
     printf("\n");
 
     printf_color(LIMINE_COLOR_AMBER, "[7] Coroutines:\n");
-    luos_lua_dostring(g_lua,
+    luos_lua_dostring(L,
         "local co = coroutine.create(function()\n"
         "  for i = 1, 3 do\n"
         "    coroutine.yield(i * 10)\n"
@@ -575,18 +641,18 @@ static void cmd_lua_test(struct limine_video_driver* video) {
     printf("\n");
 
     printf_color(LIMINE_COLOR_AMBER, "[8] Error handling (pcall):\n");
-    luos_lua_dostring(g_lua,
+    luos_lua_dostring(L,
         "local ok, err = pcall(function() error('test error') end)\n"
         "print('  pcall caught: ' .. tostring(not ok) .. ' msg: ' .. tostring(err))"
     );
-    luos_lua_dostring(g_lua,
+    luos_lua_dostring(L,
         "local ok, val = pcall(function() return 42 end)\n"
         "print('  pcall success: ' .. tostring(ok) .. ' val: ' .. tostring(val))"
     );
     printf("\n");
 
     printf_color(LIMINE_COLOR_AMBER, "[9] Metatables:\n");
-    luos_lua_dostring(g_lua,
+    luos_lua_dostring(L,
         "local Vec = {}\n"
         "Vec.__index = Vec\n"
         "function Vec.new(x, y) return setmetatable({x=x, y=y}, Vec) end\n"
@@ -598,7 +664,7 @@ static void cmd_lua_test(struct limine_video_driver* video) {
     printf("\n");
 
     printf_color(LIMINE_COLOR_AMBER, "[10] Closures & Iterators:\n");
-    luos_lua_dostring(g_lua,
+    luos_lua_dostring(L,
         "local function counter(start)\n"
         "  local n = start\n"
         "  return function()\n"
@@ -612,9 +678,9 @@ static void cmd_lua_test(struct limine_video_driver* video) {
     printf("\n");
 
     printf_color(LIMINE_COLOR_AMBER, "[11] OS library:\n");
-    luos_lua_dostring(g_lua, "print('  os.clock() = ' .. os.clock())");
-    luos_lua_dostring(g_lua, "print('  os.time() = ' .. os.time())");
-    luos_lua_dostring(g_lua,
+    luos_lua_dostring(L, "print('  os.clock() = ' .. os.clock())");
+    luos_lua_dostring(L, "print('  os.time() = ' .. os.time())");
+    luos_lua_dostring(L,
         "local ok, result = pcall(os.date, '%Y-%m-%d %H:%M:%S')\n"
         "if ok then print('  os.date() = ' .. result)\n"
         "else print('  os.date() = (error: ' .. result .. ')') end"
@@ -622,7 +688,7 @@ static void cmd_lua_test(struct limine_video_driver* video) {
     printf("\n");
 
     printf_color(LIMINE_COLOR_AMBER, "[12] Performance benchmark:\n");
-    luos_lua_dostring(g_lua,
+    luos_lua_dostring(L,
         "local t0 = os.clock()\n"
         "local sum = 0\n"
         "for i = 1, 1000000 do sum = sum + i end\n"
@@ -635,11 +701,14 @@ static void cmd_lua_test(struct limine_video_driver* video) {
     printf_color(LIMINE_COLOR_LIGHT_BLUE, "============================================\n");
     printf_color(LIMINE_COLOR_LIGHT_GREEN, "  All Lua tests completed!\n");
     printf_color(LIMINE_COLOR_LIGHT_BLUE, "============================================\n\n");
+    shell_lua_close(L);
 }
 
 static void cmd_lua_repl(struct limine_video_driver* video, struct keyboard_driver* kbd)
 {
-    if (!g_lua) {
+    /* the state lives as long as the session and is closed on exit */
+    lua_State *L = shell_lua_open();
+    if (!L) {
         video->printf("Lua not initialized!\n", LIMINE_COLOR_LIGHT_RED);
         return;
     }
@@ -654,6 +723,7 @@ static void cmd_lua_repl(struct limine_video_driver* video, struct keyboard_driv
 
         if (str_cmp(line, "exit") == 0 || str_cmp(line, "quit") == 0) {
             printf_color(LIMINE_COLOR_LIGHT_GRAY, "Leaving Lua REPL.\n\n");
+            shell_lua_close(L);
             break;
         }
 
@@ -662,38 +732,39 @@ static void cmd_lua_repl(struct limine_video_driver* video, struct keyboard_driv
         char try_expr[600];
         snprintf(try_expr, sizeof(try_expr), "return %s", line);
 
-        int status = luaL_loadstring(g_lua, try_expr);
+        int status = luaL_loadstring(L, try_expr);
         if (status == LUA_OK) {
-            luos_rmi_exec_enter(g_lua);
-            status = lua_pcall(g_lua, 0, LUA_MULTRET, 0);
-            luos_rmi_exec_leave(g_lua);
+            luos_rmi_exec_enter(L);
+            status = lua_pcall(L, 0, LUA_MULTRET, 0);
+            luos_rmi_exec_leave(L);
             if (status == LUA_OK) {
-                int nresults = lua_gettop(g_lua);
+                int nresults = lua_gettop(L);
                 if (nresults > 0) {
                     for (int i = 1; i <= nresults; i++) {
                         if (i > 1) printf("\t");
-                        const char *s = luaL_tolstring(g_lua, i, (void*)0);
+                        const char *s = luaL_tolstring(L, i, (void*)0);
                         if (s) printf("%s", s);
-                        lua_pop(g_lua, 1);
+                        lua_pop(L, 1);
                     }
                     printf("\n");
                 }
-                lua_settop(g_lua, 0);
+                lua_settop(L, 0);
             } else {
-                const char *msg = lua_tostring(g_lua, -1);
+                const char *msg = lua_tostring(L, -1);
                 if (msg) printf_color(LIMINE_COLOR_LIGHT_RED, "Error: %s\n", msg);
-                lua_pop(g_lua, 1);
+                lua_pop(L, 1);
             }
         } else {
-            lua_pop(g_lua, 1);
-            luos_lua_dostring(g_lua, line);
+            lua_pop(L, 1);
+            luos_lua_dostring(L, line);
         }
     }
 }
 
 static void cmd_python_repl(struct limine_video_driver* video, struct keyboard_driver* kbd)
 {
-    if (!g_mpy_ready) {
+    /* the runtime lives as long as the session; its heap is freed on exit */
+    if (shell_mpy_begin() != 0) {
         video->printf("MicroPython not initialized!\n", LIMINE_COLOR_LIGHT_RED);
         return;
     }
@@ -707,6 +778,7 @@ static void cmd_python_repl(struct limine_video_driver* video, struct keyboard_d
 
         if (str_cmp(line, "exit") == 0 || str_cmp(line, "quit") == 0) {
             printf_color(LIMINE_COLOR_LIGHT_GRAY, "Leaving Python REPL.\n\n");
+            shell_mpy_end();
             break;
         }
 
@@ -720,7 +792,9 @@ static void cmd_lua_io_test(struct limine_video_driver* video) {
 
     luos_console_flush_input();
 
-    if (!g_lua) {
+    /* the state is opened here and closed when the test ends */
+    lua_State *L = shell_lua_open();
+    if (!L) {
         video->printf("Lua not initialized!\n", LIMINE_COLOR_LIGHT_RED);
         return;
     }
@@ -731,7 +805,7 @@ static void cmd_lua_io_test(struct limine_video_driver* video) {
     printf_color(LIMINE_COLOR_DARK_GRAY,  "Ctrl+D ends input, Ctrl+C aborts a read.\n\n");
 
     printf_color(LIMINE_COLOR_AMBER, "[1] io.read()  - one line\n");
-    luos_lua_dostring(g_lua,
+    luos_lua_dostring(L,
         "io.write('  your name: ')\n"
         "local name = io.read()\n"
         "if name == nil then print('  (end of input)')\n"
@@ -739,7 +813,7 @@ static void cmd_lua_io_test(struct limine_video_driver* video) {
     );
 
     printf_color(LIMINE_COLOR_AMBER, "\n[2] io.read('n') - a number\n");
-    luos_lua_dostring(g_lua,
+    luos_lua_dostring(L,
         "io.write('  a number: ')\n"
         "local n = io.read('n')\n"
         "if n == nil then print('  (not a number)')\n"
@@ -747,14 +821,14 @@ static void cmd_lua_io_test(struct limine_video_driver* video) {
     );
 
     printf_color(LIMINE_COLOR_AMBER, "\n[3] io.read(5) - exactly 5 characters\n");
-    luos_lua_dostring(g_lua,
+    luos_lua_dostring(L,
         "io.write('  type 5+ chars: ')\n"
         "local s = io.read(5)\n"
         "print('  got: [' .. tostring(s) .. ']')"
     );
 
     printf_color(LIMINE_COLOR_AMBER, "\n[4] io.lines() - loop until Ctrl+D\n");
-    luos_lua_dostring(g_lua,
+    luos_lua_dostring(L,
         "print('  type a few lines, then Ctrl+D')\n"
         "local count = 0\n"
         "for line in io.lines() do\n"
@@ -765,50 +839,50 @@ static void cmd_lua_io_test(struct limine_video_driver* video) {
     );
 
     printf_color(LIMINE_COLOR_LIGHT_GREEN, "\nio test done.\n\n");
+    shell_lua_close(L);
 }
 
 static void cmd_lua_file(struct limine_video_driver* video, const char *path) {
 
     luos_console_flush_input();
 
-    if (!g_lua) {
-        video->printf("Lua not initialized!\n", LIMINE_COLOR_LIGHT_RED);
-        return;
-    }
     if (!path || path[0] == '\0') {
         printf_color(LIMINE_COLOR_LIGHT_RED, "Usage: lua-file <path.lua>\n");
+        return;
+    }
+    /* the file runs in a state of its own, closed when it has ended */
+    lua_State *L = shell_lua_open();
+    if (!L) {
+        video->printf("Lua not initialized!\n", LIMINE_COLOR_LIGHT_RED);
         return;
     }
     /* luaL_loadfile() goes through fopen(), which finds the script on a mounted
      * disk as well as in the built-in filesystem: no `mount` needed */
 
-    int status = luaL_loadfile(g_lua, path);
+    int status = luaL_loadfile(L, path);
     if (status != LUA_OK) {
-        const char *msg = lua_tostring(g_lua, -1);
+        const char *msg = lua_tostring(L, -1);
         printf_color(LIMINE_COLOR_LIGHT_RED, "lua: %s\n", msg ? msg : "load failed");
-        lua_pop(g_lua, 1);
+        lua_pop(L, 1);
         return;
     }
 
-    luos_rmi_exec_enter(g_lua);
-    status = lua_pcall(g_lua, 0, 0, 0);
-    luos_rmi_exec_leave(g_lua);
+    luos_rmi_exec_enter(L);
+    status = lua_pcall(L, 0, 0, 0);
+    luos_rmi_exec_leave(L);
     if (status != LUA_OK) {
-        const char *msg = lua_tostring(g_lua, -1);
+        const char *msg = lua_tostring(L, -1);
         printf_color(LIMINE_COLOR_LIGHT_RED, "lua: %s\n", msg ? msg : "runtime error");
-        lua_pop(g_lua, 1);
+        lua_pop(L, 1);
     }
-    lua_settop(g_lua, 0);
+    lua_settop(L, 0);
+    shell_lua_close(L);
 }
 
 static void cmd_python_file(struct limine_video_driver* video, const char *path) {
 
     luos_console_flush_input();
 
-    if (!g_mpy_ready) {
-        video->printf("MicroPython not initialized!\n", LIMINE_COLOR_LIGHT_RED);
-        return;
-    }
     if (!path || path[0] == '\0') {
         printf_color(LIMINE_COLOR_LIGHT_RED, "Usage: python-file <path.py>\n");
         return;
@@ -850,8 +924,14 @@ static void cmd_python_file(struct limine_video_driver* video, const char *path)
     fclose(fp);
     src[got] = '\0';
 
-    /* the file is an RMI script: run it inside the MicroPython runtime */
-    mp_rmi_exec_script(src);
+    /* the file is an RMI script: it runs inside a MicroPython runtime of
+     * its own, freed again when the file has ended */
+    if (shell_mpy_begin() != 0) {
+        video->printf("MicroPython not initialized!\n", LIMINE_COLOR_LIGHT_RED);
+    } else {
+        mp_rmi_exec_script(src);
+        shell_mpy_end();
+    }
     kfree(src);
 }
 
@@ -873,7 +953,8 @@ static void cmd_run_script(struct limine_video_driver* video, const char *path) 
 }
 
 static void cmd_python_test(struct limine_video_driver* video) {
-    if (!g_mpy_ready) {
+    /* the suite runs in a runtime of its own, freed after its last chunk */
+    if (shell_mpy_begin() != 0) {
         video->printf("MicroPython not initialized!\n", LIMINE_COLOR_LIGHT_RED);
         return;
     }
@@ -938,6 +1019,7 @@ static void cmd_python_test(struct limine_video_driver* video) {
     printf_color(LIMINE_COLOR_LIGHT_BLUE, "============================================\n");
     printf_color(LIMINE_COLOR_LIGHT_GREEN, "     Test suite complete.\n");
     printf_color(LIMINE_COLOR_LIGHT_BLUE, "============================================\n\n");
+    shell_mpy_end();
 }
 
 static void print_cpu_feature(struct limine_video_driver* video, const char* name, int has_feature) {
@@ -2700,10 +2782,10 @@ static void cmd_fastfetch(struct limine_video_driver* video) {
                      (unsigned long long)(ifs_files >> 20));
     }
     printf_color(c_logo, "            "); printf_color(c_label, "Lua:     ");
-    printf_color(g_lua ? c_white : 0xFFFF5555, g_lua ? LUA_VERSION " active\n" : "not loaded\n");
+    printf_color(g_lua_ok ? c_white : 0xFFFF5555, g_lua_ok ? LUA_VERSION " available\n" : "not loaded\n");
     printf_color(c_logo, "            "); printf_color(c_label, "Python:  ");
-    if (g_mpy_ready) {
-        printf_color(c_white, "MicroPython %s active\n", mp_luos_version_string());
+    if (g_mpy_ok) {
+        printf_color(c_white, "MicroPython %s available\n", mp_luos_version_string());
     } else {
         printf_color(0xFFFF5555, "not loaded\n");
     }
@@ -2750,9 +2832,11 @@ static void shell_entry(void *arg) {
 
     service_t *svc = get_shell_service();
 
-    g_lua = luos_lua_init();
-    mp_luos_init();
-    g_mpy_ready = 1;
+    /* Both interpreters are probed once so the banner can tell what is
+     * available; the probe states are closed again, every command opens
+     * its own (shell_lua_open / shell_mpy_begin). */
+    g_mpy_ok = shell_mpy_begin() == 0;
+    shell_mpy_end();
 
     struct limine_video_driver* video = get_self_driver(LIMINE_VIDEO_DRIVER, 0);
     struct rtc_driver* rtc = get_self_driver(TIMER_DRIVER, RTC_TIMER);
@@ -2768,7 +2852,9 @@ static void shell_entry(void *arg) {
     g_bind_tsc = tsc;
     mesa_start_async();
 
-    if (g_lua) luos_register_rmi_lib(g_lua);
+    lua_State *probe = shell_lua_open();
+    g_lua_ok = probe != (void*)0;
+    shell_lua_close(probe);
 
     session_start_tsc = tsc ? tsc->get_tsc_ms() : 0;
 
@@ -2783,16 +2869,16 @@ static void shell_entry(void *arg) {
     video->printf("[OK]\n", LIMINE_COLOR_LIGHT_GREEN);
 
     video->printf(" > Initializing "LUA_VERSION"... ", LIMINE_COLOR_WHITE);
-    video->printf(g_lua ? "[OK]\n" : "[FAIL]\n",
-                  g_lua ? LIMINE_COLOR_LIGHT_GREEN : LIMINE_COLOR_LIGHT_RED);
+    video->printf(g_lua_ok ? "[OK]\n" : "[FAIL]\n",
+                  g_lua_ok ? LIMINE_COLOR_LIGHT_GREEN : LIMINE_COLOR_LIGHT_RED);
 
     video->printf(" > Initializing MicroPython... ", LIMINE_COLOR_WHITE);
-    video->printf(g_mpy_ready ? "[OK]\n" : "[FAIL]\n",
-                  g_mpy_ready ? LIMINE_COLOR_LIGHT_GREEN : LIMINE_COLOR_LIGHT_RED);
+    video->printf(g_mpy_ok ? "[OK]\n" : "[FAIL]\n",
+                  g_mpy_ok ? LIMINE_COLOR_LIGHT_GREEN : LIMINE_COLOR_LIGHT_RED);
 
     video->printf(" > Registering kernel.* API... ", LIMINE_COLOR_WHITE);
-    video->printf(g_lua ? "[OK]\n" : "[SKIP]\n",
-                  g_lua ? LIMINE_COLOR_LIGHT_GREEN : LIMINE_COLOR_DARK_GRAY);
+    video->printf(g_lua_ok ? "[OK]\n" : "[SKIP]\n",
+                  g_lua_ok ? LIMINE_COLOR_LIGHT_GREEN : LIMINE_COLOR_DARK_GRAY);
 
     video->printf(" > HPET:     ", LIMINE_COLOR_LIGHT_GRAY);
     if (hpet && hpet->is_hpet_available()) {
@@ -2820,9 +2906,9 @@ static void shell_entry(void *arg) {
     }
 
     video->printf(" > Lua:      ", LIMINE_COLOR_LIGHT_GRAY);
-    video->printf(g_lua ? LUA_VERSION " ready (kernel.* API registered)\n"
+    video->printf(g_lua_ok ? LUA_VERSION " available (kernel.* API registered per script)\n"
                         : "failed to init\n",
-                  g_lua ? LIMINE_COLOR_LIGHT_GREEN : LIMINE_COLOR_LIGHT_RED);
+                  g_lua_ok ? LIMINE_COLOR_LIGHT_GREEN : LIMINE_COLOR_LIGHT_RED);
 
     char cmd_buffer[512];
 
@@ -2918,13 +3004,7 @@ static void shell_entry(void *arg) {
 
         else if (str_cmp(cmd_buffer, "lua-test") == 0) { cmd_lua_test(video); }
         else if (str_cmp(cmd_buffer, "lua") == 0) { cmd_lua_repl(video, kbd); }
-        else if (str_starts_with(cmd_buffer, "lua-run ")) {
-            if (g_lua) {
-                luos_lua_dostring(g_lua, cmd_buffer + 8);
-            } else {
-                video->printf("Lua not initialized!\n", LIMINE_COLOR_LIGHT_RED);
-            }
-        }
+        else if (str_starts_with(cmd_buffer, "lua-run ")) { cmd_lua_run(cmd_buffer + 8); }
         else if (str_starts_with(cmd_buffer, "lua-file ")) { cmd_lua_file(video, cmd_buffer + 9); }
         else if (str_starts_with(cmd_buffer, "python-file ")) { cmd_python_file(video, cmd_buffer + 12); }
         else if (str_starts_with(cmd_buffer, "py-file ")) { cmd_python_file(video, cmd_buffer + 8); }
@@ -2937,20 +3017,8 @@ static void shell_entry(void *arg) {
         else if (str_cmp(cmd_buffer, "python-test") == 0 || str_cmp(cmd_buffer, "py-test") == 0) {
             cmd_python_test(video);
         }
-        else if (str_starts_with(cmd_buffer, "python-run ")) {
-            if (g_mpy_ready) {
-                mp_luos_exec_str(cmd_buffer + 11);
-            } else {
-                video->printf("MicroPython not initialized!\n", LIMINE_COLOR_LIGHT_RED);
-            }
-        }
-        else if (str_starts_with(cmd_buffer, "py-run ")) {
-            if (g_mpy_ready) {
-                mp_luos_exec_str(cmd_buffer + 7);
-            } else {
-                video->printf("MicroPython not initialized!\n", LIMINE_COLOR_LIGHT_RED);
-            }
-        }
+        else if (str_starts_with(cmd_buffer, "python-run ")) { cmd_python_run(cmd_buffer + 11); }
+        else if (str_starts_with(cmd_buffer, "py-run ")) { cmd_python_run(cmd_buffer + 7); }
 
         else if (str_cmp(cmd_buffer, "fastfetch") == 0 ||
                  str_cmp(cmd_buffer, "ff") == 0 ||

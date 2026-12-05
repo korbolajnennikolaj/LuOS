@@ -256,10 +256,10 @@ static int handle(struct process *p, struct rmi_msg *m, uint8_t *buf) {
              * intercept every call addressed to it. */
             int allowed = (who == RMI_PRINCIPAL_KERNEL) || (who == sp->owner);
             if (!allowed) {
-                uint64_t fl = spin_lock_irqsave(&rmi_lock);
+                uint64_t fl = rmi_space_lock(sp);
                 struct rmi_servant *cur = sp->srv;
                 allowed = cur && cur->alive && cur->proc == p;
-                spin_unlock_irqrestore(&rmi_lock, fl);
+                rmi_space_unlock(sp, fl);
             }
             /* The servant binary is spawned by the kernel and calls ATTACH
              * before rmi_servant_start() has necessarily published
@@ -281,6 +281,47 @@ static int handle(struct process *p, struct rmi_msg *m, uint8_t *buf) {
             else m->space = h;
             break;
         }
+
+        /* The image that hosts the Lua and Python implementations of spaces
+         * (rmi_scriptproc.c) attaches to the space the kernel started it for. */
+        case RMI_OP_SCRIPT_ATTACH: {
+            struct rmi_space *sp = rmi_space_by_name(m->name);
+            if (!sp) {
+                r = RMI_ERR_NOENT;
+                break;
+            }
+            if (strcmp(p->exe, RMI_SCRIPT_SERVANT) != 0 || sp->kind == RMI_NAMED || !rmi_script_lang(sp->lang)) {
+                rmi_space_unref(sp);
+                r = RMI_ERR_PERM;
+                break;
+            }
+            /* Started by the kernel for this space (the spawning window), or
+             * a script space that has no servant right now: only the servant
+             * image can take it, and it runs what the space's .rmi says. */
+            if (!rmi_servant_spawning(sp)) {
+                uint64_t fl = rmi_space_lock(sp);
+                struct rmi_servant *cur = sp->srv;
+                bool taken = cur && cur->alive && cur->attached && cur->proc != p;
+                rmi_space_unlock(sp, fl);
+                if (taken) {
+                    rmi_space_unref(sp);
+                    r = RMI_ERR_ACCESS;
+                    break;
+                }
+            }
+            rmi_space_t h = rmi_space_handle(sp);
+            for (int w = 0; w < 200 && rmi_servant_spawning(sp); w++) scheduler_sleep_ms(10);
+            r = rmi_script_attach(sp, p);
+            if (r == RMI_OK) m->space = h;
+            rmi_space_unref(sp);
+            break;
+        }
+
+        /* Run the next queued piece of work (call, load, event, completion)
+         * of the spaces this process is the servant of. */
+        case RMI_OP_SCRIPT_SERVE:
+            r = rmi_script_serve(p, m->timeout_ms);
+            break;
 
         case RMI_OP_DETACH: {
             struct rmi_space *sp = NULL;
@@ -332,7 +373,10 @@ static int handle(struct process *p, struct rmi_msg *m, uint8_t *buf) {
                 r = RMI_ERR_NOENT;
                 break;
             }
+            /* rmi_lock for the subscription table, the lock of the space for
+             * the event symbol. */
             uint64_t f = spin_lock_irqsave(&rmi_lock);
+            uint64_t g = rmi_space_lock(sp);
             struct rmi_symbol *ev = rmi_sym_find_kind(sp, m->name, RMI_SYM_EVENT);
             /* Global spaces create events on demand, exactly like the
              * in-kernel rmi_subscribe() path; without this a ring-3
@@ -340,6 +384,7 @@ static int handle(struct process *p, struct rmi_msg *m, uint8_t *buf) {
             if (!ev && sp->kind == RMI_GLOBAL)
                 ev = rmi_sym_add(sp, m->name, RMI_SYM_EVENT, RMI_NIL, rmi_access_default_for(sp), who);
             int id = ev ? rmi_event_subscribe(sp, ev, who, NULL, NULL, NULL, 0, p) : RMI_ERR_NOENT;
+            rmi_space_unlock(sp, g);
             spin_unlock_irqrestore(&rmi_lock, f);
             rmi_space_unref(sp);
             if (id > 0) {
@@ -416,14 +461,14 @@ static int handle(struct process *p, struct rmi_msg *m, uint8_t *buf) {
                 r = RMI_ERR_NOENT;
                 break;
             }
-            uint64_t f = spin_lock_irqsave(&rmi_lock);
+            uint64_t f = rmi_space_lock(sp);
             struct rmi_symbol *sym = rmi_sym_find_kind(sp, m->name, RMI_SYM_VAR);
             if (!sym || !(sym->flags & RMI_SYM_SHARED)) r = RMI_ERR_NOENT;
             /* The mapping is installed read-write, so require write
              * access, not just PUBLIC_READ. */
             else if (rmi_access_check(sym, who, true) != RMI_OK) r = RMI_ERR_ACCESS;
             else r = rmi_shm_map_fd(sym, p);
-            spin_unlock_irqrestore(&rmi_lock, f);
+            rmi_space_unlock(sp, f);
             rmi_space_unref(sp);
             if (r >= 0) {
                 m->aux[0] = (uint64_t)r;

@@ -261,6 +261,45 @@ with `math`, `ctype`, `stdio`, `stdlib`, `string`, `time` and `unistd`) and `use
 `pci`, `logger`, `scheduler` and `service` modules). Shared memory buffers, asynchronous calls and event
 subscriptions are part of every binding.
 
+### Script libraries for the kernel spaces
+
+Next to the generic `rmi.call(space, "symbol", ...)` and `rmi.get(space, "name")`, both interpreters have one
+typed module per kernel space with the functions the Rust crate has: `rmi.<space>.<function>()` in Lua (the
+global `rmi` table) and in MicroPython (`import rmi`). The modules are generated from a single table,
+`include/rmi_script_wraps.h`, and forward arguments and results unchanged (binary arguments are
+`rmi.bytes(...)` in Lua and `bytes` in MicroPython). Variables of a space are zero-argument functions
+(`rmi.mouse.x()`), a function without a result returns `true` / `True`, and an RMI error is
+`nil, "message (code)"` in Lua and a `RuntimeError` in MicroPython. The C column names the symbol to pass to
+`rmi_call(rmi_attach("<space>"), "<symbol>", ...)`; "—" means that library has no typed helper for the space
+(the generic call is always available). Events of a space (`power` `shutdown`, `keyboard` `key`, `usb`
+`device_added`, ...) are subscribed with the generic `rmi.subscribe(space, "event", fn)`.
+
+| Space | Rust (`rmi::`) | C symbol | Lua and MicroPython (`rmi.<space>.`) |
+| --- | --- | --- | --- |
+| process | `process::{id, spawn, wait, kill, exit}`, `Command` | `spawn`, `kill`, `wait`, `exit`, `list`, `info`, `self` | `spawn(path, args)`, `kill(pid)`, `wait(pid)`, `exit(code)`, `list()`, `info(pid)`, `self()`, `pid()`, `count()` |
+| scheduler | `scheduler::{tasks, cores, ticks, snapshot, core_info, yield_now}` | `snapshot`, `core_info`, `yield` | `snapshot()`, `core_info(core)`, `yield()`, `tasks()`, `cores()`, `ticks()` |
+| fs | `fs::{read, read_to_string, write, remove_file, remove_dir, create_dir, create_dir_all, rename, copy, read_dir, metadata, current_dir}`, `OpenOptions`, `File` | `open`, `close`, `read`, `write`, `lseek`, `stat`, `list`, `unlink`, `rmdir`, `mkdir`, `rename`, `truncate`, `ftruncate`, `getcwd`, `chdir`, `mounts`, `mount`, `umount` | the same names: `open(path, flags, mode)`, `read(fd, len)`, `write(fd, bytes)`, `lseek(fd, off, whence)`, `stat(path)`, `unlink(path)`, `rename(from, to)`, `getcwd()`, `chdir(path)`, `mounts()` ...; plus `read_file(path)`, `write_file(path, data)`, `listdir(path)` and the flags `O_RDONLY` ... `O_DIRECTORY` |
+| console | `console::stdout()`, `Stdout::{write, write_bytes, clear, width, height, size, set_resolution, set_cursor}` | `write`, `clear`, `width`, `height`, `resolution`, `set_resolution`, `cursor` | `write(text)`, `clear()`, `width()`, `height()`, `resolution()`, `set_resolution(w, h)`, `cursor(visible)` |
+| display | — | `info`, `set_resolution`, `clear`, `blit`, `width`, `height`, `pitch`, `headless` | `info()`, `set_resolution(w, h)`, `clear()`, `blit(x, y, w, h, scale, pixels)`, `width()`, `height()`, `pitch()`, `headless()` |
+| gpu | `gpu::{devices, monitors}`, `Client::{open, call_gl, call_gl_int, call_vk, call_vk_raw, batch_begin, batch_gl, batch_vk, batch_flush, batch_result, read_pixels, gl_commands, vk_commands, gl_sig, vk_sig, api_info}` | `devices`, `monitors`, `monitor`, `modes`, `set_mode`, `set_mode_wh`, `enable`, `disable`, `brightness`, `move`, `layout_auto`, `clone`, `start_stack`, `stack_status`, `drivers`, `client_open`, `client_close`, `call_gl`, `call_gl_int`, `call_vk`, `call_vk_raw`, `batch_begin`, `batch_gl`, `batch_vk`, `batch_flush`, `batch_result`, `read_pixels`, `gl_commands`, `vk_commands`, `gl_sig`, `vk_sig`, `api_info` | `devices()`, `monitors()`, `monitor(i)`, `modes(i)`, `set_mode(i, mode)`, `set_mode_wh(i, w, h, hz)`, `enable(i, mode)`, `disable(i)`, `brightness(i, percent)`, `move(i, x, y)`, `layout_auto()`, `clone(dst, src)`, `start_stack()`, `stack_status()`, `drivers()`, `client_open(dev, api)`, `client_close(client)`, `call_gl(client, name, args)`, `call_gl_int`, `call_vk`, `call_vk_raw`, `batch_begin(client)`, `batch_gl`, `batch_vk`, `batch_flush(client, timeout)`, `batch_result(client, index)`, `read_pixels(client, x, y, w, h)`, `gl_commands()`, `vk_commands()`, `gl_sig(name)`, `vk_sig(name)`, `api_info()`; the drawing helpers of the Rust `Client` (`clear_color`, `viewport`, `draw_arrays` ...) correspond to the `gl` library |
+| keyboard | `input::{key_event, has_key, pressed, key_char, set_leds, keyboard_state, key, keyboard_type}` | `get_key`, `key_event`, `pressed`, `pressed_mask`, `char`, `set_leds`, `state` | `get_key()`, `key_event()`, `pressed(scancode)`, `pressed_mask()`, `char(scancode)`, `set_leds(caps, num, scroll)`, `state()`, `has_key()` |
+| mouse | `input::{mouse_state, mouse_x, mouse_y, mouse_wheel, mouse_left, mouse_right, mouse_middle, mouse_reset, mouse, mouse_type}` | `state`, `reset`, `take`, `type` | `x()`, `y()`, `wheel()`, `left()`, `right()`, `middle()`, `state()`, `reset()`, `take()`, `type()` |
+| audio | `audio::{device_count, default_device, route_mask, devices, device, volume, set_volume, mute, set_mute, tone, route_add, route_remove, route_reset, open, write, start, stop, drain}` | the same names | the same names: `open(dev, dir, rate, channels)`, `write(dev, bytes)`, `start(dev, dir)`, `stop(dev, dir)`, `drain(dev, timeout)`, `tone(dev, freq, ms, amp)`, `volume(dev, dir)`, `set_volume(dev, dir, value)`, `mute(dev, dir)`, `set_mute(dev, dir, value)`, `route_add(dev)`, `route_remove(dev)`, `route_reset()`, `set_output_mode(dev, mode)`, `devices()`, `device(i)` |
+| time | `time::{uptime_ms, monotonic_ns, realtime_ns, sleep_ms, sleep_ns, yield_now, date}` | `date`, `clock`, `sleep_ms`, `sleep_ns`, `yield` | `uptime_ms()`, `monotonic_ns()`, `realtime_ns()`, `sleep(ms)`, `sleep_ms(ms)`, `sleep_ns(ns)`, `yield()`, `date()`, `clock()` |
+| logger | `logger::{buffer_used, messages, dropped, dump, log, set_level, level_name}` | the same names | `dump(count)`, `log(level, message)`, `set_level(output, level)`, `level_name(level)`, `buffer_used()`, `messages()`, `dropped()` |
+| memory | `mem::heap_used` | `alloc`, `free`, `page_alloc`, `page_free` | `heap_used()`, `heap_total()`, `heap_mapped()`, `heap_grow_count()`, `total_bytes()`, `free_bytes()`, `used_bytes()`, `total_pages()`, `free_pages()`, `page_size()`, `alloc(size)`, `free(addr)`, `page_alloc(count)`, `page_free(phys, count)` |
+| pci | `pci::{count, devices, device, bars, config_read}` | the same names | `count()`, `devices()`, `device(i)`, `bars(i)`, `config_read(i, offset)` |
+| usb | `usb::{device_count, devices, device, rescan}` | the same names | `device_count()`, `devices()`, `device(i)`, `rescan()` |
+| storage | `storage::{count, devices, info, read, write, flush}` | the same names | `count()`, `devices()`, `info(i)`, `read(i, lba, count)` (returns bytes), `write(i, lba, bytes)`, `flush(i)` |
+| power | — | `shutdown`, `reboot` | `can_shutdown()`, `can_reboot()`, `shutdown(reason)`, `reboot(reason)` |
+| service | `service::{count, list, state, start, stop, restart}` | the same names | `count()`, `list()`, `state(name)`, `start(name)`, `stop(name)`, `restart(name)` |
+| kernel | — | `version`, `cpu_vendor`, `time`, `print`, `log`, `sleep`, `yield` | `version()`, `uptime_ms()`, `cpu_vendor()`, `time()`, `print(...)`, `log(...)`, `sleep(ms)`, `yield()`, `name()` |
+| any space | root library (`call`) | `rmi_call` | `rmi.call(space, "symbol", args...)` |
+
+A short smoke script for these modules ships with the `tests` initfs profile (`userspace/gfx/`):
+`run /rmi_smoke.lua` and `run /rmi_smoke.py`. It only reads state (own process, process list, uptime, working
+directory, root listing, console and display size), so it is safe to run in a running system.
+
 The Linux syscall ABI is reserved for the Mesa/GPU stack. Every other ring-3 program is spawned with the RMI
 ABI: its only syscall is the RMI doorbell (`0x4C554F53`, "LUOS" in hex); Linux syscall numbers return
 `ENOSYS`. RMI binaries are static ELF files without a `PT_INTERP`; `rmi exec PATH [ARGS...]` runs one, and a

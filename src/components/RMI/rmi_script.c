@@ -25,7 +25,7 @@ static const struct rmi_runtime_ops *runtime_for(const char *lang) {
     return NULL;
 }
 
-static const struct rmi_runtime_ops *runtime_for_lang(int lang) {
+const struct rmi_runtime_ops *rmi_runtime_for_lang(int lang) {
     for (int i = 0; i < RMI_MAX_RUNTIMES; i++)
         if (runtimes[i] && runtimes[i]->lang == lang) return runtimes[i];
     return NULL;
@@ -93,15 +93,17 @@ static void host_wait_idle(struct rmi_host *h) {
     }
 }
 
-void rmi_host_destroy(struct rmi_host *h) {
-    if (!h) return;
+static void host_destroy(struct rmi_host *h, const struct rmi_runtime_ops *expect) {
     uint64_t f = spin_lock_irqsave(&rmi_lock);
-    if (!h->used || h->destroying) {
+    if (!h->used || h->destroying || (expect && h->ops != expect)) {
         spin_unlock_irqrestore(&rmi_lock, f);
         return;
     }
     h->destroying = 1;
     spin_unlock_irqrestore(&rmi_lock, f);
+    /* no symbol may keep a callback number into this host's interpreter:
+     * the slot is reused by the next script */
+    rmi_spaces_detach_host(h);
     rmi_event_drop_host(h);
     host_wait_idle(h);
     const struct rmi_runtime_ops *ops = h->ops;
@@ -119,6 +121,20 @@ void rmi_host_destroy(struct rmi_host *h) {
         kfree(q);
         q = next;
     }
+}
+
+void rmi_host_destroy(struct rmi_host *h) {
+    if (!h) return;
+    host_destroy(h, NULL);
+}
+
+/* Ends every host of the runtime `lang`.  A singleton runtime shares one
+ * interpreter with all of its scripts; it calls this when that interpreter
+ * is destroyed, and what the scripts exported into it is dropped with it. */
+void rmi_runtime_host_destroy(const char *lang) {
+    const struct rmi_runtime_ops *ops = runtime_for(lang);
+    if (!ops) return;
+    for (int i = 0; i < RMI_MAX_HOSTS; i++) host_destroy(&hosts[i], ops);
 }
 
 static struct { struct task *t; struct rmi_host *h; } nest[RMI_MAX_HOSTS * 2];
@@ -207,7 +223,7 @@ void rmi_host_unquiesce(struct rmi_host *h) {
 
 static bool host_may_run(struct rmi_host *h) {
     struct task *t = current_task();
-    return h->used && !h->destroying && (!h->exec_task || h->exec_task == t);
+    return h->used && !h->destroying && !h->ext_task && (!h->exec_task || h->exec_task == t);
 }
 
 static int queue_for_host(struct rmi_host *h, int is_event, int cb, const char *name, const rmi_value_t *args, int nargs,
@@ -234,8 +250,65 @@ static int queue_for_host(struct rmi_host *h, int is_event, int cb, const char *
     if (h->q_tail) h->q_tail->next = q;
     else h->q_head = q;
     h->q_tail = q;
+    bool servant = h->proc != NULL;
     spin_unlock_irqrestore(&rmi_lock, f);
+    if (servant) rmi_servant_wake();
     return RMI_OK;
+}
+
+bool rmi_host_runnable(struct rmi_host *h) {
+    uint64_t f = spin_lock_irqsave(&rmi_lock);
+    bool ok = host_may_run(h);
+    spin_unlock_irqrestore(&rmi_lock, f);
+    return ok;
+}
+
+int rmi_script_runtime_enter(const char *lang) {
+    const struct rmi_runtime_ops *ops = runtime_for(lang);
+    if (!ops) return RMI_ERR_NOIMPL;
+    /* only the one interpreter of a singleton runtime is shared */
+    if (!ops->singleton) return RMI_OK;
+    struct rmi_host *h = rmi_host_create(lang);
+    if (!h) return RMI_ERR_NOMEM;
+    struct task *me = current_task();
+    uint64_t waited = 0;
+    for (;;) {
+        uint64_t f = spin_lock_irqsave(&rmi_lock);
+        bool ok = !h->destroying && (!h->ext_task || h->ext_task == me) && (!h->exec_task || h->exec_task == me);
+        if (ok) h->ext_task = me;
+        spin_unlock_irqrestore(&rmi_lock, f);
+        if (ok) return RMI_OK;
+        /* as long as a call into a script may take */
+        if (waited >= RMI_CALL_TIMEOUT_MS) return RMI_ERR_BUSY;
+        scheduler_sleep_ms(2);
+        waited += 2;
+    }
+}
+
+void rmi_script_runtime_leave(const char *lang) {
+    const struct rmi_runtime_ops *ops = runtime_for(lang);
+    if (!ops) return;
+    uint64_t f = spin_lock_irqsave(&rmi_lock);
+    for (int i = 0; i < RMI_MAX_HOSTS; i++)
+        if (hosts[i].used && hosts[i].ops == ops && hosts[i].ext_task == current_task()) hosts[i].ext_task = NULL;
+    spin_unlock_irqrestore(&rmi_lock, f);
+    rmi_servant_wake();
+}
+
+int rmi_hosts_of_process(struct process *p, struct rmi_host **out, int max) {
+    uint64_t f = spin_lock_irqsave(&rmi_lock);
+    int n = 0;
+    for (int i = 0; i < RMI_MAX_HOSTS && n < max; i++)
+        if (hosts[i].used && hosts[i].proc == p) out[n++] = &hosts[i];
+    spin_unlock_irqrestore(&rmi_lock, f);
+    return n;
+}
+
+void rmi_hosts_drop_process(struct process *p) {
+    if (!p) return;
+    struct rmi_host *mine[RMI_MAX_HOSTS];
+    int n = rmi_hosts_of_process(p, mine, RMI_MAX_HOSTS);
+    for (int i = 0; i < n; i++) rmi_host_destroy(mine[i]);
 }
 
 int rmi_script_call(struct rmi_host *h, int cb, const rmi_value_t *args, int nargs, rmi_value_t *ret, int cap, int *nret) {
@@ -263,6 +336,10 @@ int rmi_script_call(struct rmi_host *h, int cb, const rmi_value_t *args, int nar
 int rmi_script_event(struct rmi_host *h, int cb, const rmi_value_t *args, int nargs, const char *name,
                      struct rmi_space *sp, struct rmi_future *fut) {
     if (!h || !h->used) return RMI_ERR_NOENT;
+    /* The interpreter of a script servant runs on the thread of its process
+     * only: what another thread wants to run in it is queued and the
+     * servant picks it up (rmi_script_serve). */
+    if (h->proc) return queue_for_host(h, name != NULL, cb, name, args, nargs, fut);
     uint64_t f = spin_lock_irqsave(&rmi_lock);
     bool ok = host_may_run(h);
     if (ok) {
@@ -309,34 +386,37 @@ int rmi_host_pump(struct rmi_host *h) {
 }
 
 int rmi_script_load_space(struct rmi_space *sp, const char *path) {
-    const struct rmi_runtime_ops *ops = runtime_for_lang(sp->lang);
+    const struct rmi_runtime_ops *ops = rmi_runtime_for_lang(sp->lang);
     if (!ops) {
         LOG_WARNING("rmi: no %s runtime registered for '%s'", sp->lang == RMI_LANG_LUA ? "Lua" : "MicroPython", sp->impl);
         return RMI_ERR_NOTLOADED;
     }
+    struct rmi_host *h = rmi_host_create(ops->name);
+    if (!h) return RMI_ERR_NOMEM;
+    return rmi_script_load_into(sp, ops, h, path);
+}
+
+/* Runs the top level of the script `path` inside the interpreter h, which
+ * becomes the implementation of sp. */
+int rmi_script_load_into(struct rmi_space *sp, const struct rmi_runtime_ops *ops, struct rmi_host *h, const char *path) {
     char *src = NULL;
     size_t len = 0;
     int r = rmi_read_file(path, &src, &len);
     if (r != RMI_OK) return r;
-    struct rmi_host *h = rmi_host_create(ops->name);
-    if (!h) {
-        kfree(src);
-        return RMI_ERR_NOMEM;
-    }
     rmi_space_t prev_self = h->self_space;
     h->self_space = rmi_space_handle(sp);
-    uint64_t f = spin_lock_irqsave(&rmi_lock);
+    uint64_t f = rmi_space_lock(sp);
     sp->rt = h;
-    spin_unlock_irqrestore(&rmi_lock, f);
+    rmi_space_unlock(sp, f);
     rmi_host_enter(h);
     r = ops->load(h, path, src, len);
     rmi_host_leave(h);
     if (ops->singleton) h->self_space = prev_self;
     kfree(src);
     if (r != RMI_OK) {
-        f = spin_lock_irqsave(&rmi_lock);
-        sp->rt = NULL;
-        spin_unlock_irqrestore(&rmi_lock, f);
+        f = rmi_space_lock(sp);
+        if (sp->rt == h) sp->rt = NULL;
+        rmi_space_unlock(sp, f);
         if (!ops->singleton || rmi_host_space_users(h) == 0) rmi_host_destroy(h);
     }
     return r;

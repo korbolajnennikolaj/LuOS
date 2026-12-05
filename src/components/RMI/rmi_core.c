@@ -83,6 +83,7 @@ struct rmi_space *rmi_space_new(int kind, const char *name, rmi_principal_t owne
     struct rmi_space *sp = kmalloc(sizeof(*sp));
     if (!sp) return NULL;
     memset(sp, 0, sizeof(*sp));
+    spin_lock_init(&sp->lock);
     sp->index = -1;
     sp->kind = kind;
     sp->owner = owner;
@@ -147,8 +148,7 @@ void rmi_space_release(struct rmi_space *sp) {
 
 struct rmi_space *rmi_space_ref(rmi_space_t h) {
     uint64_t f = spin_lock_irqsave(&rmi_lock);
-    struct rmi_space *sp = rmi_space_deref(h);
-    if (sp) sp->refs++;
+    struct rmi_space *sp = rmi_space_ref_locked(h);
     spin_unlock_irqrestore(&rmi_lock, f);
     return sp;
 }
@@ -187,10 +187,44 @@ int rmi_host_space_users(struct rmi_host *h) {
     if (!h) return 0;
     uint64_t f = spin_lock_irqsave(&rmi_lock);
     int n = 0;
-    for (int i = 0; i < RMI_MAX_SPACES; i++)
-        if (spaces[i] && spaces[i]->rt == h) n++;
+    for (int i = 0; i < RMI_MAX_SPACES; i++) {
+        struct rmi_space *sp = spaces[i];
+        if (!sp) continue;
+        uint64_t g = rmi_space_lock(sp);
+        if (sp->rt == h) n++;
+        rmi_space_unlock(sp, g);
+    }
     spin_unlock_irqrestore(&rmi_lock, f);
     return n;
+}
+
+/* The interpreter behind script host h is going away (its lua_State is
+ * closed, the MicroPython heap is freed).  A symbol must not keep the
+ * callback number it had there: the host slot is reused by the next script
+ * and a call would then look the number up in that script's state.  What h
+ * implemented is unimplemented from here on; a space whose servant ran in
+ * h is unloaded, so its next use loads the servant again. */
+void rmi_spaces_detach_host(struct rmi_host *h) {
+    if (!h) return;
+    uint64_t f = spin_lock_irqsave(&rmi_lock);
+    for (int i = 0; i < RMI_MAX_SPACES; i++) {
+        struct rmi_space *sp = spaces[i];
+        if (!sp) continue;
+        uint64_t g = rmi_space_lock(sp);
+        for (int j = 0; j < sp->nsyms; j++) {
+            struct rmi_symbol *sym = &sp->syms[j];
+            if (sym->rt != h) continue;
+            sym->rt = NULL;
+            sym->cb = 0;
+            if (sym->host == RMI_HOST_SCRIPT) sym->host = RMI_HOST_NONE;
+        }
+        if (sp->rt == h) {
+            sp->rt = NULL;
+            sp->loaded = 0;
+        }
+        rmi_space_unlock(sp, g);
+    }
+    spin_unlock_irqrestore(&rmi_lock, f);
 }
 
 struct rmi_symbol *rmi_sym_find(struct rmi_space *sp, const char *name) {
@@ -324,7 +358,9 @@ int rmi_resolve_path(const char *base, const char *path, char *out, size_t cap) 
         strcpy(out, path);
         return RMI_OK;
     }
-    int n = snprintf(out, cap, "%s/%s", base, path);
+    /* a directory that ends with a slash (the root) takes no second one */
+    size_t bl = strlen(base);
+    int n = snprintf(out, cap, "%s%s%s", base, base[bl - 1] == '/' ? "" : "/", path);
     if (n < 0 || (size_t)n >= cap) return RMI_ERR_TOOBIG;
     return RMI_OK;
 }
@@ -420,13 +456,15 @@ static rmi_space_t import_file(const char *path, rmi_principal_t who, int depth)
     if (r < 0) return rmi_no_space(r);
     char dir[RMI_PATH_MAX];
     rmi_dir_of(norm, dir, sizeof(dir));
-    rmi_space_t h = depth >= RMI_IMPORT_DEPTH_MAX ? (rmi_set_error(RMI_ERR_INVAL), (rmi_space_t)0)
+    rmi_space_t h = depth >= RMI_IMPORT_DEPTH_MAX ? (rmi_set_error(RMI_ERR_LOOP), (rmi_space_t)0)
                                                 : rmi_parse_depth(NULL, text, dir, depth + 1);
     kfree(text);
     if (!h) return 0;
     struct rmi_space *sp = rmi_space_ref(h);
     if (sp) {
+        uint64_t g = rmi_space_lock(sp);
         snprintf(sp->path, sizeof(sp->path), "%s", norm);
+        rmi_space_unlock(sp, g);
         rmi_space_unref(sp);
     }
     (void)who;
@@ -460,7 +498,6 @@ rmi_space_t rmi_import_depth(rmi_space_kind_t kind, const char *name_or_path, in
         spin_unlock_irqrestore(&rmi_lock, f);
         struct rmi_space *ns = rmi_space_new(RMI_GLOBAL, name_or_path, who);
         if (!ns) return rmi_no_space(RMI_ERR_NOMEM);
-        ns->default_access = RMI_ACCESS_PUBLIC_RW;
         int r = rmi_space_add(ns);
         if (r < 0) {
             rmi_space_release(ns);
@@ -477,19 +514,27 @@ static void unload_space(struct rmi_space *sp) {
     rmi_servant_stop(sp);
     struct rmi_host *rt = sp->rt;
     if (rt) {
+        /* The callbacks are released after the lock: releasing runs code of
+         * the interpreter, which must not happen with a spin lock held. */
+        int cbs[RMI_MAX_SYMS];
+        int ncbs = 0;
+        uint64_t g = rmi_space_lock(sp);
         for (int i = 0; i < sp->nsyms; i++) {
             struct rmi_symbol *sym = &sp->syms[i];
-            if (sym->rt == rt) {
-                if (sym->host == RMI_HOST_SCRIPT) rmi_script_release(rt, sym->cb);
-                sym->rt = NULL;
-                sym->cb = 0;
-                if (sym->host == RMI_HOST_SCRIPT) sym->host = RMI_HOST_NONE;
-            }
+            if (sym->rt != rt) continue;
+            if (sym->host == RMI_HOST_SCRIPT && sym->cb > 0 && ncbs < RMI_MAX_SYMS) cbs[ncbs++] = sym->cb;
+            sym->rt = NULL;
+            sym->cb = 0;
+            if (sym->host == RMI_HOST_SCRIPT) sym->host = RMI_HOST_NONE;
         }
         sp->rt = NULL;
+        rmi_space_unlock(sp, g);
+        for (int i = 0; i < ncbs; i++) rmi_script_release(rt, cbs[i]);
         if (!rt->ops->singleton || rmi_host_space_users(rt) == 0) rmi_host_destroy(rt);
     }
+    uint64_t g = rmi_space_lock(sp);
     sp->loaded = 0;
+    rmi_space_unlock(sp, g);
     rmi_event_drop_space(sp);
 }
 
@@ -529,12 +574,9 @@ int rmi_list(rmi_space_kind_t kind, rmi_space_t *out, int max) {
 
 int rmi_info(rmi_space_t h, struct rmi_space_info *info) {
     if (!info) return RMI_ERR_INVAL;
-    uint64_t f = spin_lock_irqsave(&rmi_lock);
-    struct rmi_space *sp = rmi_space_deref(h);
-    if (!sp) {
-        spin_unlock_irqrestore(&rmi_lock, f);
-        return rmi_set_error(RMI_ERR_NOENT);
-    }
+    struct rmi_space *sp = rmi_space_ref(h);
+    if (!sp) return rmi_set_error(RMI_ERR_NOENT);
+    uint64_t g = rmi_space_lock(sp);
     memset(info, 0, sizeof(*info));
     strncpy(info->name, sp->name, sizeof(info->name) - 1);
     strncpy(info->path, sp->path, sizeof(info->path) - 1);
@@ -545,7 +587,8 @@ int rmi_info(rmi_space_t h, struct rmi_space_info *info) {
     info->nsyms = sp->nsyms;
     info->loaded = sp->loaded || (sp->srv && sp->srv->attached);
     info->owner = sp->owner;
-    spin_unlock_irqrestore(&rmi_lock, f);
+    rmi_space_unlock(sp, g);
+    rmi_space_unref(sp);
     return RMI_OK;
 }
 
@@ -572,30 +615,44 @@ static void sym_info_fill(const struct rmi_space *sp, const struct rmi_symbol *s
 }
 
 int rmi_symbols(rmi_space_t h, struct rmi_sym_info *out, int max) {
+    /* rmi_lock first: the subscriber count of an event lives in the
+     * subscription table, sp->lock second for the symbols themselves. */
     uint64_t f = spin_lock_irqsave(&rmi_lock);
-    struct rmi_space *sp = rmi_space_deref(h);
+    struct rmi_space *sp = rmi_space_ref_locked(h);
     if (!sp) {
         spin_unlock_irqrestore(&rmi_lock, f);
         return rmi_set_error(RMI_ERR_NOENT);
     }
+    uint64_t g = rmi_space_lock(sp);
     int n = 0;
     for (int i = 0; i < sp->nsyms && n < max; i++) sym_info_fill(sp, &sp->syms[i], &out[n++]);
     int total = sp->nsyms;
+    rmi_space_unlock(sp, g);
     spin_unlock_irqrestore(&rmi_lock, f);
+    rmi_space_unref(sp);
     return total;
 }
 
 int rmi_lookup(rmi_space_t h, const char *name, struct rmi_sym_info *out) {
     if (!name) return RMI_ERR_INVAL;
     uint64_t f = spin_lock_irqsave(&rmi_lock);
-    struct rmi_space *sp = rmi_space_deref(h);
-    struct rmi_symbol *sym = sp ? rmi_sym_find(sp, name) : NULL;
-    if (!sym) {
+    struct rmi_space *sp = rmi_space_ref_locked(h);
+    if (!sp) {
         spin_unlock_irqrestore(&rmi_lock, f);
         return rmi_set_error(RMI_ERR_NOENT);
     }
+    uint64_t g = rmi_space_lock(sp);
+    struct rmi_symbol *sym = rmi_sym_find(sp, name);
+    if (!sym) {
+        rmi_space_unlock(sp, g);
+        spin_unlock_irqrestore(&rmi_lock, f);
+        rmi_space_unref(sp);
+        return rmi_set_error(RMI_ERR_NOENT);
+    }
     if (out) sym_info_fill(sp, sym, out);
+    rmi_space_unlock(sp, g);
     spin_unlock_irqrestore(&rmi_lock, f);
+    rmi_space_unref(sp);
     return RMI_OK;
 }
 
@@ -613,15 +670,15 @@ int rmi_get(rmi_space_t h, const char *name, rmi_value_t *out) {
     struct rmi_space *sp = rmi_space_ref(h);
     if (!sp) return rmi_set_error(RMI_ERR_NOENT);
     rmi_principal_t who = rmi_principal_current();
-    uint64_t f = spin_lock_irqsave(&rmi_lock);
+    uint64_t f = rmi_space_lock(sp);
     struct rmi_symbol *sym = rmi_sym_find_kind(sp, name, RMI_SYM_VAR);
     if (!sym) {
-        spin_unlock_irqrestore(&rmi_lock, f);
+        rmi_space_unlock(sp, f);
         rmi_space_unref(sp);
         return rmi_set_error(RMI_ERR_NOENT);
     }
     if (sym->kind != RMI_SYM_VAR) {
-        spin_unlock_irqrestore(&rmi_lock, f);
+        rmi_space_unlock(sp, f);
         rmi_space_unref(sp);
         return rmi_set_error(RMI_ERR_INVAL);
     }
@@ -632,7 +689,7 @@ int rmi_get(rmi_space_t h, const char *name, rmi_value_t *out) {
              * symbol may be removed (and its shm destroyed) concurrently. */
             struct ufile *sf = sym->shm ? ufile_get(sym->shm) : NULL;
             uint32_t ssz = sym->shm_size;
-            spin_unlock_irqrestore(&rmi_lock, f);
+            rmi_space_unlock(sp, f);
             if (!sf) {
                 rmi_space_unref(sp);
                 return rmi_set_error(RMI_ERR_NOENT);
@@ -657,14 +714,14 @@ int rmi_get(rmi_space_t h, const char *name, rmi_value_t *out) {
         if (sym->flags & RMI_SYM_DYNAMIC) {
             rmi_fn_t fn = sym->fn;
             void *ctx = sym->ctx;
-            spin_unlock_irqrestore(&rmi_lock, f);
+            rmi_space_unlock(sp, f);
             r = fn ? fn(ctx, NULL, 0, out, 1) : RMI_ERR_NOIMPL;
             rmi_space_unref(sp);
             return rmi_set_error(r < 0 ? r : RMI_OK);
         }
         r = rmi_value_dup(&sym->val, out);
     }
-    spin_unlock_irqrestore(&rmi_lock, f);
+    rmi_space_unlock(sp, f);
     rmi_space_unref(sp);
     return rmi_set_error(r);
 }
@@ -674,28 +731,32 @@ int rmi_set(rmi_space_t h, const char *name, const rmi_value_t *v) {
     struct rmi_space *sp = rmi_space_ref(h);
     if (!sp) return rmi_set_error(RMI_ERR_NOENT);
     rmi_principal_t who = rmi_principal_current();
-    uint64_t f = spin_lock_irqsave(&rmi_lock);
+    uint64_t f = rmi_space_lock(sp);
     struct rmi_symbol *sym = rmi_sym_find_kind(sp, name, RMI_SYM_VAR);
     if (!sym || sym->kind != RMI_SYM_VAR) {
-        spin_unlock_irqrestore(&rmi_lock, f);
+        rmi_space_unlock(sp, f);
         rmi_space_unref(sp);
         return rmi_set_error(sym ? RMI_ERR_INVAL : RMI_ERR_NOENT);
     }
     int r = rmi_access_check(sym, who, true);
     if (r != RMI_OK) {
-        spin_unlock_irqrestore(&rmi_lock, f);
+        rmi_space_unlock(sp, f);
         rmi_space_unref(sp);
         return rmi_set_error(r);
     }
     if (sym->flags & RMI_SYM_SHARED) {
         struct ufile *sf = sym->shm ? ufile_get(sym->shm) : NULL;
-        spin_unlock_irqrestore(&rmi_lock, f);
+        uint32_t ssz = sym->shm_size;
+        rmi_space_unlock(sp, f);
         if (v->type != RMI_BYTES || !sf) {
             if (sf) ufile_put(sf);
             rmi_space_unref(sp);
             return rmi_set_error(v->type != RMI_BYTES ? RMI_ERR_INVAL : RMI_ERR_NOENT);
         }
-        r = rmi_shm_write_ufile(sf, v->u.b.data, v->u.b.len, 0);
+        /* A memfd grows on pwrite, so keep the write inside the declared
+         * buffer size as rmi_shm_write() does. */
+        uint32_t n = v->u.b.len < ssz ? v->u.b.len : ssz;
+        r = rmi_shm_write_ufile(sf, v->u.b.data, n, 0);
         ufile_put(sf);
         rmi_space_unref(sp);
         /* Same as above: a positive write length is success. */
@@ -704,7 +765,7 @@ int rmi_set(rmi_space_t h, const char *name, const rmi_value_t *v) {
     if (sym->flags & RMI_SYM_DYNAMIC) {
         rmi_fn_t fn = sym->fn;
         void *ctx = sym->ctx;
-        spin_unlock_irqrestore(&rmi_lock, f);
+        rmi_space_unlock(sp, f);
         r = fn ? fn(ctx, v, 1, NULL, 0) : RMI_ERR_NOIMPL;
         rmi_space_unref(sp);
         return rmi_set_error(r < 0 ? r : RMI_OK);
@@ -715,7 +776,7 @@ int rmi_set(rmi_space_t h, const char *name, const rmi_value_t *v) {
         rmi_value_free(&sym->val);
         sym->val = conv;
     }
-    spin_unlock_irqrestore(&rmi_lock, f);
+    rmi_space_unlock(sp, f);
     rmi_space_unref(sp);
     return rmi_set_error(r);
 }
@@ -726,20 +787,22 @@ int rmi_var(rmi_space_t h, const char *name, rmi_type_t type, const rmi_value_t 
     struct rmi_space *sp = rmi_space_ref(h);
     if (!sp) return rmi_set_error(RMI_ERR_NOENT);
     rmi_principal_t who = rmi_principal_current();
-    bool may_add = who == RMI_PRINCIPAL_KERNEL || who == sp->owner || rmi_is_servant(sp, who);
+    /* Anyone may declare a new symbol in a global space; it then belongs to
+     * its creator, and an existing name still fails with RMI_ERR_EXIST. */
+    bool may_add = sp->kind == RMI_GLOBAL || who == RMI_PRINCIPAL_KERNEL || who == sp->owner || rmi_is_servant(sp, who);
     if (!may_add) {
         rmi_space_unref(sp);
         return rmi_set_error(RMI_ERR_PERM);
     }
-    uint64_t f = spin_lock_irqsave(&rmi_lock);
+    uint64_t f = rmi_space_lock(sp);
     if (rmi_sym_find(sp, name)) {
-        spin_unlock_irqrestore(&rmi_lock, f);
+        rmi_space_unlock(sp, f);
         rmi_space_unref(sp);
         return rmi_set_error(RMI_ERR_EXIST);
     }
     struct rmi_symbol *sym = rmi_sym_add(sp, name, RMI_SYM_VAR, type, access, who);
     if (!sym) {
-        spin_unlock_irqrestore(&rmi_lock, f);
+        rmi_space_unlock(sp, f);
         rmi_space_unref(sp);
         return rmi_set_error(RMI_ERR_NOSPACE);
     }
@@ -747,7 +810,7 @@ int rmi_var(rmi_space_t h, const char *name, rmi_type_t type, const rmi_value_t 
     int r = rmi_coerce(init, type, &conv);
     if (r == RMI_OK) sym->val = conv;
     else rmi_sym_remove(sp, sym);
-    spin_unlock_irqrestore(&rmi_lock, f);
+    rmi_space_unlock(sp, f);
     rmi_space_unref(sp);
     return rmi_set_error(r);
 }
@@ -757,40 +820,43 @@ int rmi_buffer(rmi_space_t h, const char *name, uint32_t size) {
     struct rmi_space *sp = rmi_space_ref(h);
     if (!sp) return rmi_set_error(RMI_ERR_NOENT);
     rmi_principal_t who = rmi_principal_current();
-    bool may_add = who == RMI_PRINCIPAL_KERNEL || who == sp->owner || rmi_is_servant(sp, who);
+    bool may_add = sp->kind == RMI_GLOBAL || who == RMI_PRINCIPAL_KERNEL || who == sp->owner || rmi_is_servant(sp, who);
     if (!may_add) {
         rmi_space_unref(sp);
         return rmi_set_error(RMI_ERR_PERM);
     }
-    uint64_t f = spin_lock_irqsave(&rmi_lock);
+    uint64_t f = rmi_space_lock(sp);
     if (rmi_sym_find(sp, name)) {
-        spin_unlock_irqrestore(&rmi_lock, f);
+        rmi_space_unlock(sp, f);
         rmi_space_unref(sp);
         return rmi_set_error(RMI_ERR_EXIST);
     }
     struct rmi_symbol *sym = rmi_sym_add(sp, name, RMI_SYM_VAR, RMI_BYTES, 0, who);
     if (!sym) {
-        spin_unlock_irqrestore(&rmi_lock, f);
+        rmi_space_unlock(sp, f);
         rmi_space_unref(sp);
         return rmi_set_error(RMI_ERR_NOSPACE);
     }
     int r = rmi_shm_create(sym, size);
     if (r < 0) rmi_sym_remove(sp, sym);
-    spin_unlock_irqrestore(&rmi_lock, f);
+    rmi_space_unlock(sp, f);
     rmi_space_unref(sp);
     return rmi_set_error(r);
 }
 
 int rmi_access_get(rmi_space_t h, const char *name) {
-    uint64_t f = spin_lock_irqsave(&rmi_lock);
-    struct rmi_space *sp = rmi_space_deref(h);
-    struct rmi_symbol *sym = sp ? rmi_sym_find(sp, name) : NULL;
+    struct rmi_space *sp = rmi_space_ref(h);
+    if (!sp) return rmi_set_error(RMI_ERR_NOENT);
+    uint64_t f = rmi_space_lock(sp);
+    struct rmi_symbol *sym = rmi_sym_find(sp, name);
     if (!sym) {
-        spin_unlock_irqrestore(&rmi_lock, f);
+        rmi_space_unlock(sp, f);
+        rmi_space_unref(sp);
         return rmi_set_error(RMI_ERR_NOENT);
     }
     int a = sym->access;
-    spin_unlock_irqrestore(&rmi_lock, f);
+    rmi_space_unlock(sp, f);
+    rmi_space_unref(sp);
     return a;
 }
 
@@ -798,10 +864,10 @@ int rmi_access_set(rmi_space_t h, const char *name, int access) {
     struct rmi_space *sp = rmi_space_ref(h);
     if (!sp) return rmi_set_error(RMI_ERR_NOENT);
     rmi_principal_t who = rmi_principal_current();
-    uint64_t f = spin_lock_irqsave(&rmi_lock);
+    uint64_t f = rmi_space_lock(sp);
     struct rmi_symbol *sym = rmi_sym_find(sp, name);
     if (!sym) {
-        spin_unlock_irqrestore(&rmi_lock, f);
+        rmi_space_unlock(sp, f);
         rmi_space_unref(sp);
         return rmi_set_error(RMI_ERR_NOENT);
     }
@@ -809,7 +875,7 @@ int rmi_access_set(rmi_space_t h, const char *name, int access) {
     if (who != RMI_PRINCIPAL_KERNEL && who != sym->owner && who != sp->owner && !rmi_is_servant(sp, who))
         r = RMI_ERR_PERM;
     else sym->access = access & (RMI_OWNER_READ | RMI_OWNER_WRITE | RMI_PUBLIC_READ | RMI_PUBLIC_WRITE);
-    spin_unlock_irqrestore(&rmi_lock, f);
+    rmi_space_unlock(sp, f);
     rmi_space_unref(sp);
     return rmi_set_error(r);
 }
@@ -819,7 +885,9 @@ int rmi_export(rmi_space_t h, const char *fn, rmi_fn_t impl, void *ctx, const ch
     struct rmi_space *sp = rmi_space_ref(h);
     if (!sp) return rmi_set_error(RMI_ERR_NOENT);
     rmi_principal_t who = rmi_principal_current();
-    uint64_t f = spin_lock_irqsave(&rmi_lock);
+    struct rmi_host *dead = NULL;
+    int dead_cb = 0;
+    uint64_t f = rmi_space_lock(sp);
     struct rmi_symbol *sym = rmi_sym_find_kind(sp, fn, RMI_SYM_FUNC);
     int r = RMI_OK;
     if (!sym) {
@@ -835,7 +903,10 @@ int rmi_export(rmi_space_t h, const char *fn, rmi_fn_t impl, void *ctx, const ch
         r = RMI_ERR_ACCESS;
     }
     if (r == RMI_OK) {
-        if (sym->host == RMI_HOST_SCRIPT && sym->rt) rmi_script_release(sym->rt, sym->cb);
+        if (sym->host == RMI_HOST_SCRIPT && sym->rt) {
+            dead = sym->rt;
+            dead_cb = sym->cb;
+        }
         sym->host = RMI_HOST_KERNEL;
         sym->fn = impl;
         sym->ctx = ctx;
@@ -843,7 +914,8 @@ int rmi_export(rmi_space_t h, const char *fn, rmi_fn_t impl, void *ctx, const ch
         sym->cb = 0;
         if (sig && sig[0]) snprintf(sym->sig, sizeof(sym->sig), "%s", sig);
     }
-    spin_unlock_irqrestore(&rmi_lock, f);
+    rmi_space_unlock(sp, f);
+    if (dead) rmi_script_release(dead, dead_cb);
     rmi_space_unref(sp);
     return rmi_set_error(r);
 }
@@ -853,7 +925,9 @@ int rmi_export_script(rmi_space_t h, const char *fn, struct rmi_host *rt, int cb
     struct rmi_space *sp = rmi_space_ref(h);
     if (!sp) return rmi_set_error(RMI_ERR_NOENT);
     rmi_principal_t who = rt->principal;
-    uint64_t f = spin_lock_irqsave(&rmi_lock);
+    struct rmi_host *dead = NULL;
+    int dead_cb = 0;
+    uint64_t f = rmi_space_lock(sp);
     struct rmi_symbol *sym = rmi_sym_find_kind(sp, fn, RMI_SYM_FUNC);
     int r = RMI_OK;
     if (!sym) {
@@ -866,7 +940,10 @@ int rmi_export_script(rmi_space_t h, const char *fn, struct rmi_host *rt, int cb
         r = RMI_ERR_ACCESS;
     }
     if (r == RMI_OK) {
-        if (sym->rt && sym->host == RMI_HOST_SCRIPT && sym->cb != cb) rmi_script_release(sym->rt, sym->cb);
+        if (sym->rt && sym->host == RMI_HOST_SCRIPT && sym->cb != cb) {
+            dead = sym->rt;
+            dead_cb = sym->cb;
+        }
         sym->host = RMI_HOST_SCRIPT;
         sym->rt = rt;
         sym->cb = cb;
@@ -874,7 +951,8 @@ int rmi_export_script(rmi_space_t h, const char *fn, struct rmi_host *rt, int cb
         if (sym->owner == sp->owner || (sym->flags & RMI_SYM_UNDECLARED)) sym->owner = who;
         if (sig && sig[0]) snprintf(sym->sig, sizeof(sym->sig), "%s", sig);
     }
-    spin_unlock_irqrestore(&rmi_lock, f);
+    rmi_space_unlock(sp, f);
+    if (dead) rmi_script_release(dead, dead_cb);
     rmi_space_unref(sp);
     return rmi_set_error(r);
 }
@@ -883,7 +961,7 @@ static int export_binary(rmi_space_t h, const char *fn, rmi_principal_t who, con
     if (!name_ok(fn)) return rmi_set_error(RMI_ERR_INVAL);
     struct rmi_space *sp = rmi_space_ref(h);
     if (!sp) return rmi_set_error(RMI_ERR_NOENT);
-    uint64_t f = spin_lock_irqsave(&rmi_lock);
+    uint64_t f = rmi_space_lock(sp);
     struct rmi_symbol *sym = rmi_sym_find_kind(sp, fn, RMI_SYM_FUNC);
     int r = RMI_OK;
     if (!sym) {
@@ -902,7 +980,7 @@ static int export_binary(rmi_space_t h, const char *fn, rmi_principal_t who, con
         sym->owner = who;
         if (sig && sig[0]) snprintf(sym->sig, sizeof(sym->sig), "%s", sig);
     }
-    spin_unlock_irqrestore(&rmi_lock, f);
+    rmi_space_unlock(sp, f);
     rmi_space_unref(sp);
     return rmi_set_error(r);
 }
@@ -915,8 +993,16 @@ int rmi_export_servant(rmi_space_t h, const char *fn, rmi_principal_t who, const
     return export_binary(h, fn, who, sig, 0);
 }
 
+/* Load state of a space, read under its own lock. */
+static inline bool rmi_space_is_loaded(struct rmi_space *sp) {
+    uint64_t g = rmi_space_lock(sp);
+    bool loaded = sp->loaded != 0;
+    rmi_space_unlock(sp, g);
+    return loaded;
+}
+
 int rmi_ensure_loaded(struct rmi_space *sp) {
-    uint64_t f = spin_lock_irqsave(&rmi_lock);
+    uint64_t f = rmi_space_lock(sp);
     int needed = sp->lang != RMI_LANG_NONE && sp->impl[0] && !sp->loaded;
     int mine = sp->loading && sp->loader == (void *)current_task();
     int already = sp->loading && !mine;
@@ -924,23 +1010,27 @@ int rmi_ensure_loaded(struct rmi_space *sp) {
         sp->loading = 1;
         sp->loader = (void *)current_task();
     }
-    spin_unlock_irqrestore(&rmi_lock, f);
+    rmi_space_unlock(sp, f);
     if (mine) return RMI_OK;
     if (!needed) {
-        if (already && !sp->loaded) {
-            for (int i = 0; i < 100 && !sp->loaded; i++) scheduler_sleep_ms(10);
-            return sp->loaded ? RMI_OK : RMI_ERR_NOTLOADED;
+        if (already && !rmi_space_is_loaded(sp)) {
+            /* starting a servant process and its script takes longer than
+             * an in-kernel load: wait as long as a call may take */
+            for (int i = 0; i < (int)(RMI_CALL_TIMEOUT_MS / 10) && !rmi_space_is_loaded(sp); i++)
+                scheduler_sleep_ms(10);
+            return rmi_space_is_loaded(sp) ? RMI_OK : RMI_ERR_NOTLOADED;
         }
-        return sp->loaded || !sp->impl[0] ? RMI_OK : RMI_ERR_NOTLOADED;
+        return rmi_space_is_loaded(sp) || !sp->impl[0] ? RMI_OK : RMI_ERR_NOTLOADED;
     }
     int r;
-    if (sp->lang == RMI_LANG_LUA || sp->lang == RMI_LANG_PYTHON) r = rmi_script_load_space(sp, sp->impl);
+    /* a script runs in a servant process of its space (rmi_scriptproc.c) */
+    if (sp->lang == RMI_LANG_LUA || sp->lang == RMI_LANG_PYTHON) r = rmi_script_servant_start(sp);
     else r = rmi_servant_start(sp);
-    f = spin_lock_irqsave(&rmi_lock);
+    f = rmi_space_lock(sp);
     sp->loading = 0;
     sp->loader = NULL;
     if (r == RMI_OK) sp->loaded = 1;
-    spin_unlock_irqrestore(&rmi_lock, f);
+    rmi_space_unlock(sp, f);
     if (r != RMI_OK) LOG_WARNING("rmi: '%s': servant '%s' failed to load (%s)", sp->name, sp->impl, rmi_strerror(r));
     else LOG_INFO("rmi: '%s': servant '%s' loaded", sp->name, sp->impl);
     return r;
@@ -951,19 +1041,19 @@ int rmi_dispatch_call(struct rmi_space *sp, const char *fname, rmi_principal_t c
     if (nret) *nret = 0;
     if (ret && cap > 0) memset(ret, 0, sizeof(*ret) * (size_t)cap);
     for (int attempt = 0; attempt < 2; attempt++) {
-        uint64_t f = spin_lock_irqsave(&rmi_lock);
+        uint64_t f = rmi_space_lock(sp);
         /* Look the function up again and repeat the access check under the
          * same lock that protects the symbol table.  rmi_call_as() checked
          * it earlier, but the table may have changed in between (a symbol
          * can be removed and another one shifted into its place). */
         struct rmi_symbol *sym = fname ? rmi_sym_find_kind(sp, fname, RMI_SYM_FUNC) : NULL;
         if (!sym || sym->kind != RMI_SYM_FUNC) {
-            spin_unlock_irqrestore(&rmi_lock, f);
+            rmi_space_unlock(sp, f);
             return RMI_ERR_NOENT;
         }
         int ar = rmi_access_check(sym, caller, false);
         if (ar != RMI_OK) {
-            spin_unlock_irqrestore(&rmi_lock, f);
+            rmi_space_unlock(sp, f);
             return ar;
         }
         int host = sym->host;
@@ -971,7 +1061,7 @@ int rmi_dispatch_call(struct rmi_space *sp, const char *fname, rmi_principal_t c
         int cb = sym->cb;
         rmi_fn_t fn = sym->fn;
         void *ctx = sym->ctx;
-        spin_unlock_irqrestore(&rmi_lock, f);
+        rmi_space_unlock(sp, f);
         if (host == RMI_HOST_KERNEL && fn) {
             int r = fn(ctx, args, nargs, ret, cap);
             if (r < 0) return r;
@@ -979,6 +1069,14 @@ int rmi_dispatch_call(struct rmi_space *sp, const char *fname, rmi_principal_t c
             return RMI_OK;
         }
         if (host == RMI_HOST_SCRIPT && rt) {
+            /* The interpreter of a script servant runs on the thread of its
+             * process: the call goes through the queue of the servant and is
+             * answered there, with the pid of that process — unless this
+             * already is the thread of that process (a script that calls
+             * its own space must not wait for itself). */
+            struct task *me = current_task();
+            bool own_thread = me && me->proc && (struct process *)me->proc == rt->proc;
+            if (rt->proc && !own_thread) return rmi_servant_call(sp, fname, caller, args, nargs, ret, cap, nret);
             int r = rmi_script_call(rt, cb, args, nargs, ret, cap, nret);
             return r < 0 ? r : RMI_OK;
         }
@@ -997,10 +1095,10 @@ int rmi_call_as(rmi_space_t h, const char *fn, rmi_principal_t who, const rmi_va
         return rmi_set_error(RMI_ERR_INVAL);
     struct rmi_space *sp = rmi_space_ref(h);
     if (!sp) return rmi_set_error(RMI_ERR_NOENT);
-    uint64_t f = spin_lock_irqsave(&rmi_lock);
+    uint64_t f = rmi_space_lock(sp);
     struct rmi_symbol *sym = rmi_sym_find_kind(sp, fn, RMI_SYM_FUNC);
     int r = !sym ? RMI_ERR_NOENT : sym->kind != RMI_SYM_FUNC ? RMI_ERR_INVAL : rmi_access_check(sym, who, false);
-    spin_unlock_irqrestore(&rmi_lock, f);
+    rmi_space_unlock(sp, f);
     if (r == RMI_OK) r = rmi_dispatch_call(sp, fn, who, args, nargs, ret, cap, nret);
     rmi_space_unref(sp);
     return rmi_set_error(r);
@@ -1067,7 +1165,6 @@ void rmi_init(void) {
     }
     struct rmi_space *g = rmi_space_new(RMI_GLOBAL, "global", RMI_PRINCIPAL_KERNEL);
     if (g) {
-        g->default_access = RMI_ACCESS_PUBLIC_RW;
         if (rmi_space_add(g) != RMI_OK) rmi_space_release(g);
     }
     rmi_space_usb_init();

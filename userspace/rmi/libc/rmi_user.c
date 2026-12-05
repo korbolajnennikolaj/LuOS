@@ -175,6 +175,7 @@ const char *rmi_strerror(int err) {
     case RMI_ERR_PERM: return "permission denied";
     case RMI_ERR_INTR: return "interrupted";
     case RMI_ERR_NOSYS: return "not supported here";
+    case RMI_ERR_LOOP: return "@import cycle (or nested too deep)";
     default: return "unknown error";
     }
 }

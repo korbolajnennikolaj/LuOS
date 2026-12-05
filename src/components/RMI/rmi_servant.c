@@ -13,6 +13,10 @@
 
 #define RMI_MAX_SERVANTS RMI_MAX_SPACES
 
+/* The servant table is global (rmi_lock); a servant record itself and its
+ * request queue belong to one space and are protected by that space's own
+ * lock (sp->lock). */
+
 static struct rmi_servant *servants[RMI_MAX_SERVANTS];
 
 static struct rmi_space *spawning_space;
@@ -41,6 +45,7 @@ static void list_remove(struct rmi_servant *srv, struct rmi_request *req) {
     req->next = NULL;
 }
 
+/* sp->lock held: fail every request that is still queued. */
 static void fail_all_locked(struct rmi_servant *srv, int status) {
     struct rmi_request *req = srv->head;
     srv->head = srv->tail = NULL;
@@ -72,92 +77,106 @@ static int spawn_error(int lx) {
 
 void rmi_servant_stop(struct rmi_space *sp) {
     if (!sp) return;
-    uint64_t f = spin_lock_irqsave(&rmi_lock);
+    uint64_t f = rmi_space_lock(sp);
     struct rmi_servant *srv = sp->srv;
     if (!srv) {
-        spin_unlock_irqrestore(&rmi_lock, f);
+        rmi_space_unlock(sp, f);
         return;
     }
     int alive = srv->alive;
     srv->stopping = 1;
     srv->attached = 0;
     fail_all_locked(srv, RMI_ERR_NOTLOADED);
-    spin_unlock_irqrestore(&rmi_lock, f);
+    sp->loaded = 0;
+    rmi_space_unlock(sp, f);
     if (alive) {
         proc_kill(srv->proc, 0);
         for (int i = 0; i < 400 && srv->alive; i++) scheduler_sleep_ms(5);
         if (srv->alive) LOG_WARNING("rmi: '%s': servant '%s' did not exit on stop", sp->name, sp->impl);
     }
-    sp->loaded = 0;
 }
 
 void rmi_servant_release(struct rmi_space *sp) {
     if (!sp) return;
     rmi_servant_stop(sp);
-    uint64_t f = spin_lock_irqsave(&rmi_lock);
     struct rmi_servant *srv = sp->srv;
-    sp->srv = NULL;
-    if (srv) {
-        for (int i = 0; i < RMI_MAX_SERVANTS; i++)
-            if (servants[i] == srv) servants[i] = NULL;
-    }
+    if (!srv) return;
+    uint64_t f = spin_lock_irqsave(&rmi_lock);
+    for (int i = 0; i < RMI_MAX_SERVANTS; i++)
+        if (servants[i] == srv) servants[i] = NULL;
     spin_unlock_irqrestore(&rmi_lock, f);
+    sp->srv = NULL;
     kfree(srv);
 }
 
-int rmi_servant_start(struct rmi_space *sp) {
-    if (!sp->impl[0]) return RMI_ERR_NOIMPL;
-    uint64_t f = spin_lock_irqsave(&rmi_lock);
+/* Starts the servant process `exe` for space sp (argv = { exe, space name })
+ * and waits until it has attached.  Binary servants are started from their
+ * implementation, script servants from the image that hosts the
+ * interpreter (rmi_scriptproc.c). */
+static int servant_spawn(struct rmi_space *sp, const char *exe) {
+    if (!exe || !exe[0]) return RMI_ERR_NOIMPL;
+    uint64_t f = rmi_space_lock(sp);
     struct rmi_servant *srv = sp->srv;
     int ready = srv && srv->alive && srv->attached && !srv->stopping;
-    spin_unlock_irqrestore(&rmi_lock, f);
+    rmi_space_unlock(sp, f);
     if (ready) return RMI_OK;
 
     rmi_servant_stop(sp);
+    f = rmi_space_lock(sp);
     srv = sp->srv;
     if (!srv) {
+        rmi_space_unlock(sp, f);
         srv = kmalloc(sizeof(*srv));
         if (!srv) return RMI_ERR_NOMEM;
         memset(srv, 0, sizeof(*srv));
         srv->sp = sp;
-        f = spin_lock_irqsave(&rmi_lock);
+        uint64_t g = spin_lock_irqsave(&rmi_lock);
         int slot = -1;
         for (int i = 0; i < RMI_MAX_SERVANTS && slot < 0; i++)
             if (!servants[i]) slot = i;
+        f = rmi_space_lock(sp);
         if (slot < 0 || sp->srv) {
-            spin_unlock_irqrestore(&rmi_lock, f);
+            rmi_space_unlock(sp, f);
+            spin_unlock_irqrestore(&rmi_lock, g);
             kfree(srv);
             return sp->srv ? RMI_OK : RMI_ERR_NOSPACE;
         }
         servants[slot] = srv;
         sp->srv = srv;
-        spin_unlock_irqrestore(&rmi_lock, f);
+        rmi_space_unlock(sp, f);
+        spin_unlock_irqrestore(&rmi_lock, g);
+    } else {
+        rmi_space_unlock(sp, f);
     }
 
+    f = rmi_space_lock(sp);
     srv->head = srv->tail = NULL;
     srv->seq = 0;
     srv->pending = 0;
-    const char *argv[2] = { sp->impl, sp->name };
+    rmi_space_unlock(sp, f);
+    const char *argv[2] = {exe, sp->name};
     struct process *p = NULL;
-    f = spin_lock_irqsave(&rmi_lock);
+    uint64_t g = spin_lock_irqsave(&rmi_lock);
     spawning_space = sp;
-    spin_unlock_irqrestore(&rmi_lock, f);
-    int r = proc_spawn_abi(sp->impl, 2, argv, 0, NULL, PROC_ABI_RMI, &p);
+    spin_unlock_irqrestore(&rmi_lock, g);
+    int r = proc_spawn_abi(exe, 2, argv, 0, NULL, PROC_ABI_RMI, &p);
     if (r < 0) {
-        f = spin_lock_irqsave(&rmi_lock);
+        g = spin_lock_irqsave(&rmi_lock);
         spawning_space = NULL;
-        spin_unlock_irqrestore(&rmi_lock, f);
-        LOG_WARNING("rmi: '%s': cannot start servant '%s' (errno %d)", sp->name, sp->impl, -r);
+        spin_unlock_irqrestore(&rmi_lock, g);
+        LOG_WARNING("rmi: '%s': cannot start servant '%s' (errno %d)", sp->name, exe, -r);
         return spawn_error(r);
     }
-    f = spin_lock_irqsave(&rmi_lock);
+    f = rmi_space_lock(sp);
     srv->proc = p;
     srv->spawned = 1;
     srv->alive = 1;
     srv->attached = 0;
     srv->stopping = 0;
+    rmi_space_unlock(sp, f);
+    g = spin_lock_irqsave(&rmi_lock);
     spawning_space = NULL;
-    spin_unlock_irqrestore(&rmi_lock, f);
+    spin_unlock_irqrestore(&rmi_lock, g);
 
     uint64_t waited = 0;
     while (!__atomic_load_n(&srv->attached, __ATOMIC_ACQUIRE) && srv->alive && waited < RMI_ATTACH_TIMEOUT_MS) {
@@ -166,27 +185,37 @@ int rmi_servant_start(struct rmi_space *sp) {
     }
     if (!srv->attached) {
         int err = srv->alive ? RMI_ERR_TIMEOUT : RMI_ERR_IO;
-        LOG_WARNING("rmi: '%s': servant '%s' did not attach (%s)", sp->name, sp->impl,
-                    srv->alive ? "timeout" : "exited");
+        LOG_WARNING("rmi: '%s': servant '%s' did not attach (%s)", sp->name, exe, srv->alive ? "timeout" : "exited");
         rmi_servant_stop(sp);
         return err;
     }
-    LOG_INFO("rmi: '%s': servant '%s' attached (pid %d)", sp->name, sp->impl, p->pid);
+    LOG_INFO("rmi: '%s': servant '%s' attached (pid %d)", sp->name, exe, p->pid);
     return RMI_OK;
+}
+
+int rmi_servant_start(struct rmi_space *sp) {
+    return servant_spawn(sp, sp->impl);
+}
+
+int rmi_servant_start_image(struct rmi_space *sp, const char *exe) {
+    return servant_spawn(sp, exe);
 }
 
 struct rmi_servant *rmi_servant_attach(struct rmi_space *sp, struct process *proc) {
     if (!sp || !proc) return NULL;
-    uint64_t f = spin_lock_irqsave(&rmi_lock);
+    uint64_t g = spin_lock_irqsave(&rmi_lock);
+    uint64_t f = rmi_space_lock(sp);
     struct rmi_servant *srv = sp->srv;
     if (srv && srv->alive && srv->proc != proc) {
-        spin_unlock_irqrestore(&rmi_lock, f);
+        rmi_space_unlock(sp, f);
+        spin_unlock_irqrestore(&rmi_lock, g);
         return NULL;
     }
     if (!srv) {
         srv = kmalloc(sizeof(*srv));
         if (!srv) {
-            spin_unlock_irqrestore(&rmi_lock, f);
+            rmi_space_unlock(sp, f);
+            spin_unlock_irqrestore(&rmi_lock, g);
             return NULL;
         }
         memset(srv, 0, sizeof(*srv));
@@ -195,7 +224,8 @@ struct rmi_servant *rmi_servant_attach(struct rmi_space *sp, struct process *pro
         for (int i = 0; i < RMI_MAX_SERVANTS && slot < 0; i++)
             if (!servants[i]) slot = i;
         if (slot < 0) {
-            spin_unlock_irqrestore(&rmi_lock, f);
+            rmi_space_unlock(sp, f);
+            spin_unlock_irqrestore(&rmi_lock, g);
             kfree(srv);
             return NULL;
         }
@@ -209,42 +239,137 @@ struct rmi_servant *rmi_servant_attach(struct rmi_space *sp, struct process *pro
     srv->alive = 1;
     srv->attached = 1;
     srv->stopping = 0;
+    rmi_space_unlock(sp, f);
     scheduler_wake_all((void *)&srv->attached);
-    spin_unlock_irqrestore(&rmi_lock, f);
+    spin_unlock_irqrestore(&rmi_lock, g);
     return srv;
 }
 
 void rmi_servant_detach(struct rmi_servant *srv) {
     if (!srv) return;
-    uint64_t f = spin_lock_irqsave(&rmi_lock);
+    uint64_t f = rmi_space_lock(srv->sp);
     srv->attached = 0;
     fail_all_locked(srv, RMI_ERR_NOTLOADED);
     if (srv->sp) srv->sp->loaded = 0;
-    spin_unlock_irqrestore(&rmi_lock, f);
+    rmi_space_unlock(srv->sp, f);
 }
 
 void rmi_proc_exit_hook(struct process *p) {
     if (!p) return;
+    /* Every exit passes here (exit symbol, RMI exit doorbell, exit syscalls,
+     * faults, kills): keep the exit status of a child collectable and drop the
+     * records of the children this process will not collect. */
+    rmi_space_process_on_exit(p);
     int puts = 0;
     uint64_t f = spin_lock_irqsave(&rmi_lock);
     for (int i = 0; i < RMI_MAX_SERVANTS; i++) {
         struct rmi_servant *srv = servants[i];
-        if (!srv || srv->proc != p) continue;
+        if (!srv || !srv->sp) continue;
+        uint64_t g = rmi_space_lock(srv->sp);
+        if (srv->proc != p) {
+            rmi_space_unlock(srv->sp, g);
+            continue;
+        }
         srv->alive = 0;
         srv->attached = 0;
         srv->stopping = 0;
         fail_all_locked(srv, RMI_ERR_CALLBACK);
-        if (srv->sp) srv->sp->loaded = 0;
+        srv->sp->loaded = 0;
         if (srv->spawned) {
             srv->spawned = 0;
             puts++;
         }
+        rmi_space_unlock(srv->sp, g);
         scheduler_wake_all((void *)&srv->attached);
     }
     spin_unlock_irqrestore(&rmi_lock, f);
     rmi_event_drop_process(p);
     rmi_future_drop_process(p);
+    rmi_hosts_drop_process(p);
     while (puts-- > 0) proc_put(p);
+}
+
+/* Puts a prepared request into the queue of the servant of sp. */
+static int servant_enqueue(struct rmi_space *sp, struct rmi_servant *srv, struct rmi_request *req) {
+    uint64_t f = rmi_space_lock(sp);
+    if (!srv->attached || !srv->alive) {
+        rmi_space_unlock(sp, f);
+        return RMI_ERR_NOTLOADED;
+    }
+    req->seq = ++srv->seq;
+    if (srv->tail) srv->tail->next = req;
+    else srv->head = req;
+    srv->tail = req;
+    srv->pending = 1;
+    rmi_space_unlock(sp, f);
+    scheduler_wake_all((void *)&srv->pending);
+    rmi_servant_wake();
+    return RMI_OK;
+}
+
+int rmi_servants_of(struct process *p, struct rmi_space **out, int max) {
+    uint64_t f = spin_lock_irqsave(&rmi_lock);
+    int n = 0;
+    for (int i = 0; i < RMI_MAX_SERVANTS && n < max; i++) {
+        struct rmi_servant *srv = servants[i];
+        if (!srv || !srv->sp) continue;
+        uint64_t g = rmi_space_lock(srv->sp);
+        if (srv->proc == p && srv->alive && srv->attached) out[n++] = srv->sp;
+        rmi_space_unlock(srv->sp, g);
+    }
+    spin_unlock_irqrestore(&rmi_lock, f);
+    return n;
+}
+
+/* The pid of the process that runs the implementation of the space (its
+ * servant), or 0 when the space has no live servant: an in-kernel
+ * implementation, or one that is not loaded.  Spaces that share a servant
+ * (all Python spaces run in the one MicroPython process) return the same
+ * pid. */
+int rmi_servant_pid(rmi_space_t h) {
+    struct rmi_space *sp = rmi_space_ref(h);
+    if (!sp) return 0;
+    int pid = 0;
+    uint64_t f = rmi_space_lock(sp);
+    struct rmi_servant *srv = sp->srv;
+    if (srv && srv->alive && srv->attached && srv->proc) pid = srv->proc->pid;
+    rmi_space_unlock(sp, f);
+    rmi_space_unref(sp);
+    return pid;
+}
+
+/* Waits for the reply to req and takes it out of the queue; *rets is a
+ * kernel buffer the caller has to kfree(). */
+static void servant_wait(struct rmi_space *sp, struct rmi_servant *srv, struct rmi_request *req, int *status,
+                         uint8_t **rets, uint32_t *rets_len) {
+    uint64_t waited = 0;
+    int intr = 0;
+    while (!__atomic_load_n(&req->replied, __ATOMIC_ACQUIRE)) {
+        if (waited >= RMI_CALL_TIMEOUT_MS) break;
+        if (stopped()) {
+            intr = 1;
+            break;
+        }
+        scheduler_wait((void *)&req->replied, &req->replied, 100);
+        waited += 100;
+    }
+
+    uint64_t f = rmi_space_lock(sp);
+    *status = req->status;
+    *rets = req->rets;
+    *rets_len = req->rets_len;
+    req->rets = NULL;
+    if (!__atomic_load_n(&req->replied, __ATOMIC_ACQUIRE)) {
+        list_remove(srv, req);
+        bool left = false;
+        for (struct rmi_request *q = srv->head; q; q = q->next)
+            if (!q->served) left = true;
+        srv->pending = left;
+        *status = intr ? RMI_ERR_INTR : RMI_ERR_TIMEOUT;
+        *rets = NULL;
+        *rets_len = 0;
+    }
+    rmi_space_unlock(sp, f);
 }
 
 int rmi_servant_call(struct rmi_space *sp, const char *fn, rmi_principal_t caller, const rmi_value_t *args,
@@ -274,48 +399,11 @@ int rmi_servant_call(struct rmi_space *sp, const char *fn, rmi_principal_t calle
     req->caller = caller;
     strncpy(req->fn, fn, sizeof(req->fn) - 1);
 
-    uint64_t f = spin_lock_irqsave(&rmi_lock);
-    if (!srv->attached || !srv->alive) {
-        spin_unlock_irqrestore(&rmi_lock, f);
-        request_free(req);
-        return RMI_ERR_NOTLOADED;
-    }
-    req->seq = ++srv->seq;
-    if (srv->tail) srv->tail->next = req;
-    else srv->head = req;
-    srv->tail = req;
-    srv->pending = 1;
-    scheduler_wake_all((void *)&srv->pending);
-    spin_unlock_irqrestore(&rmi_lock, f);
-
-    uint64_t waited = 0;
-    int intr = 0;
-    while (!__atomic_load_n(&req->replied, __ATOMIC_ACQUIRE)) {
-        if (waited >= RMI_CALL_TIMEOUT_MS) break;
-        if (stopped()) {
-            intr = 1;
-            break;
-        }
-        scheduler_wait((void *)&req->replied, &req->replied, 100);
-        waited += 100;
-    }
-
-    f = spin_lock_irqsave(&rmi_lock);
-    int status = req->status;
-    uint8_t *rets = req->rets;
-    uint32_t rets_len = req->rets_len;
-    req->rets = NULL;
-    if (!__atomic_load_n(&req->replied, __ATOMIC_ACQUIRE)) {
-        list_remove(srv, req);
-        bool left = false;
-        for (struct rmi_request *q = srv->head; q; q = q->next)
-            if (!q->served) left = true;
-        srv->pending = left;
-        status = intr ? RMI_ERR_INTR : RMI_ERR_TIMEOUT;
-        rets = NULL;
-        rets_len = 0;
-    }
-    spin_unlock_irqrestore(&rmi_lock, f);
+    int status = servant_enqueue(sp, srv, req);
+    uint8_t *rets = NULL;
+    uint32_t rets_len = 0;
+    if (status == RMI_OK) servant_wait(sp, srv, req, &status, &rets, &rets_len);
+    request_free(req);
 
     int n = 0;
     if (status == RMI_OK) {
@@ -323,21 +411,39 @@ int rmi_servant_call(struct rmi_space *sp, const char *fn, rmi_principal_t calle
         if (status != RMI_OK) n = 0;
     }
     kfree(rets);
-    request_free(req);
     if (nret) *nret = n;
+    return status;
+}
+
+int rmi_servant_load(struct rmi_space *sp) {
+    struct rmi_servant *srv = sp->srv;
+    if (!srv) return RMI_ERR_NOTLOADED;
+    struct rmi_request *req = kmalloc(sizeof(*req));
+    if (!req) return RMI_ERR_NOMEM;
+    memset(req, 0, sizeof(*req));
+    req->kind = RMI_REQ_LOAD;
+    req->caller = RMI_PRINCIPAL_KERNEL;
+    strcpy(req->fn, RMI_LOAD_FN);
+    int status = servant_enqueue(sp, srv, req);
+    uint8_t *rets = NULL;
+    uint32_t rets_len = 0;
+    if (status == RMI_OK) servant_wait(sp, srv, req, &status, &rets, &rets_len);
+    request_free(req);
+    kfree(rets);
     return status;
 }
 
 int rmi_servant_recv(struct rmi_servant *srv, uint32_t timeout_ms, struct rmi_msg *msg, uint8_t *buf, uint32_t cap) {
     if (!srv || !msg) return RMI_ERR_INVAL;
+    struct rmi_space *sp = srv->sp;
     uint64_t waited = 0;
     for (;;) {
-        uint64_t f = spin_lock_irqsave(&rmi_lock);
+        uint64_t f = rmi_space_lock(sp);
         struct rmi_request *req = srv->head;
-        while (req && req->served) req = req->next;
+        while (req && (req->served || req->kind != RMI_REQ_CALL)) req = req->next;
         if (req) {
             if (req->args_len > cap) {
-                spin_unlock_irqrestore(&rmi_lock, f);
+                rmi_space_unlock(sp, f);
                 return RMI_ERR_TOOBIG;
             }
             req->served = 1;
@@ -353,12 +459,12 @@ int rmi_servant_recv(struct rmi_servant *srv, uint32_t timeout_ms, struct rmi_ms
             msg->aux[1] = (uint64_t)(uint32_t)req->nargs;
             strncpy(msg->name, req->fn, sizeof(msg->name) - 1);
             msg->name[sizeof(msg->name) - 1] = '\0';
-            spin_unlock_irqrestore(&rmi_lock, f);
+            rmi_space_unlock(sp, f);
             return RMI_OK;
         }
         int alive = srv->alive && srv->attached && !srv->stopping;
         int pending = srv->pending;
-        spin_unlock_irqrestore(&rmi_lock, f);
+        rmi_space_unlock(sp, f);
         if (!alive) return RMI_ERR_NOTLOADED;
         if (stopped()) return RMI_ERR_INTR;
         if (!pending) {
@@ -377,11 +483,11 @@ int rmi_servant_reply(struct rmi_servant *srv, uint32_t seq, int status, const u
         if (!copy) return RMI_ERR_NOMEM;
         memcpy(copy, buf, len);
     }
-    uint64_t f = spin_lock_irqsave(&rmi_lock);
+    uint64_t f = rmi_space_lock(srv->sp);
     struct rmi_request *req = srv->head;
     while (req && req->seq != seq) req = req->next;
     if (!req) {
-        spin_unlock_irqrestore(&rmi_lock, f);
+        rmi_space_unlock(srv->sp, f);
         kfree(copy);
         return RMI_ERR_NOENT;
     }
@@ -391,6 +497,6 @@ int rmi_servant_reply(struct rmi_servant *srv, uint32_t seq, int status, const u
     req->rets_len = status == RMI_OK ? len : 0;
     __atomic_store_n(&req->replied, 1, __ATOMIC_RELEASE);
     scheduler_wake_all((void *)&req->replied);
-    spin_unlock_irqrestore(&rmi_lock, f);
+    rmi_space_unlock(srv->sp, f);
     return RMI_OK;
 }

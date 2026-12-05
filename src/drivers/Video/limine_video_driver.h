@@ -59,6 +59,8 @@ bool limine_video_take_damage(uint32_t rect[4]);
 bool limine_video_fb_info(uint8_t** pixels, uint32_t* width, uint32_t* height, uint32_t* pitch);
 bool limine_video_fw_info(uint8_t** pixels, uint32_t* width, uint32_t* height, uint32_t* pitch);
 void limine_video_announce_damage(void);
+bool limine_video_driver_owns_scanout(void);
+void limine_video_damage_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h);
 struct driver* return_meta_limine_video_driver();
 
 #endif

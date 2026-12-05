@@ -4,18 +4,39 @@
 // modrmi.c — the MicroPython root library of RMI.
 //
 //   import rmi
-//   vol = rmi.import(rmi.FILE, "/rmi/audio_server/audio_volume_controller.rmi")
+//   vol = rmi.import_space(rmi.FILE, "/rmi/audio_server/audio_volume_controller.rmi")
 //   vol.call("set_volume", 70)            # ring-3 C servant, started on first use
 //   rmi.export("set_volume", lambda level: ..., "level:int -> int")
 //
 // MicroPython is the singleton runtime of LuOS: one interpreter serves
-// every Python script servant. The objects the kernel holds (exported
+// every Python script servant that runs while it is up. The interpreter
+// is started by mp_luos_init() for every shell command or REPL session
+// and freed by mp_luos_deinit() when that ends, so no script sees the
+// globals or the heap of an earlier one; a servant loaded in it is
+// dropped with it and loaded again on its next use. The objects the
+// kernel holds (exported
 // functions, event subscribers) live in one list that is registered as
 // a GC root; the runtime ops below hand them to the RMI core, which
 // calls them back by index (callback id = position in the list + 1).
 //
 // The header src/components/RMI/rmi.h is shared with the kernel, so the
 // C side of the API is identical here; only the object layer is new.
+//
+// On top of the generic calls every kernel space has a typed module with
+// the functions and variables of that space:
+//
+//   rmi.fs.write_file("/notes.txt", b"hello")   # helper: open, write, close
+//   rmi.process.list()                           # rmi.<space>.<function>(...)
+//   rmi.time.uptime_ms()                         # variables take no arguments
+//   rmi.fs.O_CREAT | rmi.fs.O_WRONLY             # constants of the space
+//
+// The modules are described once in include/rmi_script_wraps.h, which the
+// Lua library (src/lua/luos_rmi.c) is built from as well. rmi.<space> is an
+// object of rmi_space_type: an attribute lookup returns a callable of
+// rmi_bound_type bound to the space and the symbol. Arguments and results
+// are forwarded unchanged (binary arguments are `bytes`), a function
+// without a result returns True, and an RMI error raises RuntimeError
+// like every other rmi function.
 
 #include <string.h>
 
@@ -26,6 +47,11 @@
 #include "py/runtime.h"
 #include "py/objstr.h"
 #include "py/objtuple.h"
+#include "py/objlist.h"
+
+/* the typed modules rmi.fs, rmi.process ... share their description
+ * with the Lua library (src/lua/luos_rmi.c) */
+#include "rmi_script_wraps.h"
 #include "py/mphal.h"
 
 #include "../../../src/components/RMI/rmi.h"
@@ -117,6 +143,8 @@ static int from_mp(mp_obj_t o, rmi_value_t *v) {
 static int mp_rt_call(struct rmi_host *h, int cb, const rmi_value_t *args, int nargs, rmi_value_t *ret, int cap,
                       int *nret) {
     (void)h;
+    /* the callback objects live on the stack of the thread that runs them */
+    mp_luos_bind_thread();
     mp_obj_t fn = cb_item(cb);
     mp_obj_t a[RMI_MAX_ARGS];
     int n = nargs > RMI_MAX_ARGS ? RMI_MAX_ARGS : nargs;
@@ -156,6 +184,9 @@ static int mp_rt_event(struct rmi_host *h, int cb, const rmi_value_t *args, int 
  * be kept by the host. */
 static int mp_rt_load(struct rmi_host *h, const char *path, const char *src, size_t len) {
     (void)h;
+    /* the servant may be the first Python code of a session: start the runtime */
+    if (mp_luos_init() != 0) return RMI_ERR_NOMEM;
+    mp_luos_bind_thread();
     mp_obj_dict_t *g = mp_obj_new_dict(0);
     mp_obj_dict_store(MP_OBJ_FROM_PTR(g), MP_OBJ_NEW_QSTR(MP_QSTR___name__), mp_obj_new_str(path, strlen(path)));
 
@@ -179,11 +210,11 @@ static void mp_rt_release(struct rmi_host *h, int cb) {
 static const struct rmi_runtime_ops mp_rmi_ops = {
     "micropython",
     RMI_LANG_PYTHON,
-    1, /* singleton: one interpreter for every Python servant */
+    1, /* singleton: one interpreter for every Python servant of a session */
     mp_rt_call,
     mp_rt_event,
     mp_rt_load,
-    NULL, /* no unload: the interpreter is shared */
+    NULL, /* no unload: the interpreter is freed as a whole (mp_luos_deinit) */
     mp_rt_release,
     NULL,
 };
@@ -201,6 +232,13 @@ static void ensure_ops(void) {
  * any Python code has run, and the loader finds the runtime by language. */
 void mp_rmi_runtime_register(void) {
     ensure_ops();
+}
+
+/* Called by mp_luos_deinit() before the heap goes away: the host and the
+ * callback numbers the kernel kept in this runtime are dropped, so no call
+ * can reach into the freed interpreter. */
+void mp_rmi_runtime_release(void) {
+    rmi_runtime_host_destroy("micropython");
 }
 
 /* A .py file run from the shell (`run`, `python-file`) is an RMI script as
@@ -299,20 +337,17 @@ static mp_obj_t rmi_py_var(size_t n_args, const mp_obj_t *args) {
     return mp_const_true;
 }
 
-static mp_obj_t rmi_py_call(size_t n_args, const mp_obj_t *args) {
-    ensure_ops();
-    rmi_space_t sp = sp_arg(args[0]);
-    const char *fn = mp_obj_str_get_str(args[1]);
+static mp_obj_t do_call(rmi_space_t sp, const char *fn, size_t count, const mp_obj_t *vals) {
     rmi_value_t a[RMI_MAX_ARGS], ret[RMI_MAX_RET];
-    int count = (int)n_args - 2, nr = 0;
+    int nr = 0;
     if (count > RMI_MAX_ARGS) count = RMI_MAX_ARGS;
     memset(ret, 0, sizeof(ret));
-    for (int i = 0; i < count; i++) {
-        int r = from_mp(args[2 + i], &a[i]);
+    for (size_t i = 0; i < count; i++) {
+        int r = from_mp(vals[i], &a[i]);
         if (r != RMI_OK) fail(r);
     }
-    int r = rmi_call(sp, fn, a, count, ret, RMI_MAX_RET, &nr);
-    for (int i = 0; i < count; i++) rmi_value_free(&a[i]);
+    int r = rmi_call(sp, fn, a, (int)count, ret, RMI_MAX_RET, &nr);
+    for (size_t i = 0; i < count; i++) rmi_value_free(&a[i]);
     if (r != RMI_OK) {
         for (int i = 0; i < nr; i++) rmi_value_free(&ret[i]);
         fail(r);
@@ -324,6 +359,269 @@ static mp_obj_t rmi_py_call(size_t n_args, const mp_obj_t *args) {
     if (nr == 1) return out[0];
     return mp_obj_new_tuple((size_t)nr, out);
 }
+
+static mp_obj_t rmi_py_call(size_t n_args, const mp_obj_t *args) {
+    ensure_ops();
+    return do_call(sp_arg(args[0]), mp_obj_str_get_str(args[1]), n_args - 2, args + 2);
+}
+
+/* ---------------------------------------------------------------- */
+/* Typed space modules: rmi.fs, rmi.process, rmi.time, ...           */
+/* ---------------------------------------------------------------- */
+
+/* The modules are described in include/rmi_script_wraps.h. rmi.<space>
+ * is an object of rmi_space_type: reading an attribute looks the name up
+ * and returns a function object bound to the space and the symbol.
+ * Variables are zero-argument functions (rmi.mouse.x()); a function
+ * without a result returns True. RMI errors raise RuntimeError like
+ * every other rmi function. */
+
+typedef struct {
+    mp_obj_base_t base;
+    const char *space;
+} mp_obj_rmi_space_t;
+
+typedef struct {
+    mp_obj_base_t base;
+    const char *space;
+    const char *sym;
+    uint8_t var;
+} mp_obj_rmi_bound_t;
+
+static rmi_space_t named_space(const char *name) {
+    rmi_space_t sp = rmi_import(RMI_NAMED, name);
+    if (!sp) fail(rmi_errno());
+    return sp;
+}
+
+/* Call slot of rmi_bound_type (mp_call_fun_t): positional arguments only;
+ * keyword arguments would follow them in `args` and are refused. */
+static mp_obj_t rmi_bound_call(mp_obj_t self_in, size_t n_args, size_t n_kw, const mp_obj_t *args) {
+    if (n_kw > 0) mp_raise_TypeError(MP_ERROR_TEXT("function doesn't take keyword arguments"));
+    mp_obj_rmi_bound_t *self = MP_OBJ_TO_PTR(self_in);
+    rmi_space_t sp = named_space(self->space);
+    if (self->var) {
+        if (n_args != 0) mp_raise_TypeError(MP_ERROR_TEXT("a variable takes no arguments"));
+        rmi_value_t v;
+        int r = rmi_get(sp, self->sym, &v);
+        if (r != RMI_OK) fail(r);
+        mp_obj_t out = to_mp(&v);
+        rmi_value_free(&v);
+        return out;
+    }
+    mp_obj_t out = do_call(sp, self->sym, n_args, args);
+    return out == mp_const_none ? mp_const_true : out;
+}
+
+static MP_DEFINE_CONST_OBJ_TYPE(
+    rmi_bound_type,
+    MP_QSTR_rmi_function,
+    MP_TYPE_FLAG_NONE,
+    call, rmi_bound_call
+    );
+
+static mp_obj_t fs_open_file(rmi_space_t sp, const char *path, int flags) {
+    mp_obj_t a[3] = {mp_obj_new_str(path, strlen(path)), MP_OBJ_NEW_SMALL_INT(flags), MP_OBJ_NEW_SMALL_INT(0644)};
+    mp_obj_t fd = do_call(sp, "open", 3, a);
+    if (!mp_obj_is_int(fd) || mp_obj_get_int(fd) < 0) mp_raise_msg_varg(&mp_type_OSError, MP_ERROR_TEXT("cannot open %s"), path);
+    return fd;
+}
+
+/* rmi.fs.read_file(path) -> bytes */
+static mp_obj_t rmi_fs_read_file(mp_obj_t path_in) {
+    const char *path = mp_obj_str_get_str(path_in);
+    rmi_space_t sp = named_space("fs");
+    mp_obj_t fd = fs_open_file(sp, path, 0 /* O_RDONLY */);
+    mp_obj_t chunks = mp_obj_new_list(0, NULL);
+    size_t total = 0;
+    for (;;) {
+        mp_obj_t a[2] = {fd, MP_OBJ_NEW_SMALL_INT(65536)};
+        mp_obj_t chunk = do_call(sp, "read", 2, a);
+        if (!mp_obj_is_type(chunk, &mp_type_bytes)) {
+            do_call(sp, "close", 1, &fd);
+            mp_raise_msg(&mp_type_OSError, MP_ERROR_TEXT("read failed"));
+        }
+        mp_obj_list_append(chunks, chunk);
+        size_t len = 0;
+        (void)mp_obj_str_get_data(chunk, &len);
+        if (len == 0) break;
+        total += len;
+    }
+    do_call(sp, "close", 1, &fd);
+    byte *buf = m_new(byte, total ? total : 1);
+    mp_obj_list_t *l = (mp_obj_list_t *)MP_OBJ_TO_PTR(chunks);
+    size_t off = 0;
+    for (size_t i = 0; i < l->len; i++) {
+        size_t len = 0;
+        const char *d = mp_obj_str_get_data(l->items[i], &len);
+        memcpy(buf + off, d, len);
+        off += len;
+    }
+    mp_obj_t out = mp_obj_new_bytes(buf, off);
+    m_free(buf);
+    return out;
+}
+
+/* rmi.fs.write_file(path, data) -> bytes written */
+static mp_obj_t rmi_fs_write_file(mp_obj_t path_in, mp_obj_t data_in) {
+    const char *path = mp_obj_str_get_str(path_in);
+    size_t len = 0;
+    const char *data = mp_obj_str_get_data(data_in, &len);
+    rmi_space_t sp = named_space("fs");
+    mp_obj_t fd = fs_open_file(sp, path, 1 | 0100 | 01000 /* O_WRONLY | O_CREAT | O_TRUNC */);
+    size_t off = 0;
+    while (off < len) {
+        size_t chunk = len - off > 65536 ? 65536 : len - off;
+        mp_obj_t a[2] = {fd, mp_obj_new_bytes((const byte *)data + off, chunk)};
+        mp_obj_t done = do_call(sp, "write", 2, a);
+        mp_int_t wrote = mp_obj_is_int(done) ? mp_obj_get_int(done) : -1;
+        if (wrote <= 0) break;
+        off += (size_t)wrote;
+    }
+    do_call(sp, "close", 1, &fd);
+    return MP_OBJ_NEW_SMALL_INT(off);
+}
+
+/* rmi.fs.listdir(path) -> list of names */
+static mp_obj_t rmi_fs_listdir(mp_obj_t path_in) {
+    rmi_space_t sp = named_space("fs");
+    mp_obj_t text = do_call(sp, "list", 1, &path_in);
+    size_t len = 0;
+    const char *p = mp_obj_str_get_data(text, &len);
+    mp_obj_t list = mp_obj_new_list(0, NULL);
+    size_t start = 0;
+    for (size_t i = 0; i <= len; i++) {
+        if (i < len && p[i] != '\n') continue;
+        if (i > start) mp_obj_list_append(list, mp_obj_new_str(p + start, i - start));
+        start = i + 1;
+    }
+    return list;
+}
+
+/* rmi.process.spawn(path[, args]) -> pid; `args` is a list/tuple of strings
+ * (packed into the NUL-separated byte string the space expects) or one
+ * str/bytes value that is passed unchanged. */
+static mp_obj_t rmi_process_spawn(size_t n_args, const mp_obj_t *args) {
+    mp_obj_t path_in = args[0];
+    mp_obj_t args_in = n_args > 1 ? args[1] : mp_const_none;
+    const char *path = mp_obj_str_get_str(path_in);
+    rmi_space_t sp = named_space("process");
+    mp_obj_t a[2] = {path_in, mp_const_none};
+    size_t count = 1;
+    if (args_in != mp_const_none) {
+        mp_obj_t packed = args_in;
+        if (mp_obj_is_str_or_bytes(args_in)) {
+            size_t len = 0;
+            const char *data = mp_obj_str_get_data(args_in, &len);
+            packed = mp_obj_new_bytes((const byte *)data, len);
+        } else {
+            size_t n = (size_t)mp_obj_get_int(mp_obj_len(args_in)), total = 0;
+            for (size_t i = 0; i < n; i++) {
+                size_t l = 0;
+                (void)mp_obj_str_get_data(mp_obj_subscr(args_in, MP_OBJ_NEW_SMALL_INT(i), MP_OBJ_NULL), &l);
+                total += l + 1;
+            }
+            byte *buf = m_new(byte, total ? total : 1);
+            size_t off = 0;
+            for (size_t i = 0; i < n; i++) {
+                size_t l = 0;
+                const char *d = mp_obj_str_get_data(mp_obj_subscr(args_in, MP_OBJ_NEW_SMALL_INT(i), MP_OBJ_NULL), &l);
+                memcpy(buf + off, d, l);
+                buf[off + l] = 0;
+                off += l + 1;
+            }
+            packed = mp_obj_new_bytes(buf, off);
+            m_free(buf);
+        }
+        a[1] = packed;
+        count = 2;
+    }
+    mp_obj_t pid = do_call(sp, "spawn", count, a);
+    if (mp_obj_is_int(pid) && mp_obj_get_int(pid) < 0)
+        mp_raise_msg_varg(&mp_type_OSError, MP_ERROR_TEXT("cannot start %s (pid %d)"), path, (int)mp_obj_get_int(pid));
+    return pid;
+}
+
+MP_DEFINE_CONST_FUN_OBJ_1(rmi_fs_read_file_obj, rmi_fs_read_file);
+MP_DEFINE_CONST_FUN_OBJ_2(rmi_fs_write_file_obj, rmi_fs_write_file);
+MP_DEFINE_CONST_FUN_OBJ_1(rmi_fs_listdir_obj, rmi_fs_listdir);
+MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(rmi_process_spawn_obj, 1, 2, rmi_process_spawn);
+
+/* Functions of the typed modules that do more than one call */
+static const struct {
+    const char *space;
+    const char *name;
+    mp_obj_t fun;
+} rmi_extras[] = {
+    {"fs", "read_file", MP_OBJ_FROM_PTR(&rmi_fs_read_file_obj)},
+    {"fs", "write_file", MP_OBJ_FROM_PTR(&rmi_fs_write_file_obj)},
+    {"fs", "listdir", MP_OBJ_FROM_PTR(&rmi_fs_listdir_obj)},
+    {"process", "spawn", MP_OBJ_FROM_PTR(&rmi_process_spawn_obj)},
+};
+
+static void rmi_space_attr(mp_obj_t self_in, qstr attr, mp_obj_t *dest) {
+    if (dest[0] != MP_OBJ_NULL) return; /* nothing can be stored into a space */
+    mp_obj_rmi_space_t *self = MP_OBJ_TO_PTR(self_in);
+    const char *name = mp_obj_str_get_str(MP_OBJ_NEW_QSTR(attr));
+    for (const struct rmi_script_module *m = rmi_script_modules; m->space; m++) {
+        if (strcmp(m->space, self->space) != 0) continue;
+        for (const struct rmi_script_wrap *w = m->wraps; w->name; w++) {
+            if (strcmp(w->name, name) != 0) continue;
+            mp_obj_rmi_bound_t *o = m_new_obj(mp_obj_rmi_bound_t);
+            o->base.type = &rmi_bound_type;
+            o->space = m->space;
+            o->sym = w->sym ? w->sym : w->name;
+            o->var = w->var ? 1 : 0;
+            dest[0] = MP_OBJ_FROM_PTR(o);
+            return;
+        }
+    }
+    for (size_t i = 0; i < sizeof(rmi_extras) / sizeof(rmi_extras[0]); i++) {
+        if (strcmp(rmi_extras[i].space, self->space) == 0 && strcmp(rmi_extras[i].name, name) == 0) {
+            dest[0] = rmi_extras[i].fun;
+            return;
+        }
+    }
+    for (const struct rmi_script_const *c = rmi_script_consts; c->space; c++) {
+        if (strcmp(c->space, self->space) == 0 && strcmp(c->name, name) == 0) {
+            dest[0] = mp_obj_new_int((mp_int_t)c->value);
+            return;
+        }
+    }
+}
+
+static void rmi_space_print(const mp_print_t *print, mp_obj_t self_in, mp_print_kind_t kind) {
+    (void)kind;
+    mp_printf(print, "<rmi space %s>", ((mp_obj_rmi_space_t *)MP_OBJ_TO_PTR(self_in))->space);
+}
+
+static MP_DEFINE_CONST_OBJ_TYPE(
+    rmi_space_type,
+    MP_QSTR_rmi_space,
+    MP_TYPE_FLAG_NONE,
+    print, rmi_space_print,
+    attr, rmi_space_attr
+    );
+
+#define RMI_SPACE_OBJ(nm) static const mp_obj_rmi_space_t rmi_space_##nm = {{&rmi_space_type}, #nm}
+RMI_SPACE_OBJ(audio);
+RMI_SPACE_OBJ(console);
+RMI_SPACE_OBJ(display);
+RMI_SPACE_OBJ(fs);
+RMI_SPACE_OBJ(gpu);
+RMI_SPACE_OBJ(kernel);
+RMI_SPACE_OBJ(keyboard);
+RMI_SPACE_OBJ(logger);
+RMI_SPACE_OBJ(memory);
+RMI_SPACE_OBJ(mouse);
+RMI_SPACE_OBJ(pci);
+RMI_SPACE_OBJ(power);
+RMI_SPACE_OBJ(process);
+RMI_SPACE_OBJ(scheduler);
+RMI_SPACE_OBJ(service);
+RMI_SPACE_OBJ(storage);
+RMI_SPACE_OBJ(time);
+RMI_SPACE_OBJ(usb);
 
 static void script_host(void) {
     ensure_ops();
@@ -432,6 +730,25 @@ static const mp_rom_map_elem_t rmi_module_globals_table[] = {
     {MP_ROM_QSTR(MP_QSTR_publish), MP_ROM_PTR(&rmi_publish_obj)},
     {MP_ROM_QSTR(MP_QSTR_poll), MP_ROM_PTR(&rmi_poll_obj)},
     {MP_ROM_QSTR(MP_QSTR_version), MP_ROM_PTR(&rmi_version_obj)},
+    /* typed modules of the kernel spaces (see include/rmi_script_wraps.h) */
+    {MP_ROM_QSTR(MP_QSTR_audio), MP_ROM_PTR(&rmi_space_audio)},
+    {MP_ROM_QSTR(MP_QSTR_console), MP_ROM_PTR(&rmi_space_console)},
+    {MP_ROM_QSTR(MP_QSTR_display), MP_ROM_PTR(&rmi_space_display)},
+    {MP_ROM_QSTR(MP_QSTR_fs), MP_ROM_PTR(&rmi_space_fs)},
+    {MP_ROM_QSTR(MP_QSTR_gpu), MP_ROM_PTR(&rmi_space_gpu)},
+    {MP_ROM_QSTR(MP_QSTR_kernel), MP_ROM_PTR(&rmi_space_kernel)},
+    {MP_ROM_QSTR(MP_QSTR_keyboard), MP_ROM_PTR(&rmi_space_keyboard)},
+    {MP_ROM_QSTR(MP_QSTR_logger), MP_ROM_PTR(&rmi_space_logger)},
+    {MP_ROM_QSTR(MP_QSTR_memory), MP_ROM_PTR(&rmi_space_memory)},
+    {MP_ROM_QSTR(MP_QSTR_mouse), MP_ROM_PTR(&rmi_space_mouse)},
+    {MP_ROM_QSTR(MP_QSTR_pci), MP_ROM_PTR(&rmi_space_pci)},
+    {MP_ROM_QSTR(MP_QSTR_power), MP_ROM_PTR(&rmi_space_power)},
+    {MP_ROM_QSTR(MP_QSTR_process), MP_ROM_PTR(&rmi_space_process)},
+    {MP_ROM_QSTR(MP_QSTR_scheduler), MP_ROM_PTR(&rmi_space_scheduler)},
+    {MP_ROM_QSTR(MP_QSTR_service), MP_ROM_PTR(&rmi_space_service)},
+    {MP_ROM_QSTR(MP_QSTR_storage), MP_ROM_PTR(&rmi_space_storage)},
+    {MP_ROM_QSTR(MP_QSTR_time), MP_ROM_PTR(&rmi_space_time)},
+    {MP_ROM_QSTR(MP_QSTR_usb), MP_ROM_PTR(&rmi_space_usb)},
     {MP_ROM_QSTR(MP_QSTR_NAMED), MP_ROM_INT(RMI_NAMED)},
     {MP_ROM_QSTR(MP_QSTR_GLOBAL), MP_ROM_INT(RMI_GLOBAL)},
     {MP_ROM_QSTR(MP_QSTR_FILE), MP_ROM_INT(RMI_FILE)},

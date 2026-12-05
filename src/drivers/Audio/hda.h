@@ -20,6 +20,7 @@
 #define HDA_MAX_CONNS 32
 #define HDA_MAX_PATH 10
 #define HDA_MAX_OUTPUTS 8
+#define HDA_MAX_JACK_STATES (HDA_MAX_OUTPUTS + 1)  /* polled headphone jacks plus the microphone jack */
 #define HDA_MAX_DACS 8
 #define HDA_MMIO_SIZE 0x4000
 
@@ -120,6 +121,10 @@
 #define HDA_VERB_SET_UNSOL 0x708
 #define HDA_VERB_GET_PIN_SENSE 0xF09
 #define HDA_VERB_SET_PIN_SENSE 0x709
+/* Get Pin Sense answer: bit 31 is the jack presence (Linux AC_JACK_PRESENCE); bits 30:0 (impedance, VREF
+   state) are not a jack state */
+#define HDA_JACK_PRESENCE (1u << 31)
+#define HDA_PIN_SENSE_INVALID 0xffffffffu   /* all ones: no valid answer, never a plugged jack */
 #define HDA_VERB_GET_BEEP 0xF0A
 #define HDA_VERB_SET_BEEP 0x70A
 #define HDA_VERB_GET_EAPD 0xF0C
@@ -187,14 +192,20 @@
 #define HDA_PINCAP_BALANCED (1u << 6)
 #define HDA_PINCAP_HDMI (1u << 7)
 #define HDA_PINCAP_VREF_SHIFT 8
+#define HDA_PINCAP_VREF_50 (1u << HDA_PINCAP_VREF_SHIFT)
+#define HDA_PINCAP_VREF_GRD (2u << HDA_PINCAP_VREF_SHIFT)
+#define HDA_PINCAP_VREF_80 (4u << HDA_PINCAP_VREF_SHIFT)
+#define HDA_PINCAP_VREF_100 (5u << HDA_PINCAP_VREF_SHIFT)
 #define HDA_PINCAP_EAPD (1u << 16)
 #define HDA_PINCAP_DP (1u << 24)
 
+/* Pin control: bit 7 headphone drive, bit 6 output enable, bit 5 input enable, bits 4:1 the
+ * VREF level of the microphone bias (the values Linux writes for AC_PINCTL_VREF_*). */
 #define HDA_PINCTL_VREF_HIZ 0x00
-#define HDA_PINCTL_VREF_50 0x01
-#define HDA_PINCTL_VREF_GRD 0x02
-#define HDA_PINCTL_VREF_80 0x04
-#define HDA_PINCTL_VREF_100 0x05
+#define HDA_PINCTL_VREF_50 0x02
+#define HDA_PINCTL_VREF_GRD 0x04
+#define HDA_PINCTL_VREF_80 0x08
+#define HDA_PINCTL_VREF_100 0x0A
 #define HDA_PINCTL_IN_EN 0x20
 #define HDA_PINCTL_OUT_EN 0x40
 #define HDA_PINCTL_HP_EN 0x80
@@ -351,6 +362,13 @@ typedef struct hda_codec_dev {
     int8_t hp_present;
     uint8_t is_digital;
     uint8_t all_outputs;
+    uint8_t eapd_pins[HDA_MAX_OUTPUTS];
+    uint8_t eapd_count;
+    uint8_t eapd_dynamic;   /* 0 = a single EAPD bit serves every pin, it must not follow one path */
+    uint8_t cx_headset;     /* CX8070 / SN6140 combo jack: headphone on 0x16, headset mic on 0x19 */
+    uint8_t jack_sense_nid[HDA_MAX_JACK_STATES];   /* pins whose jack state is polled */
+    int8_t jack_sense_state[HDA_MAX_JACK_STATES];  /* last confirmed state: 0 = unplugged, 1 = plugged */
+    uint8_t jack_sense_count;
 } hda_codec_dev;
 
 typedef struct hda_controller {

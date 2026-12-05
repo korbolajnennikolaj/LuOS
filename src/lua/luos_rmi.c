@@ -25,6 +25,13 @@
 // milliseconds and then fail with "busy"; events and completions that
 // arrive meanwhile are queued and delivered by the runtime's next rmi
 // call or by rmi.poll().
+//
+// On top of the generic calls every kernel space has a typed module
+// with the functions and variables of that space, named like the Rust
+// and C libraries: rmi.process.spawn(path, args), rmi.fs.read_file(path),
+// rmi.time.sleep(ms), rmi.keyboard.pressed(sc), rmi.gpu.devices() ...
+// (see include/rmi_script_wraps.h). Variables are zero-argument
+// functions (rmi.mouse.x()); a function without a result returns true.
 
 #include "lauxlib.h"
 #include "lua.h"
@@ -34,6 +41,7 @@
 #include "components/RMI/rmi_internal.h"
 #include "components/logger.h"
 #include "luos_rmi.h"
+#include "rmi_script_wraps.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -268,7 +276,7 @@ static void push_access_name(lua_State *L, int bits) {
         lua_pushstring(L, "public_rw");
         break;
     default:
-        lua_pushfstring(L, "0x%x", (unsigned)bits);
+        lua_pushfstring(L, "%d", (int)bits);
     }
 }
 
@@ -334,11 +342,11 @@ static void push_sym(lua_State *L, const struct rmi_sym_info *s) {
 static int shared_size(rmi_space_t h, const char *name, uint32_t *size) {
     struct rmi_space *sp = rmi_space_ref(h);
     if (!sp) return RMI_ERR_NOENT;
-    uint64_t f = spin_lock_irqsave(&rmi_lock);
+    uint64_t f = rmi_space_lock(sp);
     struct rmi_symbol *sym = rmi_sym_find(sp, name);
     int r = (sym && (sym->flags & RMI_SYM_SHARED)) ? RMI_OK : RMI_ERR_INVAL;
     if (r == RMI_OK) *size = sym->shm_size;
-    spin_unlock_irqrestore(&rmi_lock, f);
+    rmi_space_unlock(sp, f);
     rmi_space_unref(sp);
     return r;
 }
@@ -348,13 +356,13 @@ static int shm_rw(rmi_space_t h, const char *name, void *buf, uint32_t n, uint64
     rmi_principal_t who = rmi_principal_current();
     struct rmi_space *sp = rmi_space_ref(h);
     if (!sp) return RMI_ERR_NOENT;
-    uint64_t f = spin_lock_irqsave(&rmi_lock);
+    uint64_t f = rmi_space_lock(sp);
     struct rmi_symbol *sym = rmi_sym_find(sp, name);
     int r = RMI_OK;
     if (!sym || !(sym->flags & RMI_SYM_SHARED)) r = RMI_ERR_INVAL;
     else if (rmi_access_check(sym, who, write != 0) != RMI_OK) r = RMI_ERR_ACCESS;
     else r = write ? rmi_shm_write(sym, buf, n, off) : rmi_shm_read(sym, buf, n, off);
-    spin_unlock_irqrestore(&rmi_lock, f);
+    rmi_space_unlock(sp, f);
     rmi_space_unref(sp);
     return r;
 }
@@ -650,7 +658,7 @@ static int buffer_get(lua_State *L) {
 
 static int buffer_tostring(lua_State *L) {
     buffer_ud_t *ud = (buffer_ud_t *)luaL_checkudata(L, 1, BUFFER_MT);
-    lua_pushfstring(L, "rmi.buffer(%s, %u bytes)", ud->name, (unsigned)ud->size);
+    lua_pushfstring(L, "rmi.buffer(%s, %d bytes)", ud->name, (int)ud->size);
     return 1;
 }
 
@@ -928,7 +936,7 @@ static int bytes_hex(lua_State *L) {
 
 static int bytes_tostring(lua_State *L) {
     bytes_ud_t *ud = (bytes_ud_t *)luaL_checkudata(L, 1, BYTES_MT);
-    lua_pushfstring(L, "rmi.bytes(%u)", (unsigned)ud->len);
+    lua_pushfstring(L, "rmi.bytes(%d)", (int)ud->len);
     return 1;
 }
 
@@ -1072,6 +1080,295 @@ static const struct rmi_runtime_ops lua_runtime = {
 };
 
 /* ---------------------------------------------------------------- */
+/* Typed space modules: rmi.fs, rmi.process, rmi.time, ...           */
+/* ---------------------------------------------------------------- */
+
+/* The modules and their functions are described in include/rmi_script_wraps.h;
+ * every entry becomes a method that imports the kernel space and calls (or,
+ * for a variable, reads) the symbol. Arguments and results are forwarded as
+ * they are, errors are nil + message like everywhere in this library. A
+ * function without a result returns true. */
+
+/* Calls symbol `sym` of kernel space `space` with the `nargs` values on top
+ * of the stack (they stay where they are) and pushes the results, or
+ * nil + message on an RMI error. Returns the number of pushed values. */
+static int space_call(lua_State *L, const char *space, const char *sym, int nargs) {
+    pump(L);
+    if (nargs > RMI_MAX_ARGS) return fail(L, RMI_ERR_TOOBIG);
+    rmi_space_t h = rmi_import(RMI_NAMED, space);
+    if (!h) return fail(L, rmi_errno());
+    int base = lua_gettop(L) - nargs;
+    rmi_value_t args[RMI_MAX_ARGS];
+    rmi_value_t ret[RMI_MAX_RET];
+    int nret = 0;
+    memset(args, 0, sizeof(args));
+    memset(ret, 0, sizeof(ret));
+    for (int i = 0; i < nargs; i++) {
+        int r = to_value(L, base + 1 + i, &args[i]);
+        if (r != RMI_OK) return fail(L, r);
+    }
+    int r = rmi_call(h, sym, args, nargs, ret, RMI_MAX_RET, &nret);
+    if (r != RMI_OK) {
+        free_values(ret, nret);
+        return fail(L, r);
+    }
+    for (int i = 0; i < nret; i++) push_value(L, &ret[i]);
+    free_values(ret, nret);
+    return nret;
+}
+
+/* space_call() ends with these two values when the call failed */
+static int call_failed(lua_State *L, int n) {
+    return n == 2 && lua_isnil(L, -2);
+}
+
+static int l_wrap(lua_State *L) {
+    const struct rmi_script_module *m = (const struct rmi_script_module *)lua_touserdata(L, lua_upvalueindex(1));
+    const struct rmi_script_wrap *w = (const struct rmi_script_wrap *)lua_touserdata(L, lua_upvalueindex(2));
+    const char *sym = w->sym ? w->sym : w->name;
+    if (w->var) {
+        pump(L);
+        rmi_space_t h = rmi_import(RMI_NAMED, m->space);
+        if (!h) return fail(L, rmi_errno());
+        rmi_value_t v;
+        int r = rmi_get(h, sym, &v);
+        if (r != RMI_OK) return fail(L, r);
+        push_value(L, &v);
+        rmi_value_free(&v);
+        return 1;
+    }
+    int n = space_call(L, m->space, sym, lua_gettop(L));
+    if (n == 0) {
+        lua_pushboolean(L, 1);
+        return 1;
+    }
+    return n;
+}
+
+/* Borrowed data of a string or an rmi.bytes value (NULL if it is neither) */
+static const char *raw_bytes(lua_State *L, int idx, size_t *len) {
+    bytes_ud_t *ud = (bytes_ud_t *)luaL_testudata(L, idx, BYTES_MT);
+    if (ud) {
+        *len = ud->len;
+        return (const char *)ud->data;
+    }
+    return lua_tolstring(L, idx, len);
+}
+
+/* Replaces the string on top of the stack by an rmi.bytes value with the
+ * same data: the kernel takes binary arguments as bytes, not as text. */
+static void string_to_bytes(lua_State *L) {
+    lua_pushcfunction(L, l_bytes);
+    lua_rotate(L, -2, 1);
+    lua_call(L, 1, 1);
+}
+
+/* Opens the file at stack index 1 with `flags`; the descriptor is left on the
+ * top of the stack. Returns the number of pushed values. */
+static int rmi_fs_open(lua_State *L, int flags) {
+    lua_pushinteger(L, flags);
+    lua_pushinteger(L, 0644);
+    return space_call(L, "fs", "open", 3);
+}
+
+/* true when the descriptor on top of the stack is usable */
+static int fd_ok(lua_State *L, int n) {
+    return n == 1 && lua_isinteger(L, -1) && lua_tointeger(L, -1) >= 0;
+}
+
+static void rmi_fs_close(lua_State *L, int fd) {
+    lua_pushinteger(L, fd);
+    lua_pop(L, space_call(L, "fs", "close", 1));
+}
+
+/* rmi.fs.read_file(path) -> string */
+static int l_fs_read_file(lua_State *L) {
+    luaL_checkstring(L, 1);
+    int n = rmi_fs_open(L, 0 /* O_RDONLY */);
+    if (!fd_ok(L, n)) {
+        if (!call_failed(L, n)) {
+            lua_pushnil(L);
+            lua_pushliteral(L, "cannot open file");
+        }
+        return 2;
+    }
+    lua_Integer fd = lua_tointeger(L, -1);
+    lua_settop(L, 1);
+    lua_pushliteral(L, ""); /* index 2: what has been read so far */
+    int pending = 0;        /* chunks waiting above it */
+    for (;;) {
+        lua_pushinteger(L, fd);
+        lua_pushinteger(L, 65536);
+        n = space_call(L, "fs", "read", 2);
+        if (call_failed(L, n)) {
+            rmi_fs_close(L, (int)fd);
+            return 2;
+        }
+        size_t len = 0;
+        const char *p = n > 0 ? raw_bytes(L, -1, &len) : NULL;
+        if (!p || len == 0) {
+            lua_pop(L, n);
+            break;
+        }
+        lua_pushlstring(L, p, len); /* own copy: the result goes away */
+        lua_rotate(L, -(n + 1), 1);
+        lua_pop(L, n);
+        if (++pending == 64) {
+            lua_concat(L, pending + 1);
+            pending = 0;
+        }
+    }
+    if (pending > 0) lua_concat(L, pending + 1);
+    rmi_fs_close(L, (int)fd);
+    lua_pushvalue(L, 2);
+    return 1;
+}
+
+/* rmi.fs.write_file(path, data) -> bytes written */
+static int l_fs_write_file(lua_State *L) {
+    luaL_checkstring(L, 1);
+    luaL_checkany(L, 2);
+    size_t len = 0;
+    const char *data = raw_bytes(L, 2, &len);
+    if (!data) return luaL_argerror(L, 2, "expected a string or rmi.bytes");
+    int n = rmi_fs_open(L, 1 | 0100 | 01000 /* O_WRONLY | O_CREAT | O_TRUNC */);
+    if (!fd_ok(L, n)) {
+        if (!call_failed(L, n)) {
+            lua_pushnil(L);
+            lua_pushliteral(L, "cannot open file");
+        }
+        return 2;
+    }
+    lua_Integer fd = lua_tointeger(L, -1);
+    lua_settop(L, 2);
+    size_t off = 0;
+    while (off < len) {
+        size_t chunk = len - off > 65536 ? 65536 : len - off;
+        lua_pushinteger(L, fd);
+        lua_pushlstring(L, data + off, chunk);
+        string_to_bytes(L);
+        n = space_call(L, "fs", "write", 2);
+        if (call_failed(L, n)) {
+            rmi_fs_close(L, (int)fd);
+            return 2;
+        }
+        lua_Integer wrote = n > 0 ? lua_tointeger(L, -1) : 0;
+        lua_pop(L, n);
+        if (wrote <= 0) break;
+        off += (size_t)wrote;
+    }
+    rmi_fs_close(L, (int)fd);
+    lua_pushinteger(L, (lua_Integer)off);
+    return 1;
+}
+
+/* rmi.fs.listdir(path) -> table of names */
+static int l_fs_listdir(lua_State *L) {
+    luaL_checkstring(L, 1);
+    int n = space_call(L, "fs", "list", 1);
+    if (call_failed(L, n)) return 2;
+    size_t len = 0;
+    const char *p = n > 0 ? lua_tolstring(L, -1, &len) : NULL;
+    lua_createtable(L, 0, 8);
+    int count = 0;
+    if (p) {
+        size_t start = 0;
+        for (size_t i = 0; i <= len; i++) {
+            if (i < len && p[i] != '\n') continue;
+            if (i > start) {
+                lua_pushlstring(L, p + start, i - start);
+                lua_rawseti(L, -2, ++count);
+            }
+            start = i + 1;
+        }
+    }
+    return 1;
+}
+
+/* rmi.process.spawn(path[, args]) -> pid. `args` is a table of strings
+ * (packed into the NUL-separated byte string the space expects) or a
+ * string / rmi.bytes value that is passed unchanged. */
+static int spawn_result(lua_State *L, const char *path, int n) {
+    if (call_failed(L, n)) return 2;
+    lua_Integer pid = n > 0 ? lua_tointeger(L, -n) : -1;
+    if (pid < 0) {
+        lua_pushnil(L);
+        lua_pushfstring(L, "cannot start %s (pid %d)", path, (int)pid);
+        return 2;
+    }
+    if (n == 0) {
+        lua_pushnil(L);
+        lua_pushfstring(L, "cannot start %s: no pid returned", path);
+        return 2;
+    }
+    return n;
+}
+
+static int l_process_spawn(lua_State *L) {
+    const char *path = luaL_checkstring(L, 1);
+    if (lua_isnoneornil(L, 2)) return spawn_result(L, path, space_call(L, "process", "spawn", 1));
+    if (lua_istable(L, 2)) {
+        luaL_Buffer b;
+        luaL_buffinit(L, &b);
+        lua_Integer count = luaL_len(L, 2);
+        for (lua_Integer i = 1; i <= count; i++) {
+            lua_rawgeti(L, 2, i);
+            size_t len = 0;
+            const char *s = luaL_checklstring(L, -1, &len);
+            luaL_addlstring(&b, s, len);
+            luaL_addchar(&b, '\0');
+            lua_pop(L, 1);
+        }
+        luaL_pushresult(&b);
+        string_to_bytes(L);
+    } else if (!lua_isuserdata(L, 2)) {
+        if (!lua_isstring(L, 2)) return luaL_argerror(L, 2, "expected a table of arguments, a string or rmi.bytes");
+        lua_pushvalue(L, 2);
+        string_to_bytes(L);
+    }
+    return spawn_result(L, path, space_call(L, "process", "spawn", 2));
+}
+
+/* Functions of the typed modules that do more than one call */
+struct rmi_extra {
+    const char *space;
+    const char *name;
+    lua_CFunction fn;
+};
+
+static const struct rmi_extra rmi_extras[] = {
+    {"fs", "read_file", l_fs_read_file},
+    {"fs", "write_file", l_fs_write_file},
+    {"fs", "listdir", l_fs_listdir},
+    {"process", "spawn", l_process_spawn},
+    {NULL, NULL, NULL},
+};
+
+static void open_modules(lua_State *L) {
+    for (const struct rmi_script_module *m = rmi_script_modules; m->space; m++) {
+        lua_createtable(L, 0, 8);
+        for (const struct rmi_script_wrap *w = m->wraps; w->name; w++) {
+            lua_pushlightuserdata(L, (void *)m);
+            lua_pushlightuserdata(L, (void *)w);
+            lua_pushcclosure(L, l_wrap, 2);
+            lua_setfield(L, -2, w->name);
+        }
+        for (const struct rmi_extra *e = rmi_extras; e->space; e++) {
+            if (strcmp(e->space, m->space) != 0) continue;
+            lua_pushcfunction(L, e->fn);
+            lua_setfield(L, -2, e->name);
+        }
+        for (const struct rmi_script_const *c = rmi_script_consts; c->space; c++) {
+            if (strcmp(c->space, m->space) != 0) continue;
+            lua_pushinteger(L, (lua_Integer)c->value);
+            lua_setfield(L, -2, c->name);
+        }
+        /* rmi is below on the stack: the table becomes rmi.<space> */
+        lua_setfield(L, -2, m->space);
+    }
+}
+
+/* ---------------------------------------------------------------- */
 /* Registration                                                     */
 /* ---------------------------------------------------------------- */
 
@@ -1148,6 +1445,7 @@ static void open_lib(lua_State *L) {
         lua_pushinteger(L, consts[i].value);
         lua_setfield(L, -2, consts[i].name);
     }
+    open_modules(L);
     /* the library table is on the top of the stack: lua_setglobal pops it as the value */
     lua_setglobal(L, "rmi");
 }

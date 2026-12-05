@@ -153,6 +153,7 @@ typedef struct fat32_diriter {
     uint32_t dir_start_cluster;
     uint32_t cur_cluster;
     uint32_t entry_index;
+    uint32_t chain_guard;
     uint8_t *cluster_buf;
 } fat32_diriter_t;
 

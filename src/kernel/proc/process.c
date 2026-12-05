@@ -243,7 +243,10 @@ int proc_spawn_abi(const char *path, int argc, const char *const *argv, int envc
         if (*s == '/') base = s + 1;
     strncpy(p->name, base, sizeof(p->name) - 1);
     strncpy(p->exe, path, sizeof(p->exe) - 1);
-    strncpy(p->cwd, rootfs_cwd(), sizeof(p->cwd) - 1);
+    struct process *parent = proc_current();
+    /* A child starts in the working directory of the process that created it: for a user
+     * process that is the directory it selected with chdir(), kernel callers use the global one. */
+    strncpy(p->cwd, (parent && parent->cwd[0]) ? parent->cwd : rootfs_cwd(), sizeof(p->cwd) - 1);
     if (!p->cwd[0]) strcpy(p->cwd, "/");
 
     struct ufile *con = vfs_console_open();
@@ -286,7 +289,6 @@ int proc_spawn_abi(const char *path, int argc, const char *const *argv, int envc
 
     p->threads = 1;
     p->refs = 2;
-    struct process *parent = proc_current();
     p->ppid = parent ? parent->pid : 0;
     proc_table_add(p);
 

@@ -158,9 +158,13 @@ int rmi_subscribe(rmi_space_t h, const char *event, rmi_event_fn_t cb, void *ctx
     struct rmi_space *sp = rmi_space_ref(h);
     if (!sp) return rmi_set_error(RMI_ERR_NOENT);
     rmi_principal_t who = rmi_principal_current();
+    /* rmi_lock for the subscription table, then the lock of the space for
+     * the event symbol. */
     uint64_t f = spin_lock_irqsave(&rmi_lock);
+    uint64_t g = rmi_space_lock(sp);
     struct rmi_symbol *ev = event_of(sp, event, who);
     int r = ev ? rmi_event_subscribe(sp, ev, who, cb, ctx, NULL, 0, NULL) : RMI_ERR_NOENT;
+    rmi_space_unlock(sp, g);
     spin_unlock_irqrestore(&rmi_lock, f);
     rmi_space_unref(sp);
     return r > 0 ? r : rmi_set_error(r);
@@ -204,8 +208,10 @@ int rmi_subscribe_script(rmi_space_t h, const char *event, struct rmi_host *rt, 
     if (!sp) return rmi_set_error(RMI_ERR_NOENT);
     rmi_principal_t who = rmi_principal_current();
     uint64_t f = spin_lock_irqsave(&rmi_lock);
+    uint64_t g = rmi_space_lock(sp);
     struct rmi_symbol *ev = event_of(sp, event, who);
     int r = ev ? rmi_event_subscribe(sp, ev, who, NULL, NULL, rt, cb, NULL) : RMI_ERR_NOENT;
+    rmi_space_unlock(sp, g);
     spin_unlock_irqrestore(&rmi_lock, f);
     rmi_space_unref(sp);
     return r > 0 ? r : rmi_set_error(r);
@@ -299,6 +305,7 @@ int rmi_publish(rmi_space_t h, const char *event, const rmi_value_t *args, int n
     if (!sp) return rmi_set_error(RMI_ERR_NOENT);
     rmi_principal_t who = rmi_principal_current();
     uint64_t f = spin_lock_irqsave(&rmi_lock);
+    uint64_t g = rmi_space_lock(sp);
     struct rmi_symbol *ev = event_of(sp, event, who);
     int r = !ev ? RMI_ERR_NOENT : ev->kind != RMI_SYM_EVENT ? RMI_ERR_INVAL : rmi_access_check(ev, who, true);
     int ids[RMI_MAX_DELIVERY];
@@ -307,6 +314,7 @@ int rmi_publish(rmi_space_t h, const char *event, const rmi_value_t *args, int n
         for (int i = 0; i < RMI_MAX_SUBS && nids < RMI_MAX_DELIVERY; i++)
             if (subs[i].used && subs[i].sp == sp && strcmp(subs[i].event, ev->name) == 0) ids[nids++] = subs[i].id;
     }
+    rmi_space_unlock(sp, g);
     spin_unlock_irqrestore(&rmi_lock, f);
     if (r != RMI_OK) {
         rmi_space_unref(sp);
@@ -355,8 +363,7 @@ static void rmi_async_worker(void *arg) {
     void *ctx = fut->ctx;
     struct rmi_host *rt = fut->rt;
     int cb = fut->cb;
-    struct rmi_space *sp = rmi_space_deref(fut->sp_handle);
-    if (sp) sp->refs++;
+    struct rmi_space *sp = rmi_space_ref(fut->sp_handle);
     if (done_fn) {
         done_fn(ctx, fut->ret, r == RMI_OK ? nret : r);
     } else if (rt && sp) {
@@ -438,10 +445,10 @@ int64_t rmi_call_async(rmi_space_t h, const char *fn, const rmi_value_t *args, i
     struct rmi_space *sp = rmi_space_ref(h);
     if (!sp) return rmi_set_error(RMI_ERR_NOENT);
     rmi_principal_t who = rmi_principal_current();
-    uint64_t f = spin_lock_irqsave(&rmi_lock);
+    uint64_t f = rmi_space_lock(sp);
     struct rmi_symbol *sym = rmi_sym_find_kind(sp, fn, RMI_SYM_FUNC);
     int r = !sym ? RMI_ERR_NOENT : sym->kind != RMI_SYM_FUNC ? RMI_ERR_INVAL : rmi_access_check(sym, who, false);
-    spin_unlock_irqrestore(&rmi_lock, f);
+    rmi_space_unlock(sp, f);
     if (r != RMI_OK) {
         rmi_space_unref(sp);
         return rmi_set_error(r);

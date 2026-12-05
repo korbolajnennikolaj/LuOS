@@ -84,14 +84,23 @@ int rmi_shm_map_fd(struct rmi_symbol *sym, struct process *proc) {
     return fd < 0 ? RMI_ERR_NOSPACE : fd;
 }
 
-static struct rmi_symbol *shared_sym(struct rmi_space *sp, const char *name, int *err) {
+/* Kernel address of page `index` of the shared buffer `name` of space sp, or
+ * NULL.  The symbol is looked up, checked and used under the lock of the
+ * space: the pointer would not survive a symbol table that is reallocated
+ * or a buffer that is destroyed concurrently. */
+static void *shared_ptr(struct rmi_space *sp, const char *name, uint32_t index, uint32_t *size_out, int *err) {
     rmi_principal_t who = rmi_principal_current();
-    uint64_t f = spin_lock_irqsave(&rmi_lock);
-    struct rmi_symbol *sym = sp ? rmi_sym_find_kind(sp, name, RMI_SYM_VAR) : NULL;
+    uint64_t f = rmi_space_lock(sp);
+    struct rmi_symbol *sym = rmi_sym_find_kind(sp, name, RMI_SYM_VAR);
     *err = !sym || !(sym->flags & RMI_SYM_SHARED) ? RMI_ERR_NOENT
           : rmi_access_check(sym, who, false);
-    spin_unlock_irqrestore(&rmi_lock, f);
-    return *err == RMI_OK ? sym : NULL;
+    void *ptr = NULL;
+    if (*err == RMI_OK) {
+        ptr = rmi_shm_kernel_ptr(sym, index);
+        if (size_out) *size_out = sym->shm_size;
+    }
+    rmi_space_unlock(sp, f);
+    return ptr;
 }
 
 void *rmi_buffer_ptr(rmi_space_t h, const char *name, uint32_t *size_out) {
@@ -102,11 +111,9 @@ void *rmi_buffer_ptr(rmi_space_t h, const char *name, uint32_t *size_out) {
         return NULL;
     }
     int err = RMI_OK;
-    struct rmi_symbol *sym = shared_sym(sp, name, &err);
-    void *ptr = sym ? rmi_shm_kernel_ptr(sym, 0) : NULL;
-    if (sym && size_out) *size_out = sym->shm_size;
+    void *ptr = shared_ptr(sp, name, 0, size_out, &err);
     rmi_space_unref(sp);
-    if (!sym) rmi_set_error(err);
+    if (!ptr) rmi_set_error(err);
     return ptr;
 }
 
@@ -114,8 +121,7 @@ uint64_t rmi_buffer_phys(rmi_space_t h, const char *name, uint32_t index) {
     struct rmi_space *sp = rmi_space_ref(h);
     if (!sp) return 0;
     int err = RMI_OK;
-    struct rmi_symbol *sym = shared_sym(sp, name, &err);
-    void *ptr = sym ? rmi_shm_kernel_ptr(sym, index) : NULL;
+    void *ptr = shared_ptr(sp, name, index, NULL, &err);
     rmi_space_unref(sp);
     return ptr ? mm_virt_to_phys((uint64_t)ptr) : 0;
 }

@@ -74,3 +74,13 @@ TAGS
 GTAGS
 GPATH
 GRTAGS
+
+# Rust RMI crate: the cargo build directory, the rlib the Rust examples
+# link against (librmi_rust.rlib at the repository root) and the mp_demo
+# example binaries
+librmi_rust.rlib
+userspace/rmi/rust/rmi/target/
+userspace/rmi/rust/mp_demo/mp_demo
+userspace/rmi/examples/mp_demo
+userspace/rmi/examples/script_servant
+examples/rmi/rootfs/rmi-script-servant

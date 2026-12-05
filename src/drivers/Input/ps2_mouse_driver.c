@@ -17,6 +17,9 @@
 
 static struct ps2_mouse_state mouse_state = {0};
 static spinlock_t mouse_lock = SPINLOCK_INIT;
+/* Set when no PS/2 controller answered at init (USB-only machine): the data
+ * polls below would read 0xFF from every port forever. */
+static volatile bool ps2_controller_absent = false;
 
 #define PACKET_SIZE_STD 3
 #define PACKET_SIZE_WHEEL 4
@@ -112,9 +115,12 @@ static void ps2_mouse_apply_packet(void) {
 }
 
 void ps2_mouse_handler(void) {
+    if (ps2_controller_absent) return;
+
     uint64_t flags = ps2_bus_acquire();
 
-    for (;;) {
+    /* Bounded per poll: the next byte is read at the next interrupt or poll. */
+    for (int n = 0; n < 256; n++) {
         uint8_t status = inb(PS2_STATUS_PORT);
 
         if (!(status & PS2_STATUS_OUTPUT_FULL)) break;
@@ -146,8 +152,24 @@ static void mouse_init(void) {
 
     uint64_t bus_flags = ps2_bus_acquire();
 
-    while (inb(PS2_STATUS_PORT) & PS2_STATUS_OUTPUT_FULL)
+    /* At most a bounded number of stale bytes is drained: without a PS/2
+     * controller (a machine whose keyboard and mouse are USB only) the status
+     * port reads 0xFF forever, and an unbounded loop here stopped the boot. */
+    int drained = 0;
+    uint8_t status = inb(PS2_STATUS_PORT);
+    while ((status & PS2_STATUS_OUTPUT_FULL) && drained < 64) {
         inb(PS2_DATA_PORT);
+        drained++;
+        status = inb(PS2_STATUS_PORT);
+    }
+    if (status == 0xFF && inb(PS2_STATUS_PORT) == 0xFF) {
+        ps2_controller_absent = true;
+        ps2_bus_release(bus_flags);
+        packet_size = PACKET_SIZE_STD;
+        mouse_state.has_wheel = false;
+        LOG_WARNING("no PS/2 controller answers on ports 0x60/0x64, the PS/2 mouse is left idle");
+        return;
+    }
 
     mouse_wait_write(); outb(PS2_COMMAND_PORT, PS2_CMD_ENABLE_AUX);
     mouse_wait_write(); outb(PS2_COMMAND_PORT, PS2_CMD_READ_CONFIG);

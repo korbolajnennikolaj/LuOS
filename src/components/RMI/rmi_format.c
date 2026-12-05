@@ -393,11 +393,15 @@ static int parse_text(struct rmi_space *sp, const char *text, const char *base_d
     if (sp) sp->nimports = c.imports;
     if (sp && c.imports) {
         for (int i = 0; i < c.imports; i++) {
-            rmi_space_t dep = depth >= RMI_IMPORT_DEPTH_MAX ? (rmi_set_error(RMI_ERR_INVAL), (rmi_space_t)0)
+            rmi_space_t dep = depth >= RMI_IMPORT_DEPTH_MAX ? (rmi_set_error(RMI_ERR_LOOP), (rmi_space_t)0)
                                                    : rmi_import_depth(RMI_FILE, sp->imports[i], depth + 1);
             if (!dep) {
-                if (err) snprintf(err, err_cap, "cannot import '%s' (%s)", sp->imports[i], rmi_strerror(rmi_errno()));
-                return RMI_ERR_IO;
+                /* The reason of the nested import (a missing file, a cycle,
+                 * ...) is the reason this import fails, not a generic I/O
+                 * error. */
+                int e = rmi_errno();
+                if (err) snprintf(err, err_cap, "cannot import '%s' (%s)", sp->imports[i], rmi_strerror(e));
+                return e < 0 ? e : RMI_ERR_IO;
             }
         }
     }
@@ -442,7 +446,7 @@ rmi_space_t rmi_parse_depth(const char *name, const char *text, const char *base
     }
     if (base_dir) snprintf(sp->dir, sizeof(sp->dir), "%s", base_dir);
     else rootfs_normalize_path(".", sp->dir, sizeof(sp->dir));
-    r = parse_text(sp, text, sp->dir, 0, err, sizeof(err));
+    r = parse_text(sp, text, sp->dir, depth, err, sizeof(err));
     if (r == RMI_OK && name) snprintf(sp->name, sizeof(sp->name), "%s", name);
     if (r == RMI_OK && (!sp->lang || sp->lang == RMI_LANG_NONE) && sp->impl[0]) sp->lang = RMI_LANG_C;
     if (r == RMI_OK) r = rmi_space_add(sp);
@@ -500,7 +504,7 @@ int rmi_describe(rmi_space_t h, char *buf, size_t cap) {
     size_t o = 0;
     char acc[64];
     rmi_access_name(sp->default_access, acc, sizeof(acc));
-    uint64_t f = spin_lock_irqsave(&rmi_lock);
+    uint64_t f = rmi_space_lock(sp);
     for (int pass = 0; pass < 2 && o < cap; pass++) {
         if (pass == 0) {
             o += (size_t)snprintf(buf + o, cap - o, "# %s space '%s'%s%s\n",
@@ -551,7 +555,7 @@ int rmi_describe(rmi_space_t h, char *buf, size_t cap) {
             }
         }
     }
-    spin_unlock_irqrestore(&rmi_lock, f);
+    rmi_space_unlock(sp, f);
     rmi_space_unref(sp);
     if (o >= cap) {
         buf[cap - 1] = '\0';

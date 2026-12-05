@@ -5,6 +5,7 @@
 //
 //   rmi                          list the spaces
 //   rmi info <space>             space and its symbols
+//   rmi space [NAME [SYMBOL]]    all spaces / the symbols of one space / one symbol
 //   rmi import <file.rmi>        import a .rmi description (never done automatically)
 //   rmi load|unload <space>      start / stop the servant of a space
 //   rmi get <space> <var>        read a variable
@@ -121,11 +122,162 @@ static void cmd_list(const char *kind) {
     printf("  %d space(s)\n", n);
 }
 
+static const char *sym_kind_name(int kind) {
+    return kind == RMI_SYM_FUNC ? "func" : kind == RMI_SYM_VAR ? "var" : "event";
+}
+
+static const char *sym_host_name(int host) {
+    return host == RMI_HOST_KERNEL ? "kernel" : host == RMI_HOST_SCRIPT ? "script" : host == RMI_HOST_BINARY ? "binary" : "none";
+}
+
+/* The kernel stores no description text for a symbol: everything printed
+ * about one symbol is derived from its kind, type and flags. */
+static const char *flag_names(int flags, char *buf, size_t cap) {
+    static const struct { int bit; const char *n; } bits[] = {
+        { RMI_SYM_DYNAMIC, "dynamic" }, { RMI_SYM_ASYNC, "async" },
+        { RMI_SYM_SHARED, "shared" }, { RMI_SYM_UNDECLARED, "undeclared" },
+    };
+    size_t o = 0;
+    buf[0] = '\0';
+    for (size_t i = 0; i < 4; i++) {
+        if (!(flags & bits[i].bit)) continue;
+        int w = snprintf(buf + o, cap - o, "%s%s", o ? "," : "", bits[i].n);
+        if (w < 0 || (size_t)w >= cap - o) {
+            buf[o] = '\0';
+            break;
+        }
+        o += (size_t)w;
+    }
+    if (!o) snprintf(buf, cap, "-");
+    return buf;
+}
+
+static const char *flag_explain(int flags, char *buf, size_t cap) {
+    static const struct { int bit; const char *n; const char *why; } bits[] = {
+        { RMI_SYM_DYNAMIC, "dynamic", "the value is computed by a getter on every read" },
+        { RMI_SYM_ASYNC, "async", "the call completes later" },
+        { RMI_SYM_SHARED, "shared", "the buffer is shared memory" },
+        { RMI_SYM_UNDECLARED, "undeclared", "no signature was declared" },
+    };
+    size_t o = 0;
+    buf[0] = '\0';
+    for (size_t i = 0; i < 4; i++) {
+        if (!(flags & bits[i].bit)) continue;
+        int w = snprintf(buf + o, cap - o, "%s%s (%s)", o ? ", " : "", bits[i].n, bits[i].why);
+        if (w < 0 || (size_t)w >= cap - o) {
+            buf[o] = '\0';
+            break;
+        }
+        o += (size_t)w;
+    }
+    if (!o) snprintf(buf, cap, "- (none)");
+    return buf;
+}
+
+static const char *access_rights(int access, int is_public) {
+    int r = access & (is_public ? RMI_PUBLIC_READ : RMI_OWNER_READ);
+    int w = access & (is_public ? RMI_PUBLIC_WRITE : RMI_OWNER_WRITE);
+    return r && w ? "read+write" : r ? "read" : w ? "write" : "none";
+}
+
+/* Owner principal: 0 is the kernel, bit 63 marks a pid, bit 62 a runtime. */
+static const char *owner_name(rmi_principal_t owner, char *buf, size_t cap) {
+    if (owner == 0) snprintf(buf, cap, "kernel");
+    else if (owner >> 63) snprintf(buf, cap, "pid %d", (int)(owner & 0x7FFFFFFFFFFFFFFFULL));
+    else if (owner >> 62) snprintf(buf, cap, "runtime %d", (int)(owner & 0x3FFFFFFFFFFFFFFFULL));
+    else snprintf(buf, cap, "0x%llx", (unsigned long long)owner);
+    return buf;
+}
+
+static void print_symbol_table(rmi_space_t h, int total) {
+    if (total <= 0) return;
+    struct rmi_sym_info *syms = kmalloc((size_t)total * sizeof(*syms));
+    if (!syms) return;
+    int n = rmi_symbols(h, syms, total);
+    char acc[32], fl[48];
+    printf("  %-24s %-5s %-6s %-20s %-11s %s\n", "SYMBOL", "KIND", "TYPE", "FLAGS", "ACCESS", "SIGNATURE");
+    for (int i = 0; i < n; i++) {
+        struct rmi_sym_info *s = &syms[i];
+        printf("  %-24s %-5s %-6s %-20s %-11s %s\n", s->name, sym_kind_name(s->kind), rmi_type_name(s->type),
+               flag_names(s->flags, fl, sizeof(fl)), rmi_access_name(s->access, acc, sizeof(acc)), s->sig[0] ? s->sig : "-");
+    }
+    kfree(syms);
+}
+
+static void print_symbol_detail(rmi_space_t h, const struct rmi_space_info *info, const char *name) {
+    struct rmi_sym_info s;
+    if (rmi_lookup(h, name, &s) != RMI_OK) {
+        printf("  no such symbol: %s.%s\n", info->name, name);
+        return;
+    }
+    char acc[32], fl[192];
+    rmi_access_name(s.access, acc, sizeof(acc));
+    printf("  symbol  : %s.%s\n", info->name, s.name);
+    if (s.kind == RMI_SYM_FUNC) printf("  kind    : func (callable; argument and return types are in the signature)\n");
+    else if (s.kind == RMI_SYM_VAR) printf("  kind    : var (a variable holding one value of the type below)\n");
+    else printf("  kind    : event (publish/subscribe; it stores no value)\n");
+    if (s.kind == RMI_SYM_VAR)
+        printf("  type    : %s%s\n", rmi_type_name(s.type), (s.flags & RMI_SYM_SHARED) ? " (shared buffer)" : "");
+    else
+        printf("  type    : %s (%s)\n", rmi_type_name(s.type),
+               s.kind == RMI_SYM_FUNC ? "functions carry their types in the signature" : "events carry their payload types in the signature");
+    printf("  flags   : %s\n", flag_explain(s.flags, fl, sizeof(fl)));
+    printf("  access  : %s (owner: %s, public: %s)\n", acc, access_rights(s.access, 0), access_rights(s.access, 1));
+    printf("  host    : %s\n", sym_host_name(s.host));
+    if (s.kind == RMI_SYM_EVENT) printf("  subscribers: %d\n", s.subscribers);
+    printf("  sig     : %s\n", s.sig[0] ? s.sig : "-");
+}
+
+/* rmi space [NAME [SYMBOL]] */
+static void cmd_space(const char *name, const char *sym) {
+    if (!name) {
+        rmi_space_t hs[RMI_MAX_SPACES];
+        int n = rmi_list(0, hs, RMI_MAX_SPACES);
+        char acc[32], own[32];
+        printf("  %-18s %-8s %-8s %-16s %s\n", "SPACE", "SYMBOLS", "OWNER", "ACCESS", "LANG");
+        for (int i = 0; i < n; i++) {
+            struct rmi_space_info info;
+            if (rmi_info(hs[i], &info) != RMI_OK) continue;
+            printf("  %-18s %-8d %-8s %-16s %s\n", info.name, info.nsyms, owner_name(info.owner, own, sizeof(own)),
+                   rmi_access_name(info.default_access, acc, sizeof(acc)), rmi_lang_name(info.lang));
+        }
+        printf("  %d space(s)\n", n);
+        return;
+    }
+    rmi_space_t h = find_space(name);
+    if (!h) {
+        printf("  no such space: %s\n", name);
+        return;
+    }
+    struct rmi_space_info info;
+    if (rmi_info(h, &info) != RMI_OK) {
+        printf("  rmi_info %s failed: %s\n", name, rmi_strerror(rmi_errno()));
+        return;
+    }
+    if (sym) {
+        print_symbol_detail(h, &info, sym);
+        return;
+    }
+    char acc[32], own[32];
+    int total = rmi_symbols(h, NULL, 0);
+    int spid = rmi_servant_pid(h);
+    printf("  space   : %s (%s)\n", info.name, kind_name(info.kind));
+    printf("  path    : %s\n", info.path[0] ? info.path : "-");
+    printf("  impl    : %s (%s), %s%s", info.impl[0] ? info.impl : "-", rmi_lang_name(info.lang), info.loaded ? "loaded" : "not loaded",
+           spid ? ", servant pid " : "\n");
+    if (spid) printf("%d\n", spid);
+    printf("  access  : %s, %d symbols, owner %s\n", rmi_access_name(info.default_access, acc, sizeof(acc)), info.nsyms,
+           owner_name(info.owner, own, sizeof(own)));
+    if (total > 0) print_symbol_table(h, total);
+    printf("  %d symbol(s)\n", total < 0 ? info.nsyms : total);
+}
+
 static void usage(void) {
     printf("rmi — Runtime Machine Interface (spaces shared between languages)\n");
     printf("  rmi                              list the spaces\n");
     printf("  rmi list [named|global|file]     list one kind only\n");
     printf("  rmi info <space>                 space and its symbols\n");
+    printf("  rmi space [NAME [SYMBOL]]         spaces / symbols of one space / one symbol\n");
     printf("  rmi import <file.rmi>            import a .rmi description\n");
     printf("  rmi load|unload <space>          start / stop the servant\n");
     printf("  rmi get <space> <var>            read a variable\n");
@@ -209,6 +361,10 @@ int shell_rmi_command(const char *cmd) {
         cmd_list(argc > 2 ? av[2] : NULL);
         return 1;
     }
+    if (strcmp(op, "space") == 0) {
+        cmd_space(argc > 2 ? av[2] : NULL, argc > 3 ? av[3] : NULL);
+        return 1;
+    }
     if (strcmp(op, "selftest") == 0) {
         selftest();
         return 1;
@@ -261,9 +417,12 @@ int shell_rmi_command(const char *cmd) {
         if (strcmp(op, "info") == 0) {
             char acc[32];
             if (rmi_info(h, &info) != RMI_OK) return 1;
+            int spid = rmi_servant_pid(h);
             printf("  space   : %s (%s)\n", info.name, kind_name(info.kind));
             printf("  path    : %s\n", info.path[0] ? info.path : "-");
-            printf("  impl    : %s (%s), %s\n", info.impl[0] ? info.impl : "-", rmi_lang_name(info.lang), info.loaded ? "loaded" : "not loaded");
+            printf("  impl    : %s (%s), %s%s", info.impl[0] ? info.impl : "-", rmi_lang_name(info.lang),
+                   info.loaded ? "loaded" : "not loaded", spid ? ", servant pid " : "\n");
+            if (spid) printf("%d\n", spid);
             printf("  access  : %s, %d symbols, owner %llx\n", rmi_access_name(info.default_access, acc, sizeof(acc)), info.nsyms,
                    (unsigned long long)info.owner);
             print_symbols(h);

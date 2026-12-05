@@ -1,15 +1,14 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 korbolajnennikolaj
 
-// main.c — MicroPython integration into the LuOS kernel.
+// main.c — MicroPython integration into the LuOS Kernel.
 // The embedding model mirrors the official micropython/ports/embed port
-// (see ports/embed/port/embed_util.c): initialize the runtime once
-// (mp_luos_init), then either run the "friendly" REPL (mp_luos_run_repl,
-// its own input/line history via shared/readline), or execute a single
-// line/script from the kernel's existing shell (mp_luos_exec_str) —
-// the second option is exactly what the "python" command in
-// src/kernel/kernel.c uses, mirroring how the "lua" command is set up
-// there.
+// (see ports/embed/port/embed_util.c), with one difference: the runtime is
+// not kept for the whole kernel uptime. mp_luos_init starts it with a
+// fresh heap and mp_luos_deinit frees it again, so the shell starts one
+// runtime per command or REPL session (mp_luos_exec_str, mp_rmi_exec_script)
+// and a script never sees the state of an earlier one. The "friendly" REPL
+// of the embed port (mp_luos_run_repl) is kept for API completeness.
 
 #include <string.h>
 #include "py/compile.h"
@@ -104,21 +103,58 @@ static void mp_luos_bind_stack(void *here) {
     }
 }
 
-void mp_luos_init(void) {
+// Binds the GC stack scan to the thread that is about to run Python
+// code.  The one interpreter is run by the shell thread (mp_luos_exec_str)
+// and by the thread of a Python script servant (modrmi.c) in turn; each
+// binds the stack before it enters the VM, so that a collection scans the
+// stack that really holds the Python objects.
+void mp_luos_bind_thread(void) {
     int stack_dummy;
     mp_luos_bind_stack(&stack_dummy);
+}
+
+// Starts the MicroPython runtime: heap, GC, compiler, RMI runtime. A
+// runtime that is already up is reused, so a script may start the runtime
+// it wants to run in (mp_rt_load) without ending one that is running.
+// Returns 0 when the runtime is up, -1 if the heap could not be allocated.
+int mp_luos_init(void) {
+    if (mp_heap) return 0;
+    int stack_dummy;
 
     // Allocate the MicroPython heap out of the kernel heap.
-    mp_heap = (char *)kmalloc(MP_LUOS_HEAP_SIZE);
+    char *heap = (char *)kmalloc(MP_LUOS_HEAP_SIZE);
+    if (!heap) return -1;
+    // The block is reused memory: MicroPython starts on a zeroed heap and
+    // a zeroed state, exactly as it did on the zeroed memory of the first
+    // start (mp_init does not clear the root pointers, qstr pool or GC
+    // tables itself). No global, module or object of an earlier runtime
+    // survives this.
+    memset(heap, 0, MP_LUOS_HEAP_SIZE);
+    memset(&mp_state_ctx, 0, sizeof(mp_state_ctx));
+    mp_heap = heap;
+
+    mp_luos_bind_stack(&stack_dummy);
     gc_init(mp_heap, mp_heap + MP_LUOS_HEAP_SIZE);
 
     mp_init();
     // the RMI runtime registers here already, not on the first `import rmi`
     mp_rmi_runtime_register();
+    return 0;
 }
 
+// Stops the runtime started with mp_luos_init() and frees its heap. The
+// RMI host goes first, so the kernel keeps no callback into the freed
+// interpreter and a Python servant is loaded again on its next use.
 void mp_luos_deinit(void) {
+    char *heap = mp_heap;
+    if (!heap) return;
+    // From here on mp_luos_init() starts a new runtime instead of reusing
+    // this one, so a servant another task is loading right now does not
+    // land in the heap freed below.
+    mp_heap = NULL;
+    mp_rmi_runtime_release();
     mp_deinit();
+    kfree(heap);
 }
 
 // ----------------------------------------------------------------------
@@ -127,10 +163,11 @@ void mp_luos_deinit(void) {
 
 // Compiles and runs a single line/block of Python code. Returns 0 on
 // success and -1 if an unhandled exception was raised (the exception
-// text is printed via printf/mp_hal_stdout in that case).
+// text is printed via printf/mp_hal in that case) or no runtime is up.
 // Used by the "python"/"py" command of the kernel's interactive shell —
 // the same way luos_lua_dostring() is used by the "lua" command.
 int mp_luos_exec_str(const char *src) {
+    if (!mp_heap) return -1;
     int stack_dummy;
     mp_luos_bind_stack(&stack_dummy);
     nlr_buf_t nlr;
@@ -155,8 +192,10 @@ const char *mp_luos_version_string(void) {
 
 // MicroPython's own "friendly" REPL (with its own command history via
 // shared/readline). Used when a classic REPL style is needed on top of
-// mp_hal_stdin_rx_chr/mp_hal_stdout_tx_strn (see mphalport.c).
+// mp_hal_stdin_rx_chr/mp_hal_stdout_tx_strn (see mphalport.c). It runs in
+// the runtime the caller has to start with mp_luos_init().
 void mp_luos_run_repl(void) {
+    if (!mp_heap) return;
     int stack_dummy;
     mp_luos_bind_stack(&stack_dummy);
     printf("\nMicroPython REPL on LuOS\n");

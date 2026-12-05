@@ -215,6 +215,7 @@ vbios-list:
 
 RMI_LIBC = userspace/rmi/libc/librmi.a
 RMI_HELLO = examples/rmi/rootfs/hello
+RMI_SERVANT = examples/rmi/rootfs/rmi-script-servant
 
 $(RMI_LIBC):
 	@$(MAKE) -C userspace/rmi/libc
@@ -223,7 +224,14 @@ $(RMI_HELLO): userspace/rmi/examples/hello.c $(RMI_LIBC)
 	@$(MAKE) -C userspace/rmi/examples hello
 	@cp userspace/rmi/examples/hello $@
 
-$(INITFS_DEFAULT): userspace/sysroot/mkinitfs.py userspace/sysroot/vbios.py userspace/sysroot/firmware.list userspace/mesa/mesa_host.c $(VBIOS_FILES) $(RMI_HELLO)
+# The process that hosts the Lua and Python implementations of spaces
+# (userspace/rmi/examples/script_servant.c).  Without it in the built-in
+# filesystem a script space is loaded into the kernel, as before.
+$(RMI_SERVANT): userspace/rmi/examples/script_servant.c $(RMI_LIBC) userspace/rmi/libc/rmi_sys.h src/components/RMI/rmi_proto.h
+	@$(MAKE) -C userspace/rmi/examples script_servant
+	@cp userspace/rmi/examples/script_servant $@
+
+$(INITFS_DEFAULT): userspace/sysroot/mkinitfs.py userspace/sysroot/vbios.py userspace/sysroot/firmware.list userspace/mesa/mesa_host.c $(VBIOS_FILES) $(RMI_HELLO) $(RMI_SERVANT)
 	@mkdir -p $(dir $@)
 	@echo "[FS]  Built-in filesystem ($(INITFS_PROFILE), firmware: $(or $(INITFS_FW_TAG),none)) from Ubuntu packages -> $@"
 	@echo "[FS]  Firmware groups are packed into one compressed /lib/firmware.zip in the image, read on the fly"

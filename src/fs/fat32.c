@@ -1114,6 +1114,7 @@ static int fat32_op_opendir(fs_t *fsroot, const char *path, fs_dir_t *out) {
     it->dir_start_cluster = cluster;
     it->cur_cluster = cluster;
     it->entry_index = 0;
+    it->chain_guard = 0;
     it->cluster_buf = kmalloc(fs->cluster_size);
     if (!it->cluster_buf) { kfree(it); return FS_ERR_NOMEM; }
     if (read_cluster(fs, cluster, it->cluster_buf) != FS_OK) {
@@ -1164,6 +1165,10 @@ static int fat32_op_readdir(fs_dir_t *dir, fs_dirent_t *out) {
 
         uint32_t next = get_fat_entry(fs, it->cur_cluster);
         if (next < 2 || next >= FAT32_CLUSTER_EOC_MIN) return FS_ERR_EOF;
+        /* The iterator resumes across calls, so count the clusters of the
+         * whole walk: a cyclic chain must end like in the other chain loops
+         * instead of listing the directory forever. */
+        if (++it->chain_guard > fs->total_clusters) return FS_ERR_CORRUPT;
         it->cur_cluster = next;
         it->entry_index = 0;
         if (read_cluster(fs, it->cur_cluster, it->cluster_buf) != FS_OK) return FS_ERR_IO;
@@ -1295,6 +1300,7 @@ static int fat32_op_rmdir(fs_t *fsroot, const char *path) {
     fs_dir_t it;
     fat32_diriter_t iter;
     iter.fs = fs; iter.dir_start_cluster = dir_cluster; iter.cur_cluster = dir_cluster; iter.entry_index = 0;
+    iter.chain_guard = 0;
     iter.cluster_buf = kmalloc(fs->cluster_size);
     if (!iter.cluster_buf) return FS_ERR_NOMEM;
     if (read_cluster(fs, dir_cluster, iter.cluster_buf) != FS_OK) { kfree(iter.cluster_buf); return FS_ERR_IO; }

@@ -544,6 +544,22 @@ void limine_video_announce_damage(void)
     spin_unlock_irqrestore(&video_lock, flags);
 }
 
+/* True once a display driver owns the scanout (gpu-init): the firmware framebuffer is no longer
+ * shown and the console backbuffer is flushed into the driver's framebuffer instead. */
+bool limine_video_driver_owns_scanout(void)
+{
+    return firmware_released && !video_headless && framebuffer_base && framebuffer_base != firmware_base;
+}
+
+/* A rectangle drawn into the console backbuffer by code outside the console (RMI display.blit()),
+ * so that the next console flush copies it to the screen. */
+void limine_video_damage_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h)
+{
+    uint64_t flags = spin_lock_irqsave(&video_lock);
+    if (backbuffer && screen_width && screen_height) mark_damage(x, y, w, h);
+    spin_unlock_irqrestore(&video_lock, flags);
+}
+
 struct limine_video_driver limine_loaded_driver = {
     .clear = limine_video_clear,
     .char_at = limine_video_char_at,

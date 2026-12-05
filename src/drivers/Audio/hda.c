@@ -19,6 +19,7 @@
 #define HDA_CMD_TIMEOUT_US 10000
 #define HDA_CMD_FAILS_BEFORE_SINGLE 3
 #define HDA_JACK_POLL_MS 300
+#define HDA_JACK_CONFIRM_MS 20  /* a changed jack reading is read again after this delay before it is applied */
 #define HDA_PERIOD_MS 16
 #define HDA_PERIODS 4
 
@@ -388,13 +389,18 @@ static uint8_t hda_out_vref(uint64_t flags) {
 }
 
 static uint8_t hda_in_vref(struct hda_widget *pin, uint64_t flags, bool mic) {
-    uint32_t vcaps = (pin->pincap >> HDA_PINCAP_VREF_SHIFT) & 0xFF;
-    if (flags & AUDIO_HDA_Q_IVREF100) return (vcaps & (1u << 5)) ? HDA_PINCTL_VREF_100 : 0;
-    if (flags & AUDIO_HDA_Q_IVREF80) return (vcaps & (1u << 4)) ? HDA_PINCTL_VREF_80 : 0;
-    if (flags & AUDIO_HDA_Q_IVREF50) return (vcaps & (1u << 1)) ? HDA_PINCTL_VREF_50 : 0;
+    /* the VREF levels the pin can drive, as bits of the pin capabilities */
+    uint32_t vcaps = pin->pincap & (HDA_PINCAP_VREF_50 | HDA_PINCAP_VREF_GRD | HDA_PINCAP_VREF_80 | HDA_PINCAP_VREF_100);
+    if (flags & AUDIO_HDA_Q_IVREF100) return (vcaps & HDA_PINCAP_VREF_100) ? HDA_PINCTL_VREF_100 : 0;
+    if (flags & AUDIO_HDA_Q_IVREF80) return (vcaps & HDA_PINCAP_VREF_80) ? HDA_PINCTL_VREF_80 : 0;
+    if (flags & AUDIO_HDA_Q_IVREF50) return (vcaps & HDA_PINCAP_VREF_50) ? HDA_PINCTL_VREF_50 : 0;
     if (!mic) return HDA_PINCTL_VREF_HIZ;
-    if (vcaps & (1u << 4)) return HDA_PINCTL_VREF_80;
-    if (vcaps & (1u << 1)) return HDA_PINCTL_VREF_50;
+    /* Microphone bias: 50 % of the supply when the pin can do it (the level Linux selects first),
+     * otherwise 80 %, 100 % or ground. */
+    if (vcaps & HDA_PINCAP_VREF_50) return HDA_PINCTL_VREF_50;
+    if (vcaps & HDA_PINCAP_VREF_80) return HDA_PINCTL_VREF_80;
+    if (vcaps & HDA_PINCAP_VREF_100) return HDA_PINCTL_VREF_100;
+    if (vcaps & HDA_PINCAP_VREF_GRD) return HDA_PINCTL_VREF_GRD;
     return HDA_PINCTL_VREF_HIZ;
 }
 
@@ -481,8 +487,18 @@ static void hda_configure_input(struct hda_codec_dev *cd) {
             hda_set_amp(cd, nid, true, p->idx[i], hda_unity_gain(hda_amp_caps(cd, w, true)), false);
         if (i > 0 && (w->caps & HDA_WCAP_OUT_AMP))
             hda_set_amp(cd, nid, false, 0, hda_unity_gain(hda_amp_caps(cd, w, false)), false);
+        /* the converter's own input amplifier is the capture mute; it comes out of reset muted on many codecs */
+        if (i + 1 == p->len && (w->caps & HDA_WCAP_IN_AMP))
+            hda_set_amp(cd, nid, true, 0, hda_unity_gain(hda_amp_caps(cd, w, true)), false);
     }
 
+    /* the converter of the capture path: its own input amplifier is the capture mute and codecs bring it
+       up muted.  Unmute the input the selector points at, at unity gain (0 dB). */
+    struct hda_widget *adc = hda_widget_get(cd, cd->adc);
+    if (adc && (adc->caps & HDA_WCAP_IN_AMP)) {
+        uint8_t sel = (adc->conn_count > 1) ? (uint8_t)hda_verb(cd, adc->nid, HDA_VERB_GET_CONN_SEL, 0) : 0;
+        hda_set_amp(cd, adc->nid, true, sel, hda_unity_gain(hda_amp_caps(cd, adc, true)), false);
+    }
     struct hda_widget *pin = hda_widget_get(cd, cd->in_pin);
     if (!pin) return;
     bool mic = HDA_CFG_DEVICE(pin->config) == HDA_DEV_MIC_IN;
@@ -662,6 +678,88 @@ static void hda_build_input(struct hda_codec_dev *cd) {
     cd->in_pin = cd->in_main.pin;
     cd->adc = cd->in_main.adc;
     cd->has_input = 1;
+}
+
+static bool hda_jack_present(struct hda_codec_dev *cd, uint8_t nid);
+
+/* Linux enables every input pin (In Enable + VREF) when it sets up the capture paths and afterwards only moves the
+   selector.  A jack pin that was never enabled has no bias and its presence detect cannot be trusted, so the
+   second mic jack gets the same treatment before its jack state is polled. */
+static void hda_enable_input_pin(struct hda_codec_dev *cd, uint8_t nid) {
+    struct hda_widget *pin = hda_widget_get(cd, nid);
+    if (!pin) return;
+    hda_power_up(cd, nid);
+    uint8_t ctl = (uint8_t)hda_verb(cd, nid, HDA_VERB_GET_PIN_CTL, 0);
+    if (ctl & (HDA_PINCTL_IN_EN | HDA_PINCTL_OUT_EN)) return;
+    bool mic = HDA_CFG_DEVICE(pin->config) == HDA_DEV_MIC_IN;
+    hda_verb(cd, nid, HDA_VERB_SET_PIN_CTL, (uint16_t)(HDA_PINCTL_IN_EN | hda_in_vref(pin, cd->quirks.flags, mic)));
+}
+
+/* ---- Conexant (Linux sound/pci/hda/patch_conexant.c) ----
+   Collect the EAPD-capable pins.  With more than two of them the chip drives EAPD per pin; with one or two a
+   single EAPD bit stands for every pin, so it has to be on for all of them, not only for the configured path. */
+static void hda_conexant_parse_eapd(struct hda_codec_dev *cd) {
+    cd->eapd_count = 0;
+    for (uint8_t i = 0; i < cd->widget_count && cd->eapd_count < sizeof(cd->eapd_pins); i++) {
+        struct hda_widget *w = &cd->widgets[i];
+        if (w->type == HDA_WIDGET_PIN && (w->pincap & HDA_PINCAP_EAPD)) cd->eapd_pins[cd->eapd_count++] = w->nid;
+    }
+    cd->eapd_dynamic = (cd->eapd_count > 2);
+}
+
+static void hda_conexant_turn_eapd(struct hda_codec_dev *cd, bool on) {
+    for (uint8_t i = 0; i < cd->eapd_count; i++) hda_set_eapd(cd, hda_widget_get(cd, cd->eapd_pins[i]), on);
+}
+
+/* CX8070 / SN6140 combo jack: 0x16 is the headphone half, 0x19 the headset microphone.  The headset type is read
+   back from the vendor widget 0x1c and the microphone bias of pin 0x19 follows it (cx_process_headset_plugin). */
+static void hda_conexant_headset_type(struct hda_codec_dev *cd) {
+    uint32_t val = 0;
+    for (uint32_t i = 0; i < 3; i++) {
+        val = hda_verb(cd, 0x1c, 0xca0, 0);
+        if (val & 0x080) break;
+        audio_delay_ms(20);
+    }
+    val = hda_verb(cd, 0x1c, 0xcb0, 0);
+    if (val & (0x800u | 0x400u)) hda_verb(cd, 0x19, HDA_VERB_SET_PIN_CTL, 0x24);
+}
+
+/* pin 0x19 is gated by the headphone half: bias only while something is plugged into 0x16 and 0x19 */
+static void hda_conexant_headset_update(struct hda_codec_dev *cd) {
+    if (hda_jack_present(cd, 0x19) && hda_jack_present(cd, 0x16)) hda_conexant_headset_type(cd);
+    else hda_verb(cd, 0x19, HDA_VERB_SET_PIN_CTL, 0x20);
+}
+
+static void hda_conexant_init(struct hda_codec_dev *cd) {
+    hda_conexant_parse_eapd(cd);
+    if (!cd->eapd_dynamic) hda_conexant_turn_eapd(cd, true);
+    LOG_INFO("%s: %u EAPD pin(s), %s", cd->adev.name, (unsigned)cd->eapd_count,
+             cd->eapd_dynamic ? "driven per pin" : "shared by all pins -> all on");
+
+    /* GPIOs: quirk bits were already programmed by hda_apply_gpio, the same three writes Linux does for the mute
+       and microphone LEDs of a machine fixup.  Report what the codec has so a missing LED mask can be identified. */
+    uint32_t gpios = cd->gpio_caps & 0xFF;
+    if (gpios) {
+        uint32_t mask = hda_verb(cd, cd->afg, HDA_VERB_GET_GPIO_MASK, 0) & 0xFF;
+        uint32_t dir = hda_verb(cd, cd->afg, HDA_VERB_GET_GPIO_DIR, 0) & 0xFF;
+        uint32_t data = hda_verb(cd, cd->afg, HDA_VERB_GET_GPIO_DATA, 0) & 0xFF;
+        LOG_INFO("%s: %u GPIO(s): mask 0x%02x dir 0x%02x data 0x%02x", cd->adev.name, (unsigned)gpios,
+                 (unsigned)mask, (unsigned)dir, (unsigned)data);
+    }
+
+    struct hda_widget *mic = hda_widget_get(cd, 0x19);
+    if ((cd->vendor_id & 0xFFFFu) != 0x1f86 && (cd->vendor_id & 0xFFFFu) != 0x1f87) return;
+    if (!mic || mic->type != HDA_WIDGET_PIN) return;
+    cd->cx_headset = 1;
+    /* cx_fixup_headset_recog: headset type recognition of the vendor widget, then the current plug state */
+    hda_verb(cd, 0x1c, 0x320, 0x010);
+    hda_verb(cd, 0x1c, 0x3b0, 0xe10);
+    hda_conexant_headset_update(cd);
+}
+
+static void hda_vendor_init(struct hda_codec_dev *cd) {
+    cd->eapd_dynamic = 1;
+    if ((cd->vendor_id >> 16) == 0x14f1) hda_conexant_init(cd);
 }
 
 static void hda_apply_gpio(struct hda_codec_dev *cd) {
@@ -1083,21 +1181,66 @@ static int hda_dev_set_mute(struct audio_device *adev, uint8_t direction, bool m
     return AUDIO_OK;
 }
 
+/* Raw presence reading of one pin, done the way Linux hda_jack.c does it (is_jack_detectable +
+   read_pin_sense):
+   - a pin without the Presence Detect capability (Pin Caps bit 2) or flagged "jack detection
+     unsupported" (pin config default, misc bit 0) can never be present;
+   - when Pin Caps bit 1 says a trigger is required, Set Pin Sense (0x709) is sent before the Get;
+   - an all-ones answer is invalid (no response, or a widget that is not powered up) and means
+     "not present";
+   - only bit 31 is the jack state, bits 30:0 carry the impedance and are not a presence flag. */
 static bool hda_jack_present(struct hda_codec_dev *cd, uint8_t nid) {
     struct hda_widget *w = hda_widget_get(cd, nid);
-    if (!w) return false;
+    if (!w || w->type != HDA_WIDGET_PIN) return false;
+    if (!(w->pincap & HDA_PINCAP_PRES_DETECT)) return false;
+    if (HDA_CFG_MISC(w->config) & 0x1) return false;
     if (w->pincap & HDA_PINCAP_TRIGGER) {
         hda_verb(cd, nid, HDA_VERB_SET_PIN_SENSE, 0);
         audio_delay_us(50);
     }
-    bool present = (hda_verb(cd, nid, HDA_VERB_GET_PIN_SENSE, 0) & 0x80000000u) != 0;
+    uint32_t sense = hda_verb(cd, nid, HDA_VERB_GET_PIN_SENSE, 0);
+    if (sense == HDA_PIN_SENSE_INVALID) {
+        LOG_DEBUG("%s: pin 0x%02x gives no valid pin sense, taken as unplugged", cd->adev.name, (unsigned)nid);
+        return false;
+    }
+    bool present = (sense & HDA_JACK_PRESENCE) != 0;
     if (cd->quirks.flags & AUDIO_HDA_Q_SENSEINV) present = !present;
     return present;
 }
 
+static int8_t *hda_jack_state_slot(struct hda_codec_dev *cd, uint8_t nid) {
+    for (uint8_t i = 0; i < cd->jack_sense_count; i++)
+        if (cd->jack_sense_nid[i] == nid) return &cd->jack_sense_state[i];
+    if (cd->jack_sense_count >= HDA_MAX_JACK_STATES) return NULL;
+    uint8_t i = cd->jack_sense_count++;
+    cd->jack_sense_nid[i] = nid;
+    cd->jack_sense_state[i] = 0;
+    return &cd->jack_sense_state[i];
+}
+
+/* Jack state as the polling code sees it.  The reading of every polled pin is remembered, starting with
+   "unplugged".  A reading that differs from the remembered state is read a second time after a short
+   delay and only becomes the new state when both readings agree, so one spurious reading (for example
+   while the bias of a just powered-up codec settles) cannot mute the speakers or move the microphone
+   to an empty jack. */
+static bool hda_jack_confirmed(struct hda_codec_dev *cd, uint8_t nid) {
+    int8_t *state = hda_jack_state_slot(cd, nid);
+    if (!state) return hda_jack_present(cd, nid);
+    bool now = hda_jack_present(cd, nid);
+    if (*state == (int8_t)now) return now;
+    audio_delay_ms(HDA_JACK_CONFIRM_MS);
+    if (hda_jack_present(cd, nid) != now) {
+        LOG_DEBUG("%s: pin 0x%02x changed its jack state for less than %u ms, reading ignored", cd->adev.name,
+                  (unsigned)nid, (unsigned)HDA_JACK_CONFIRM_MS);
+        return *state == 1;
+    }
+    *state = (int8_t)now;
+    return now;
+}
+
 static void hda_select_input(struct hda_codec_dev *cd) {
     if (!cd->has_input || !cd->has_in_jack) return;
-    bool jack = hda_jack_present(cd, cd->in_jack.pin);
+    bool jack = hda_jack_confirmed(cd, cd->in_jack.pin);
     if ((int8_t)jack == cd->in_jack_on) return;
     bool first = cd->in_jack_on < 0;
     cd->in_jack_on = (int8_t)jack;
@@ -1120,6 +1263,18 @@ static void hda_select_input(struct hda_codec_dev *cd) {
              (unsigned)cd->in_pin);
 }
 
+/* an output can carry sound only when its DAC is one of the converters the playback stream is fed to */
+static bool hda_output_path_active(struct hda_codec_dev *cd, const struct hda_output *o) {
+    if (!o->path.len || cd->dac_count == 0 || !hda_widget_get(cd, o->pin)) return false;
+    uint8_t dac = o->path.nodes[o->path.len - 1];
+    for (uint8_t i = 0; i < cd->dac_count; i++)
+        if (cd->dacs[i] == dac) return true;
+    return false;
+}
+
+/* Speaker automute.  It never silences the last output that can carry sound: a manually chosen output
+   mode (all outputs on) is left alone for as long as it is set, and a headphone jack that reads "plugged"
+   is only followed when its pin really has an active path to a converter of the playback stream. */
 static void hda_automute(struct hda_codec_dev *cd) {
     uint64_t flags = cd->quirks.flags;
     if (cd->all_outputs) return;
@@ -1128,9 +1283,9 @@ static void hda_automute(struct hda_codec_dev *cd) {
     bool have_hp = false, have_spk = false, hp = false;
     for (uint8_t i = 0; i < cd->out_count; i++) {
         struct hda_output *o = &cd->outs[i];
-        if (o->device == HDA_DEV_HP_OUT && o->jack_sense) {
+        if (o->device == HDA_DEV_HP_OUT && o->jack_sense && hda_output_path_active(cd, o)) {
             have_hp = true;
-            if (hda_jack_present(cd, o->pin)) hp = true;
+            if (hda_jack_confirmed(cd, o->pin)) hp = true;
         }
         if (o->device == HDA_DEV_SPEAKER) have_spk = true;
     }
@@ -1450,14 +1605,21 @@ static void hda_codec_attach(struct hda_controller *c, uint8_t cad, uint8_t afg,
         return;
     }
 
+    /* Linux has every widget of the function group in D0 before it programs the paths */
+    for (uint8_t i = 0; i < cd->widget_count; i++) hda_power_up(cd, cd->widgets[i].nid);
     for (uint8_t i = 0; i < cd->out_count; i++) hda_configure_output(cd, &cd->outs[i]);
     if (cd->quirks.flags & AUDIO_HDA_Q_EAPD_ALL_PINS) {
         for (uint8_t i = 0; i < cd->widget_count; i++)
             if (cd->widgets[i].type == HDA_WIDGET_PIN) hda_set_eapd(cd, &cd->widgets[i], true);
     }
+    hda_vendor_init(cd);
     if (cd->has_input) {
         hda_configure_input(cd);
+        if (cd->has_in_jack) hda_enable_input_pin(cd, cd->in_jack.pin);
         hda_select_input(cd);
+        if (!cd->has_in_jack)
+            LOG_INFO("%s: capture from pin 0x%02x (adc 0x%02x), no switchable jack", cd->adev.name,
+                     (unsigned)cd->in_pin, (unsigned)cd->adc);
     }
 
     hda_quirk_ctx_init(cd, &ctx, AUDIO_QUIRK_STAGE_CONFIGURED);

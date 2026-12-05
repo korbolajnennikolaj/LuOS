@@ -19,9 +19,53 @@
 //! sp.serve_forever();
 //! ```
 
-#![no_std]
+//! # Processes
+//!
+//! `rmi::process` (re-exported at the root like `std::process`) starts
+//! programs and waits for them:
+//!
+//! ```no_run
+//! fn main() -> Result<(), i32> {
+//!     let mut child = rmi::Command::new("hello").arg("world").spawn()?;
+//!     let status = child.wait()?;
+//!     let mut other = rmi::process::spawn("hello", &["again"])?;
+//!     if other.try_wait()?.is_none() { other.kill()?; }
+//!     Ok(())
+//! }
+//! ```
+//!
+//! # Scheduler
+//!
+//! `rmi::scheduler` reads the load of the kernel scheduler: the
+//! `tasks`, `cores` and `ticks` counters, one
+//! [`TaskInfo`](scheduler::TaskInfo) per task and the statistics of
+//! every CPU core:
+//!
+//! ```no_run
+//! fn main() -> Result<(), i32> {
+//!     let tasks = rmi::scheduler::snapshot_tasks()?;
+//!     let first = rmi::scheduler::core_stats(0)?;
+//!     rmi::scheduler::yield_now()?;
+//!     Ok((tasks.len(), first.running).0)
+//! }
+//! ```
+//!
+//! The example `userspace/rmi/rust/mp_demo` uses both spaces: it starts
+//! children with arguments and an environment, polls them with
+//! `try_wait`, kills one, lists the processes and prints a scheduler
+//! snapshot. The C library offers the same two spaces as
+//! `rmi/process.h` and `rmi/scheduler.h` with `mp_demo.c` as example.
+//!
+//! See the module docs of [`process`] and [`scheduler`] for what the
+//! kernel spaces allow.
+
+#![cfg_attr(not(test), no_std)]
 
 extern crate alloc;
+#[cfg(test)]
+extern crate std;
+
+pub use process::{Child, Command, ExitStatus, Output};
 
 use alloc::string::String;
 

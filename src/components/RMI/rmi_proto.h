@@ -50,6 +50,8 @@ enum rmi_op {
     RMI_OP_EXIT = 31,
     RMI_OP_SLEEP = 32,
     RMI_OP_YIELD = 33,
+    RMI_OP_SCRIPT_ATTACH = 34,
+    RMI_OP_SCRIPT_SERVE = 35,
     RMI_OP__MAX
 };
 
