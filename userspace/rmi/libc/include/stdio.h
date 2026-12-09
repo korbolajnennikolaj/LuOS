@@ -11,6 +11,14 @@ extern "C" {
 #include <stdarg.h>
 #include <stddef.h>
 
+#ifndef EOF
+#define EOF (-1)
+#endif
+
+#ifndef BUFSIZ
+#define BUFSIZ 512
+#endif
+
 typedef struct _RMI_FILE {
     int fd;
     int eof;

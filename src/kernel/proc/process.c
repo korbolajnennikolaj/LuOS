@@ -29,6 +29,9 @@ struct spawn_ctx {
     int envc;
     char **argv;
     char **envp;
+    /* An ELF image to exec instead of a file from the filesystem (the
+     * embedded script runtime).  NULL for a normal path. */
+    struct ufile *img;
 };
 
 struct process *proc_current(void) {
@@ -157,6 +160,7 @@ static void spawn_ctx_free(struct spawn_ctx *c) {
     for (int i = 0; i < c->envc; i++) kfree(c->envp[i]);
     kfree(c->argv);
     kfree(c->envp);
+    if (c->img) ufile_put(c->img);
     kfree(c);
 }
 
@@ -167,8 +171,10 @@ static void user_main(void *arg) {
     p->pid = (int)t->tid;
 
     uint64_t entry = 0, sp = 0;
-    int r = elf_exec(p, c->path, c->argc, (const char *const *)c->argv, c->envc, (const char *const *)c->envp,
-                     &entry, &sp);
+    int r = c->img ? elf_exec_file(p, c->img, c->path, c->argc, (const char *const *)c->argv, c->envc,
+                                   (const char *const *)c->envp, &entry, &sp)
+                   : elf_exec(p, c->path, c->argc, (const char *const *)c->argv, c->envc,
+                              (const char *const *)c->envp, &entry, &sp);
     spawn_ctx_free(c);
 
     p->exec_error = r;
@@ -222,8 +228,9 @@ struct process *proc_find_pid(int pid) {
     return found;
 }
 
-int proc_spawn_abi(const char *path, int argc, const char *const *argv, int envc, const char *const *envp, int abi,
-                   struct process **out) {
+static int proc_spawn_impl(const char *path, const char *name, struct ufile *img, int argc,
+                           const char *const *argv, int envc, const char *const *envp, int abi,
+                           struct process **out) {
     if (out) *out = NULL;
     if (!path || !path[0]) return -LX_ENOENT;
     if (argc > PROC_MAX_ARGS || envc > PROC_MAX_ARGS) return -LX_E2BIG;
@@ -238,10 +245,7 @@ int proc_spawn_abi(const char *path, int argc, const char *const *argv, int envc
     }
     spin_lock_init(&p->fd_lock);
 
-    const char *base = path;
-    for (const char *s = path; *s; s++)
-        if (*s == '/') base = s + 1;
-    strncpy(p->name, base, sizeof(p->name) - 1);
+    strncpy(p->name, name, sizeof(p->name) - 1);
     strncpy(p->exe, path, sizeof(p->exe) - 1);
     struct process *parent = proc_current();
     /* A child starts in the working directory of the process that created it: for a user
@@ -286,6 +290,7 @@ int proc_spawn_abi(const char *path, int argc, const char *const *argv, int envc
         c->envp[i] = kstrdup_n(envp[i]);
         if (c->envp[i]) c->envc++;
     }
+    c->img = img ? ufile_get(img) : NULL;
 
     p->threads = 1;
     p->refs = 2;
@@ -316,6 +321,39 @@ int proc_spawn_abi(const char *path, int argc, const char *const *argv, int envc
     if (out) *out = p;
     else proc_put(p);
     return p->pid;
+}
+
+int proc_spawn_abi(const char *path, int argc, const char *const *argv, int envc, const char *const *envp, int abi,
+                   struct process **out) {
+    const char *base = path;
+    for (const char *s = path; *s; s++)
+        if (*s == '/') base = s + 1;
+    return proc_spawn_impl(path, base, NULL, argc, argv, envc, envp, abi, out);
+}
+
+/* Starts an ELF image that lives in kernel memory (the embedded script
+ * runtime): the bytes are copied into a memfd and execed from there, so
+ * the process does not depend on a file in a mounted filesystem. */
+int proc_spawn_image(const void *image, size_t len, const char *name, int argc, const char *const *argv, int envc,
+                     const char *const *envp, int abi, struct process **out) {
+    if (!image || !len || !name || !name[0]) return -LX_EINVAL;
+    struct ufile *f = NULL;
+    int r = vfs_memfd(name, &f);
+    if (r) return r;
+    if (f->ops->truncate(f, len) != 0) {
+        ufile_put(f);
+        return -LX_ENOMEM;
+    }
+    if (f->ops->pwrite(f, image, len, 0) != (int64_t)len) {
+        ufile_put(f);
+        return -LX_EIO;
+    }
+    const char *base = name;
+    for (const char *s = name; *s; s++)
+        if (*s == '/') base = s + 1;
+    r = proc_spawn_impl(name, base, f, argc, argv, envc, envp, abi, out);
+    ufile_put(f);
+    return r;
 }
 
 int proc_spawn(const char *path, int argc, const char *const *argv, int envc, const char *const *envp,

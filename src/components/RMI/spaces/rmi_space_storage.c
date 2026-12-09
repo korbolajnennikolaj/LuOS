@@ -87,9 +87,6 @@ static int sfn_read(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, in
     uint32_t count = (uint32_t)arg_int(a, n, 2, 1);
     if (!count || count > RMI_STORAGE_MAX_SECTORS) return RMI_ERR_INVAL;
     if (!d->sector_size || lba >= d->sector_count || count > d->sector_count - lba) return RMI_ERR_INVAL;
-    /* sector_size comes from the device (possibly a USB bridge).  Reject
-     * absurd values and do the byte count in 64 bits so count*sector_size
-     * cannot wrap into a small kmalloc. */
     if (d->sector_size < 512 || d->sector_size > 4096 ||
         (d->sector_size & (d->sector_size - 1)) != 0) return RMI_ERR_IO;
     uint64_t bytes64 = (uint64_t)count * (uint64_t)d->sector_size;

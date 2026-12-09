@@ -41,9 +41,6 @@ static struct limine_video_driver *video(void) {
 static int cfn_write(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, int cap) {
     (void)ctx;
     const char *s = arg_str(a, n, 0, "");
-    /* Go through the kernel console, not the raw video driver: this keeps
-     * the console cursor/scroll state consistent and mirrors the text to
-     * the serial log, exactly like kernel printf(). */
     luos_console_write(s);
     return ret_int(ret, cap, (int64_t)strlen(s));
 }

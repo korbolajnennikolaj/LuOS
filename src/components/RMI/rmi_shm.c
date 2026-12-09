@@ -41,9 +41,6 @@ void rmi_shm_destroy(struct rmi_symbol *sym) {
     sym->shm_size = 0;
 }
 
-/* Same copy, but through a referenced ufile.  rmi_get()/rmi_set() take a
- * reference to the memfd under the RMI lock, drop the lock, and only then
- * touch the pages: the symbol itself may be removed in between. */
 int rmi_shm_read_ufile(struct ufile *f, void *buf, uint32_t n, uint64_t off) {
     if (!f || !buf) return RMI_ERR_INVAL;
     int64_t r = f->ops->pread(f, buf, n, off);
@@ -84,10 +81,6 @@ int rmi_shm_map_fd(struct rmi_symbol *sym, struct process *proc) {
     return fd < 0 ? RMI_ERR_NOSPACE : fd;
 }
 
-/* Kernel address of page `index` of the shared buffer `name` of space sp, or
- * NULL.  The symbol is looked up, checked and used under the lock of the
- * space: the pointer would not survive a symbol table that is reallocated
- * or a buffer that is destroyed concurrently. */
 static void *shared_ptr(struct rmi_space *sp, const char *name, uint32_t index, uint32_t *size_out, int *err) {
     rmi_principal_t who = rmi_principal_current();
     uint64_t f = rmi_space_lock(sp);

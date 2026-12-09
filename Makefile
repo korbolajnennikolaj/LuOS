@@ -17,10 +17,8 @@ LD = ld
 OBJCOPY = objcopy
 AS = nasm
 
-MPY_DIR = micropython
-MPY_PORT = luos
-MPY_BUILD_DIR = $(MPY_DIR)/ports/$(MPY_PORT)/build
-MPY_FIRMWARE = $(MPY_BUILD_DIR)/firmware.o
+SCRIPT_DIR = userspace/script
+SCRIPT_RUNTIME = $(SCRIPT_DIR)/rmi-script-servant
 
 LIMINE_PATH ?= /usr/share/limine
 OVMF_PATH ?= /usr/share/edk2/x64/OVMF.4m.fd
@@ -34,22 +32,13 @@ CFLAGS_BASE = -m64 -ffreestanding -O2 -Wall -Wextra \
         -mno-red-zone -mcmodel=kernel \
         -fno-tree-loop-distribute-patterns \
         -I./include -I./src -I./lib \
-        -I$(GCC_INCLUDE) \
-        -I./src/lua/include \
-        -I./src/lua/core \
-        -I./src/lua \
-        -I./micropython/ports/luos
+        -I$(GCC_INCLUDE)
 
 CFLAGS = $(CFLAGS_BASE) \
         -mno-sse -mno-sse2 -mno-mmx -mno-80387
 
 CFLAGS_MATH = $(CFLAGS_BASE) \
         -msse -msse2 -mno-mmx
-
-CFLAGS_LUA = $(CFLAGS_BASE) \
-        -msse -msse2 -mno-mmx \
-        -DLUA_USE_LUOS \
-        -Wno-empty-body
 
 ASFLAGS = -f elf64
 
@@ -68,8 +57,6 @@ C_OBJECTS   = $(patsubst %.c, $(BUILD_DIR)/%.o, $(C_SOURCES))
 ASM_SOURCES = $(shell find src lib -name '*.asm')
 ASM_OBJECTS = $(patsubst %.asm, $(BUILD_DIR)/%.o, $(ASM_SOURCES))
 
-LUA_SOURCES = $(shell find src/lua -name '*.c')
-
 MATH_SOURCES = lib/math.c src/kernel/math_test.c \
         src/drivers/Video/limine_video_driver.c \
         src/drivers/GPU/gpu_core.c \
@@ -81,11 +68,10 @@ MATH_SOURCES = lib/math.c src/kernel/math_test.c \
         $(shell find src/components/RMI -name '*.c') \
         src/kernel/programs/shell_rmi.c
 
-LUA_OBJECTS    = $(patsubst %.c, $(BUILD_DIR)/%.o, $(LUA_SOURCES))
 MATH_OBJECTS   = $(patsubst %.c, $(BUILD_DIR)/%.o, $(MATH_SOURCES))
-NORMAL_OBJECTS = $(filter-out $(MATH_OBJECTS) $(LUA_OBJECTS), $(C_OBJECTS))
+NORMAL_OBJECTS = $(filter-out $(MATH_OBJECTS), $(C_OBJECTS))
 
-OBJECTS = $(NORMAL_OBJECTS) $(MATH_OBJECTS) $(LUA_OBJECTS) $(ASM_OBJECTS)
+OBJECTS = $(NORMAL_OBJECTS) $(MATH_OBJECTS) $(ASM_OBJECTS)
 
 .PHONY: initfs initfs-clean gpu-firmware gpu-firmware-zip vbios-dump vbios-list
 .PHONY: all clean run-uefi run-uefi-smp run-bios iso-limine help \
@@ -154,19 +140,10 @@ $(BUILD_DIR)/%.o: %.asm
 	@echo "[AS]  Assembling $<..."
 	@$(AS) $(ASFLAGS) $< -o $@
 
-$(LUA_OBJECTS): $(BUILD_DIR)/%.o: %.c
-	@mkdir -p $(dir $@)
-	@echo "[CC]  Compiling (Lua) $<..."
-	@$(CC) $(CFLAGS_LUA) $(DEPFLAGS) -c $< -o $@
-
 $(MATH_OBJECTS): $(BUILD_DIR)/%.o: %.c
 	@mkdir -p $(dir $@)
 	@echo "[CC]  Compiling (SSE2) $<..."
 	@$(CC) $(CFLAGS_MATH) $(DEPFLAGS) -c $< -o $@
-
-$(MPY_FIRMWARE): FORCE
-	@echo "[MPY] Building MicroPython bare-metal port..."
-	@$(MAKE) -C $(MPY_DIR)/ports/$(MPY_PORT)
 
 .PHONY: FORCE
 FORCE:
@@ -186,6 +163,8 @@ INITFS_FW_TAG = $(subst $(eval) ,-,$(strip $(filter-out none,$(INITFS_FIRMWARE))
 INITFS_DEFAULT = userspace/sysroot/build/luos-initfs-$(INITFS_PROFILE)$(if $(INITFS_FW_TAG),-$(INITFS_FW_TAG)).img
 INITFS ?= $(INITFS_DEFAULT)
 INITFS_OBJ = $(BUILD_DIR)/initfs_blob.o
+SCRIPT_IMAGE_C = $(BUILD_DIR)/script_image.c
+SCRIPT_IMAGE_OBJ = $(BUILD_DIR)/script_image.o
 INITFS_EXTRA = --extra examples/rmi/rootfs $(if $(filter tests,$(INITFS_PROFILE)),--extra-bin userspace/tests/bin --extra-bin userspace/drm/bin --extra userspace/gfx)
 ifeq ($(INITFS),none)
 INITFS_BLOB = $(BUILD_DIR)/initfs/empty.img
@@ -224,12 +203,14 @@ $(RMI_HELLO): userspace/rmi/examples/hello.c $(RMI_LIBC)
 	@$(MAKE) -C userspace/rmi/examples hello
 	@cp userspace/rmi/examples/hello $@
 
-# The process that hosts the Lua and Python implementations of spaces
-# (userspace/rmi/examples/script_servant.c).  Without it in the built-in
-# filesystem a script space is loaded into the kernel, as before.
-$(RMI_SERVANT): userspace/rmi/examples/script_servant.c $(RMI_LIBC) userspace/rmi/libc/rmi_sys.h src/components/RMI/rmi_proto.h
-	@$(MAKE) -C userspace/rmi/examples script_servant
-	@cp userspace/rmi/examples/script_servant $@
+# The ring-3 script runtime: Lua and MicroPython live here, not in the
+# kernel.  The kernel starts it for every lua/python command and for every
+# script space; without it in the built-in filesystem scripts cannot run.
+$(RMI_SERVANT): $(SCRIPT_RUNTIME)
+	@cp $< $@
+
+$(SCRIPT_RUNTIME):
+	@$(MAKE) -C $(SCRIPT_DIR)
 
 $(INITFS_DEFAULT): userspace/sysroot/mkinitfs.py userspace/sysroot/vbios.py userspace/sysroot/firmware.list userspace/mesa/mesa_host.c $(VBIOS_FILES) $(RMI_HELLO) $(RMI_SERVANT)
 	@mkdir -p $(dir $@)
@@ -241,6 +222,20 @@ $(BUILD_DIR)/initfs/empty.img:
 	@mkdir -p $(dir $@)
 	@: > $@
 
+# The ring-3 script runtime (Lua + MicroPython) is linked into the kernel
+# image as a byte array: the kernel starts it from memory, so the shell and
+# the .rmi script spaces work even when no filesystem is mounted and the
+# built-in filesystem has no /rmi-script-servant.
+$(SCRIPT_IMAGE_C): $(SCRIPT_RUNTIME) scripts/bin2c.py
+	@mkdir -p $(dir $@)
+	@echo "[BIN] Embedding $<..."
+	@python3 scripts/bin2c.py $< $@ rmi_script_image
+
+$(SCRIPT_IMAGE_OBJ): $(SCRIPT_IMAGE_C)
+	@mkdir -p $(dir $@)
+	@echo "[CC]  Compiling $<..."
+	@$(CC) $(CFLAGS) $(DEPFLAGS) -c $< -o $@
+
 $(INITFS_OBJ): $(INITFS_BLOB)
 	@echo "[AS]  Embedding $<..."
 	@printf 'section .initfs progbits alloc noexec nowrite align=4096\nincbin "%s"\nsection .note.GNU-stack noalloc noexec nowrite progbits\n' "$(abspath $<)" > $(BUILD_DIR)/initfs_blob.asm
@@ -251,9 +246,9 @@ initfs: $(INITFS_BLOB)
 initfs-clean:
 	@rm -rf userspace/sysroot/build
 
-$(KERNEL): $(OBJECTS) $(LINUX_OBJ) $(MPY_FIRMWARE) $(INITFS_OBJ)
-	@echo "[LD]  Linking kernel with MicroPython..."
-	@$(LD) $(LDFLAGS) -o $@ $(OBJECTS) $(LINUX_OBJ) $(MPY_FIRMWARE) $(INITFS_OBJ) $(LIBGCC)
+$(KERNEL): $(OBJECTS) $(LINUX_OBJ) $(INITFS_OBJ) $(SCRIPT_IMAGE_OBJ)
+	@echo "[LD]  Linking kernel..."
+	@$(LD) $(LDFLAGS) -o $@ $(OBJECTS) $(LINUX_OBJ) $(INITFS_OBJ) $(SCRIPT_IMAGE_OBJ) $(LIBGCC)
 	@echo "Kernel built: $(KERNEL)"
 
 run-uefi: iso-limine
@@ -835,7 +830,8 @@ clean:
 	@echo "[CLEAN] build outputs, binaries, images and logs..."
 	@rm -rf $(BUILD_DIR) $(KERNEL) $(ISO_LIMINE) $(ISO_DIR_LIMINE) LuOS_gpu_firmware.zip
 	@rm -rf userspace/sysroot/build userspace/drm/gen userspace/drm/bin userspace/tests/bin userspace/tests/lib
-	@$(MAKE) -C $(MPY_DIR)/ports/$(MPY_PORT) clean >/dev/null 2>&1 || true
+	@$(MAKE) -C $(SCRIPT_DIR) clean >/dev/null 2>&1 || true
+	@rm -f $(SCRIPT_RUNTIME) $(RMI_SERVANT)
 	@rm -f qemu_cpu_debug.log serial.log fullsource.txt qemu_debug.log \
 		$(XHCI_UEFI_LOG) $(XHCI_UEFI_DBG) $(XHCI_BIOS_LOG) $(XHCI_BIOS_DBG) \
 		$(UHCI_LOG) $(UHCI_DBG_LOG) $(EHCI_LOG) $(EHCI_DBG_LOG) \

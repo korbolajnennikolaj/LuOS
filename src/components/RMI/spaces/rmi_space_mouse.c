@@ -112,12 +112,6 @@ static int mfn_type(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, in
     return ret_str(ret, cap, t == USB_MOUSE ? "usb" : t == PS2_MOUSE ? "ps2" : t == VIRTUAL_MOUSE ? "virtual" : "none");
 }
 
-/* Accumulated relative motion since the previous take().  The kernel's
- * mouse updater service absorbs every PS/2 packet and clears the
- * backend's deltas; a ring-3 consumer therefore cannot poll mouse.x/y
- * (they are always ~0) but must drain the updater's own accumulator.
- * Returns 15 bytes: int32 dx, int32 dy, int32 wheel, then three bytes
- * for left/right/middle buttons. */
 static int mfn_take(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, int cap) {
     (void)ctx;
     (void)a;

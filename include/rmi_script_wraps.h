@@ -9,8 +9,8 @@
 // `rmi.process`, `rmi.time` ...), so that scripts get the same typed
 // entry points the Rust and C libraries have. This header is the single
 // description both interpreters are built from:
-//   - src/lua/luos_rmi.c           (Lua)
-//   - micropython/ports/luos/modrmi.c (MicroPython)
+//   - userspace/script/lua/luos_rmi.c           (Lua)
+//   - userspace/script/micropython/modrmi.c      (MicroPython)
 //
 // A wrap is a thin, data-driven binding: the arguments are forwarded to
 // the space symbol unchanged and the results come back as they are.

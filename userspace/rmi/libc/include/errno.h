@@ -27,6 +27,33 @@ extern int errno;
 #define ERANGE 34
 #define ENOSYS 38
 #define ENOTEMPTY 39
+#define E2BIG 7
+#define ECHILD 10
+#define EFAULT 14
+#define EFBIG 27
+#define EINTR 4
+#define EISCONN 106
+#define EMFILE 24
+#define EMLINK 31
+#define ENFILE 23
+#define ENOBUFS 105
+#define ENODEV 19
+#define ENOEXEC 8
+#define ENOTCONN 107
+#define ENOTTY 25
+#define ENXIO 6
+#define EOPNOTSUPP 95
+#define EROFS 30
+#define ESPIPE 29
+#define ESRCH 3
+#define ETIMEDOUT 110
+#define ETXTBSY 26
+#define EXDEV 18
+#define ECANCELED 140
+#define EALREADY 114
+#define EINPROGRESS 115
+#define EWOULDBLOCK EAGAIN
+#define EDOM 33
 
 void perror(const char *s);
 char *strerror(int err);

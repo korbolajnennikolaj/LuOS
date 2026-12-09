@@ -198,25 +198,11 @@ static uint64_t sb_push_str(struct stack_builder *sb, const char *s) {
     return sb_push_bytes(sb, s, strlen(s) + 1);
 }
 
-int elf_exec(struct process *p, const char *path, int argc, const char *const *argv, int envc,
-             const char *const *envp, uint64_t *entry, uint64_t *sp) {
-    char abs[PROC_PATH_MAX];
-    int r = vfs_abs_path(p, LX_AT_FDCWD, path, abs, sizeof(abs));
-    if (r) return r;
-
-    struct ufile *f = NULL;
-    r = vfs_open(abs, LX_O_RDONLY, 0, &f);
-    if (r) return r;
-    if ((f->mode & LX_S_IFMT) != LX_S_IFREG) {
-        ufile_put(f);
-        return -LX_EACCES;
-    }
-
+int elf_exec_file(struct process *p, struct ufile *f, const char *display, int argc, const char *const *argv,
+                  int envc, const char *const *envp, uint64_t *entry, uint64_t *sp) {
+    int r;
     struct elf_image *img = kmalloc(sizeof(*img));
-    if (!img) {
-        ufile_put(f);
-        return -LX_ENOMEM;
-    }
+    if (!img) return -LX_ENOMEM;
     r = elf_read_headers(f, img);
     if (r) goto out;
     if (p->abi == PROC_ABI_RMI && img->interp[0]) {
@@ -260,7 +246,7 @@ int elf_exec(struct process *p, const char *path, int argc, const char *const *a
         goto out;
     }
 
-    uint64_t execfn = sb_push_str(&sb, abs);
+    uint64_t execfn = sb_push_str(&sb, display);
     uint64_t platform = sb_push_str(&sb, "x86_64");
     uint8_t rnd[16];
     uint64_t tsc;
@@ -336,13 +322,32 @@ int elf_exec(struct process *p, const char *path, int argc, const char *const *a
 
     *entry = start;
     *sp = rsp;
-    LOG_DEBUG("exec %s: %s base 0x%llx entry 0x%llx%s%s", abs, img->eh.e_type == ET_DYN ? "PIE" : "static",
+    LOG_DEBUG("exec %s: %s base 0x%llx entry 0x%llx%s%s", display, img->eh.e_type == ET_DYN ? "PIE" : "static",
               (unsigned long long)base, (unsigned long long)prog_entry, img->interp[0] ? ", interpreter " : "",
               img->interp);
     r = 0;
 
 out:
     kfree(img);
+    return r;
+}
+
+
+int elf_exec(struct process *p, const char *path, int argc, const char *const *argv, int envc,
+             const char *const *envp, uint64_t *entry, uint64_t *sp) {
+    char abs[PROC_PATH_MAX];
+    int r = vfs_abs_path(p, LX_AT_FDCWD, path, abs, sizeof(abs));
+    if (r) return r;
+
+    struct ufile *f = NULL;
+    r = vfs_open(abs, LX_O_RDONLY, 0, &f);
+    if (r) return r;
+    if ((f->mode & LX_S_IFMT) != LX_S_IFREG) {
+        ufile_put(f);
+        return -LX_EACCES;
+    }
+
+    r = elf_exec_file(p, f, abs, argc, argv, envc, envp, entry, sp);
     ufile_put(f);
     return r;
 }

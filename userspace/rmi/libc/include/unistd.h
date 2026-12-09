@@ -10,6 +10,9 @@ extern "C" {
 
 #include <stddef.h>
 
+typedef long ssize_t;
+typedef long off_t;
+
 #define O_RDONLY 0
 #define O_WRONLY 1
 #define O_RDWR 2

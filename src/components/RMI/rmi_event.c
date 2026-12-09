@@ -158,8 +158,6 @@ int rmi_subscribe(rmi_space_t h, const char *event, rmi_event_fn_t cb, void *ctx
     struct rmi_space *sp = rmi_space_ref(h);
     if (!sp) return rmi_set_error(RMI_ERR_NOENT);
     rmi_principal_t who = rmi_principal_current();
-    /* rmi_lock for the subscription table, then the lock of the space for
-     * the event symbol. */
     uint64_t f = spin_lock_irqsave(&rmi_lock);
     uint64_t g = rmi_space_lock(sp);
     struct rmi_symbol *ev = event_of(sp, event, who);

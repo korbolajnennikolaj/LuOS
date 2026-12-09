@@ -396,9 +396,6 @@ static int parse_text(struct rmi_space *sp, const char *text, const char *base_d
             rmi_space_t dep = depth >= RMI_IMPORT_DEPTH_MAX ? (rmi_set_error(RMI_ERR_LOOP), (rmi_space_t)0)
                                                    : rmi_import_depth(RMI_FILE, sp->imports[i], depth + 1);
             if (!dep) {
-                /* The reason of the nested import (a missing file, a cycle,
-                 * ...) is the reason this import fails, not a generic I/O
-                 * error. */
                 int e = rmi_errno();
                 if (err) snprintf(err, err_cap, "cannot import '%s' (%s)", sp->imports[i], rmi_strerror(e));
                 return e < 0 ? e : RMI_ERR_IO;

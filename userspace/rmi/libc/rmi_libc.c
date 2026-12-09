@@ -399,6 +399,19 @@ char *strncat(char *dst, const char *src, size_t n) {
     return dst;
 }
 
+int strcoll(const char *a, const char *b) {
+    return strcmp(a, b);
+}
+
+size_t strxfrm(char *dst, const char *src, size_t n) {
+    size_t len = strlen(src);
+    if (n > len) {
+        memcpy(dst, src, len + 1);
+        return len;
+    }
+    return len;
+}
+
 int strcmp(const char *a, const char *b) {
     while (*a && *a == *b) {
         a++;

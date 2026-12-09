@@ -31,6 +31,9 @@ time_t time(time_t *out);
 clock_t clock(void);
 double difftime(time_t end, time_t start);
 struct tm *gmtime(const time_t *t);
+struct tm *gmtime_r(const time_t *t, struct tm *out);
+struct tm *localtime_r(const time_t *t, struct tm *out);
+time_t mktime(struct tm *tm);
 struct tm *localtime(const time_t *t);
 size_t strftime(char *buf, size_t cap, const char *fmt, const struct tm *tm);
 

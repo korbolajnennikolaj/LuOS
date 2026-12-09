@@ -1,30 +1,24 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 korbolajnennikolaj
 
-// luos_rmi.c — the Lua root library `rmi`.
+// luos_rmi.c — the Lua root library `rmi`, ring-3 edition.
 //
 // Lua is one of the languages that "speak RMI" natively: the global
 // table `rmi` is the same root library every language gets (import,
-// call, export, subscribe...) and a Lua interpreter is also a *host* —
-// a place where RMI callbacks run. Two kinds of Lua states exist:
-//   - the shell's interpreter (`lua`, `lua-file`), made a host by
-//     luos_register_rmi_lib(); it is marked busy by the exec_enter /
-//     exec_leave hooks so no other task runs a callback in it;
-//   - servant states created for `.rmi` spaces with `@lang lua`: the
-//     runtime's load() runs the script in a fresh lua_State of its own
-//     and keeps it for the callbacks the script exported.
-// Every state finds its host through the Lua registry.
+// call, export, subscribe...).  The interpreter itself runs in ring 3
+// (userspace/script): every call below is one doorbell into the kernel,
+// and a callback the script exports is served by the RECV loop of this
+// process (serve.c).
 //
 // Values cross as nil / boolean / integer / float / string / bytes
 // (`rmi.bytes`, with the data kept alive by a uservalue). Strings are
 // text; binary data must be wrapped in rmi.bytes(). A shared buffer
-// variable is a `rmi.buffer` object with read()/write().
+// variable is a `rmi.buffer` object with read()/write(): the buffer is
+// mapped into this process with rmi_map() and read/written through the
+// returned file descriptor.
 //
-// Callbacks run in the task of the caller (there is no script thread).
-// A runtime that is busy in another task makes the caller wait a few
-// milliseconds and then fail with "busy"; events and completions that
-// arrive meanwhile are queued and delivered by the runtime's next rmi
-// call or by rmi.poll().
+// Events and async completions are queued by the kernel and delivered by
+// the serve loop between two requests, or by rmi.poll() from a script.
 //
 // On top of the generic calls every kernel space has a typed module
 // with the functions and variables of that space, named like the Rust
@@ -37,14 +31,15 @@
 #include "lua.h"
 #include "lualib.h"
 
-#include "components/Memory/heap.h"
-#include "components/RMI/rmi_internal.h"
-#include "components/logger.h"
-#include "luos_rmi.h"
+#include "lua/luos_rmi.h"
 #include "rmi_script_wraps.h"
+#include "script.h"
+#include "rmi_sys.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #define SPACE_MT "rmi.space"
 #define BYTES_MT "rmi.bytes"
@@ -63,30 +58,28 @@ typedef struct {
     rmi_space_t h;
     char name[RMI_NAME_MAX];
     uint32_t size;
+    int fd;
 } buffer_ud_t;
 
-static const char host_key; /* registry key: light userdata -> struct rmi_host */
-
 /* ---------------------------------------------------------------- */
-/* Host lookup                                                      */
+/* Interpreter glue                                                 */
 /* ---------------------------------------------------------------- */
 
-static struct rmi_host *host_of(lua_State *L) {
-    lua_rawgetp(L, LUA_REGISTRYINDEX, &host_key);
-    struct rmi_host *h = (struct rmi_host *)lua_touserdata(L, -1);
-    lua_pop(L, 1);
-    return h;
+static const char *lang_name(int lang) {
+    switch (lang) {
+    case RMI_LANG_C: return "c";
+    case RMI_LANG_RUST: return "rust";
+    case RMI_LANG_LUA: return "lua";
+    case RMI_LANG_PYTHON: return "micropython";
+    case RMI_LANG_CPP: return "cpp";
+    default: return "none";
+    }
 }
 
-static void bind_host(lua_State *L, struct rmi_host *h) {
-    lua_pushlightuserdata(L, h);
-    lua_rawsetp(L, LUA_REGISTRYINDEX, &host_key);
-}
-
-/* Deliver callbacks that piled up while this runtime was busy. */
+/* Deliver the events and completions the kernel queued for this process. */
 static void pump(lua_State *L) {
-    struct rmi_host *h = host_of(L);
-    if (h) rmi_host_pump(h);
+    (void)L;
+    script_pump();
 }
 
 /* ---------------------------------------------------------------- */
@@ -281,11 +274,9 @@ static void push_access_name(lua_State *L, int bits) {
 }
 
 static int space_default_access(rmi_space_t h) {
-    struct rmi_space *sp = rmi_space_ref(h);
-    if (!sp) return RMI_ACCESS_PRIVATE;
-    int a = rmi_access_default_for(sp);
-    rmi_space_unref(sp);
-    return a;
+    struct rmi_space_info info;
+    if (rmi_info(h, &info) != RMI_OK) return RMI_ACCESS_PRIVATE;
+    return info.default_access;
 }
 
 static const char *sym_kind_name(int kind) {
@@ -338,33 +329,31 @@ static void push_sym(lua_State *L, const struct rmi_sym_info *s) {
     lua_setfield(L, -2, "subscribers");
 }
 
-/* Size of a shared buffer variable (RMI_OK or negative). */
-static int shared_size(rmi_space_t h, const char *name, uint32_t *size) {
-    struct rmi_space *sp = rmi_space_ref(h);
-    if (!sp) return RMI_ERR_NOENT;
-    uint64_t f = rmi_space_lock(sp);
-    struct rmi_symbol *sym = rmi_sym_find(sp, name);
-    int r = (sym && (sym->flags & RMI_SYM_SHARED)) ? RMI_OK : RMI_ERR_INVAL;
-    if (r == RMI_OK) *size = sym->shm_size;
-    rmi_space_unlock(sp, f);
-    rmi_space_unref(sp);
-    return r;
+/* Size of a shared buffer variable: the buffer is mapped into this
+ * process and the size of the mapping is the size of the buffer. */
+static int shared_size(rmi_space_t h, const char *name, uint32_t *size, int *fd_out) {
+    struct rmi_sym_info s;
+    int r = rmi_lookup(h, name, &s);
+    if (r != RMI_OK) return r;
+    if (!(s.flags & RMI_SYM_SHARED)) return RMI_ERR_INVAL;
+    int fd = rmi_map(h, name);
+    if (fd < 0) return fd;
+    long end = lseek(fd, 0, SEEK_END);
+    if (end < 0) {
+        close(fd);
+        return RMI_ERR_IO;
+    }
+    *size = (uint32_t)end;
+    if (fd_out) *fd_out = fd;
+    else close(fd);
+    return RMI_OK;
 }
 
-/* Reads or writes a shared buffer in place (no copy of the whole buffer). */
-static int shm_rw(rmi_space_t h, const char *name, void *buf, uint32_t n, uint64_t off, int write) {
-    rmi_principal_t who = rmi_principal_current();
-    struct rmi_space *sp = rmi_space_ref(h);
-    if (!sp) return RMI_ERR_NOENT;
-    uint64_t f = rmi_space_lock(sp);
-    struct rmi_symbol *sym = rmi_sym_find(sp, name);
-    int r = RMI_OK;
-    if (!sym || !(sym->flags & RMI_SYM_SHARED)) r = RMI_ERR_INVAL;
-    else if (rmi_access_check(sym, who, write != 0) != RMI_OK) r = RMI_ERR_ACCESS;
-    else r = write ? rmi_shm_write(sym, buf, n, off) : rmi_shm_read(sym, buf, n, off);
-    rmi_space_unlock(sp, f);
-    rmi_space_unref(sp);
-    return r;
+/* Reads or writes a shared buffer in place through the mapped file. */
+static int shm_rw(int fd, void *buf, uint32_t n, uint64_t off, int wr) {
+    if (lseek(fd, (long)off, SEEK_SET) < 0) return RMI_ERR_IO;
+    long r = wr ? write(fd, buf, n) : read(fd, buf, n);
+    return r < 0 ? RMI_ERR_IO : (int)r;
 }
 
 static void free_values(rmi_value_t *v, int n) {
@@ -405,9 +394,8 @@ static int l_list(lua_State *L) {
 }
 
 static int l_self(lua_State *L) {
-    struct rmi_host *h = host_of(L);
-    if (!h || !h->self_space) lua_pushnil(L);
-    else push_space(L, h->self_space);
+    if (!script_self_space) lua_pushnil(L);
+    else push_space(L, script_self_space);
     return 1;
 }
 
@@ -452,7 +440,7 @@ static int l_info(lua_State *L) {
     lua_setfield(L, -2, "kind");
     lua_pushinteger(L, info.kind);
     lua_setfield(L, -2, "kind_id");
-    lua_pushstring(L, rmi_lang_name(info.lang));
+    lua_pushstring(L, lang_name(info.lang));
     lua_setfield(L, -2, "lang");
     push_access_name(L, info.default_access);
     lua_setfield(L, -2, "access");
@@ -469,11 +457,11 @@ static int l_symbols(lua_State *L) {
     rmi_space_t h = check_space(L, 1);
     int total = rmi_symbols(h, NULL, 0);
     if (total < 0) return fail(L, total);
-    struct rmi_sym_info *syms = (struct rmi_sym_info *)kmalloc((size_t)(total ? total : 1) * sizeof(*syms));
+    struct rmi_sym_info *syms = (struct rmi_sym_info *)malloc((size_t)(total ? total : 1) * sizeof(*syms));
     if (!syms) return fail(L, RMI_ERR_NOMEM);
     int n = rmi_symbols(h, syms, total);
     if (n < 0) {
-        kfree(syms);
+        free(syms);
         return fail(L, n);
     }
     lua_createtable(L, n, 0);
@@ -481,7 +469,7 @@ static int l_symbols(lua_State *L) {
         push_sym(L, &syms[i]);
         lua_rawseti(L, -2, i + 1);
     }
-    kfree(syms);
+    free(syms);
     return 1;
 }
 
@@ -503,20 +491,20 @@ static int l_describe(lua_State *L) {
     rmi_space_t h = check_space(L, 1);
     size_t cap = 4096;
     for (;;) {
-        char *buf = (char *)kmalloc(cap);
+        char *buf = (char *)malloc(cap);
         if (!buf) return fail(L, RMI_ERR_NOMEM);
         int n = rmi_describe(h, buf, cap);
         if (n == RMI_ERR_TOOBIG && cap < (64u * 1024u)) {
-            kfree(buf);
+            free(buf);
             cap *= 2;
             continue;
         }
         if (n < 0) {
-            kfree(buf);
+            free(buf);
             return fail(L, n);
         }
         lua_pushlstring(L, buf, (size_t)n);
-        kfree(buf);
+        free(buf);
         return 1;
     }
 }
@@ -604,16 +592,16 @@ static int buffer_read(lua_State *L) {
     lua_Integer n = luaL_optinteger(L, 3, (lua_Integer)ud->size - off);
     if (off < 0 || n < 0 || off > (lua_Integer)ud->size || off + n > (lua_Integer)ud->size)
         return luaL_argerror(L, 2, "range outside the buffer");
-    char *tmp = (char *)kmalloc((size_t)(n ? n : 1));
+    char *tmp = (char *)malloc((size_t)(n ? n : 1));
     if (!tmp) return fail(L, RMI_ERR_NOMEM);
     /* shm_rw() reports the number of bytes moved, negative on error */
-    int r = shm_rw(ud->h, ud->name, tmp, (uint32_t)n, (uint64_t)off, 0);
+    int r = shm_rw(ud->fd, tmp, (uint32_t)n, (uint64_t)off, 0);
     if (r < 0) {
-        kfree(tmp);
+        free(tmp);
         return fail(L, r);
     }
     lua_pushlstring(L, tmp, (size_t)r);
-    kfree(tmp);
+    free(tmp);
     return 1;
 }
 
@@ -623,7 +611,7 @@ static int buffer_write(lua_State *L) {
     const char *s = luaL_checklstring(L, 2, &n);
     lua_Integer off = luaL_optinteger(L, 3, 0);
     if (off < 0 || off + (lua_Integer)n > (lua_Integer)ud->size) return luaL_argerror(L, 3, "range outside the buffer");
-    int r = shm_rw(ud->h, ud->name, (void *)s, (uint32_t)n, (uint64_t)off, 1);
+    int r = shm_rw(ud->fd, (void *)s, (uint32_t)n, (uint64_t)off, 1);
     if (r < 0) return fail(L, r);
     lua_pushinteger(L, (lua_Integer)r);
     return 1;
@@ -662,6 +650,15 @@ static int buffer_tostring(lua_State *L) {
     return 1;
 }
 
+static int buffer_gc(lua_State *L) {
+    buffer_ud_t *ud = (buffer_ud_t *)luaL_testudata(L, 1, BUFFER_MT);
+    if (ud && ud->fd >= 0) {
+        close(ud->fd);
+        ud->fd = -1;
+    }
+    return 0;
+}
+
 static int l_buffer(lua_State *L) {
     rmi_space_t h = check_space(L, 1);
     const char *name = luaL_checkstring(L, 2);
@@ -674,8 +671,9 @@ static int l_buffer(lua_State *L) {
     buffer_ud_t *ud = (buffer_ud_t *)lua_newuserdatauv(L, sizeof(*ud), 0);
     memset(ud, 0, sizeof(*ud));
     ud->h = h;
+    ud->fd = -1;
     strncpy(ud->name, name, sizeof(ud->name) - 1);
-    int r = shared_size(h, name, &ud->size);
+    int r = shared_size(h, name, &ud->size, &ud->fd);
     if (r != RMI_OK) {
         lua_pop(L, 1);
         return fail(L, r);
@@ -719,8 +717,13 @@ static int l_call(lua_State *L) {
         int r = to_value(L, 3 + i, &args[i]);
         if (r != RMI_OK) return fail(L, r);
     }
-    int r = rmi_call(h, fn, args, nargs, ret, RMI_MAX_RET, &nret);
-    if (r != RMI_OK) {
+    /* A function this interpreter exported into the space is called
+     * directly: the kernel would otherwise queue the call for this very
+     * process, which is busy running the caller. */
+    int ref = script_export_find(h, fn);
+    int r = ref >= 0 ? script_lua_call(ref, args, nargs, ret, RMI_MAX_RET, &nret)
+                     : rmi_call(h, fn, args, nargs, ret, RMI_MAX_RET, &nret);
+    if (r < 0) {
         free_values(ret, nret);
         return fail(L, r);
     }
@@ -740,34 +743,112 @@ static int l_export(lua_State *L) {
         sidx = 4;
     } else {
         /* rmi.export("fn", impl): the space this script serves */
-        struct rmi_host *self = host_of(L);
-        if (!self || !self->self_space) return fail(L, RMI_ERR_PERM);
-        h = self->self_space;
+        if (!script_self_space) return fail(L, RMI_ERR_PERM);
+        h = script_self_space;
         fn = luaL_checkstring(L, 1);
         fidx = 2;
         sidx = 3;
     }
     luaL_checktype(L, fidx, LUA_TFUNCTION);
-    struct rmi_host *host = host_of(L);
-    if (!host) return fail(L, RMI_ERR_NOSYS);
     const char *sig = luaL_optstring(L, sidx, NULL);
     lua_pushvalue(L, fidx);
     int ref = luaL_ref(L, LUA_REGISTRYINDEX);
-    int r = rmi_export_script(h, fn, host, ref, sig);
+    int r = script_export_add(h, fn, ref);
+    if (r == RMI_OK) {
+        struct rmi_msg m;
+        memset(&m, 0, sizeof(m));
+        m.op = RMI_OP_EXPORT;
+        m.ver = RMI_MSG_VERSION;
+        m.space = h;
+        snprintf(m.name, sizeof(m.name), "%s", fn);
+        m.buf = (uint64_t)(uintptr_t)(sig ? sig : "");
+        m.buf_len = (uint32_t)strlen(sig ? sig : "") + 1;
+        m.buf_cap = m.buf_len;
+        m.aux[0] = 1;
+        r = rmi_doorbell(&m);
+    }
     if (r != RMI_OK) {
+        script_export_remove(h, fn);
         luaL_unref(L, LUA_REGISTRYINDEX, ref);
         return fail(L, r);
     }
+    script_track_space(h);
     lua_pushboolean(L, 1);
     return 1;
+}
+
+/* Pending async completions: the kernel owns the future, this process
+ * owns the Lua callback.  script_pump() waits on them with no timeout. */
+#define MAX_FUTURES 32
+struct lua_future {
+    int64_t id;
+    int ref;
+};
+static struct lua_future futures[MAX_FUTURES];
+static uint8_t rmi_io_buf[RMI_MSG_BUF_MAX];
+
+static void future_add(int64_t id, int ref) {
+    for (int i = 0; i < MAX_FUTURES; i++) {
+        if (!futures[i].ref && futures[i].id == 0) {
+            futures[i].id = id;
+            futures[i].ref = ref;
+            return;
+        }
+    }
+}
+
+static void deliver_future(int64_t id, int status, const rmi_value_t *rets, int nret);
+static int future_wait(int64_t id, uint32_t timeout, rmi_value_t *ret, int cap, int *nret);
+
+/* Delivers the completions that are ready and the events that were
+ * published while the interpreter was busy. */
+void luos_rmi_pump(void) {
+    rmi_poll(0);
+    for (int i = 0; i < MAX_FUTURES; i++) {
+        if (!futures[i].ref) continue;
+        rmi_value_t ret[RMI_MAX_RET];
+        int nret = 0;
+        memset(ret, 0, sizeof(ret));
+        int r = future_wait(futures[i].id, 0, ret, RMI_MAX_RET, &nret);
+        if (r == RMI_ERR_TIMEOUT) continue;
+        int64_t id = futures[i].id;
+        if (r != RMI_OK) nret = 0;
+        deliver_future(id, r, ret, nret);
+        free_values(ret, nret);
+    }
+}
+
+static int future_take(int64_t id) {
+    for (int i = 0; i < MAX_FUTURES; i++) {
+        if (futures[i].id == id) {
+            int ref = futures[i].ref;
+            futures[i].id = 0;
+            futures[i].ref = 0;
+            return ref;
+        }
+    }
+    return 0;
+}
+
+/* Waits on a future and returns its values (the ring-3 library drops them). */
+static int future_wait(int64_t id, uint32_t timeout, rmi_value_t *ret, int cap, int *nret) {
+    struct rmi_msg m;
+    memset(&m, 0, sizeof(m));
+    m.op = RMI_OP_FUTURE_WAIT;
+    m.ver = RMI_MSG_VERSION;
+    m.aux[0] = (uint64_t)id;
+    m.timeout_ms = timeout;
+    m.buf = (uint64_t)(uintptr_t)rmi_io_buf;
+    m.buf_cap = sizeof(rmi_io_buf);
+    int r = rmi_doorbell(&m);
+    if (r != RMI_OK) return r;
+    return rmi_wire_decode(rmi_io_buf, m.buf_len, ret, cap, nret);
 }
 
 static int l_call_async(lua_State *L) {
     rmi_space_t h = check_space(L, 1);
     const char *fn = luaL_checkstring(L, 2);
     luaL_checktype(L, 3, LUA_TTABLE);
-    struct rmi_host *host = host_of(L);
-    if (!host) return fail(L, RMI_ERR_NOSYS);
     int n = (int)lua_rawlen(L, 3);
     if (n > RMI_MAX_ARGS) return fail(L, RMI_ERR_TOOBIG);
     rmi_value_t args[RMI_MAX_ARGS];
@@ -790,16 +871,31 @@ static int l_call_async(lua_State *L) {
         lua_pushvalue(L, 4);
         ref = luaL_ref(L, LUA_REGISTRYINDEX);
     }
-    struct rmi_space *sp = rmi_space_ref(h);
-    int64_t id = sp ? rmi_future_start(sp, fn, rmi_principal_current(), args, count, NULL, NULL, host, ref, NULL) : RMI_ERR_NOENT;
-    rmi_space_unref(sp);
+    int64_t id = rmi_call_async(h, fn, args, count, NULL, NULL);
     free_values(args, count);
     if (id <= 0) {
         if (ref > 0) luaL_unref(L, LUA_REGISTRYINDEX, ref);
         return fail(L, (int)id);
     }
+    if (ref > 0) future_add(id, ref);
     lua_pushinteger(L, (lua_Integer)id);
     return 1;
+}
+
+/* Runs the completion callback of a future with (status, values...). */
+static void deliver_future(int64_t id, int status, const rmi_value_t *rets, int nret) {
+    int ref = future_take(id);
+    lua_State *L = script_lua_state();
+    if (!ref || !L) return;
+    lua_rawgeti(L, LUA_REGISTRYINDEX, ref);
+    lua_pushinteger(L, status);
+    for (int i = 0; i < nret; i++) push_value(L, &rets[i]);
+    if (lua_pcall(L, 1 + nret, 0, 0) != LUA_OK) {
+        const char *msg = lua_tostring(L, -1);
+        printf("Lua error in completion handler: %s\n", msg ? msg : "?");
+        lua_pop(L, 1);
+    }
+    luaL_unref(L, LUA_REGISTRYINDEX, ref);
 }
 
 static int l_wait(lua_State *L) {
@@ -808,12 +904,12 @@ static int l_wait(lua_State *L) {
     rmi_value_t ret[RMI_MAX_RET];
     int nret = 0;
     memset(ret, 0, sizeof(ret));
-    int r = rmi_future_wait_id(id, rmi_principal_current(), timeout, ret, RMI_MAX_RET, &nret);
+    int r = future_wait(id, timeout, ret, RMI_MAX_RET, &nret);
+    /* the completion callback of this future has happened on return */
+    deliver_future(id, r, ret, nret);
     lua_pushinteger(L, r);
     for (int i = 0; i < nret; i++) push_value(L, &ret[i]);
     free_values(ret, nret);
-    /* the completion callback of this future was run or queued before the
-     * wait ended: deliver it now, so the callback has happened on return */
     pump(L);
     return 1 + nret;
 }
@@ -828,19 +924,47 @@ static int l_poll(lua_State *L) {
 /* Library: events                                                  */
 /* ---------------------------------------------------------------- */
 
+#define MAX_SUBS 32
+struct lua_sub {
+    int used;
+    int id;
+    int ref;
+};
+static struct lua_sub subs[MAX_SUBS];
+
+static void on_event(void *ctx, const rmi_value_t *args, int nargs) {
+    struct lua_sub *s = (struct lua_sub *)ctx;
+    lua_State *L = script_lua_state();
+    if (!s || !s->used || !L) return;
+    lua_rawgeti(L, LUA_REGISTRYINDEX, s->ref);
+    for (int i = 0; i < nargs; i++) push_value(L, &args[i]);
+    if (lua_pcall(L, nargs, 0, 0) != LUA_OK) {
+        const char *msg = lua_tostring(L, -1);
+        printf("Lua error in event handler: %s\n", msg ? msg : "?");
+        lua_pop(L, 1);
+    }
+}
+
 static int l_subscribe(lua_State *L) {
     rmi_space_t h = check_space(L, 1);
     const char *event = luaL_checkstring(L, 2);
     luaL_checktype(L, 3, LUA_TFUNCTION);
-    struct rmi_host *host = host_of(L);
-    if (!host) return fail(L, RMI_ERR_NOSYS);
+    struct lua_sub *s = NULL;
+    for (int i = 0; i < MAX_SUBS && !s; i++)
+        if (!subs[i].used) s = &subs[i];
+    if (!s) return fail(L, RMI_ERR_NOSPACE);
     lua_pushvalue(L, 3);
     int ref = luaL_ref(L, LUA_REGISTRYINDEX);
-    int id = rmi_subscribe_script(h, event, host, ref);
+    s->used = 1;
+    s->id = 0;
+    s->ref = ref;
+    int id = rmi_subscribe(h, event, on_event, s);
     if (id < 0) {
         luaL_unref(L, LUA_REGISTRYINDEX, ref);
+        s->used = 0;
         return fail(L, id);
     }
+    s->id = id;
     lua_pushinteger(L, id);
     return 1;
 }
@@ -851,6 +975,13 @@ static int l_unsubscribe(lua_State *L) {
     int id = (int)luaL_optinteger(L, 3, 0);
     int r = rmi_unsubscribe(h, event, id);
     if (r != RMI_OK) return fail(L, r);
+    for (int i = 0; i < MAX_SUBS; i++) {
+        if (!subs[i].used) continue;
+        if (id > 0 && subs[i].id != id) continue;
+        luaL_unref(L, LUA_REGISTRYINDEX, subs[i].ref);
+        subs[i].used = 0;
+        subs[i].id = 0;
+    }
     lua_pushboolean(L, 1);
     return 1;
 }
@@ -868,6 +999,9 @@ static int l_publish(lua_State *L) {
     }
     int r = rmi_publish(h, event, args, nargs);
     if (r != RMI_OK) return fail(L, r);
+    /* a subscriber of this process gets the event at once, exactly as the
+     * in-kernel interpreter delivered it on the publisher's thread */
+    pump(L);
     lua_pushinteger(L, nargs);
     return 1;
 }
@@ -973,111 +1107,6 @@ static int l_bytes(lua_State *L) {
     ud->len = (uint32_t)n;
     return 1;
 }
-
-/* ---------------------------------------------------------------- */
-/* Runtime ops (the Lua side of struct rmi_host)                    */
-/* ---------------------------------------------------------------- */
-
-static int lua_rt_call(struct rmi_host *h, int cb, const rmi_value_t *args, int nargs, rmi_value_t *ret, int cap, int *nret) {
-    lua_State *L = (lua_State *)h->state;
-    if (!L) return RMI_ERR_NOIMPL;
-    if (nret) *nret = 0;
-    int base = lua_gettop(L);
-    if (!lua_checkstack(L, nargs + 8)) return RMI_ERR_NOMEM;
-    lua_rawgeti(L, LUA_REGISTRYINDEX, cb);
-    if (!lua_isfunction(L, -1)) {
-        lua_settop(L, base);
-        return RMI_ERR_NOIMPL;
-    }
-    for (int i = 0; i < nargs; i++) push_value(L, &args[i]);
-    if (lua_pcall(L, nargs, LUA_MULTRET, 0) != LUA_OK) {
-        const char *msg = lua_tostring(L, -1);
-        LOG_WARNING("rmi: lua callback failed: %s", msg ? msg : "(non-string error)");
-        lua_settop(L, base);
-        return RMI_ERR_CALLBACK;
-    }
-    int n = lua_gettop(L) - base;
-    if (cap > n) cap = n;
-    int count = 0;
-    for (int i = 0; i < cap; i++) {
-        int r = to_owned_value(L, base + 1 + i, &ret[i]);
-        if (r != RMI_OK) {
-            free_values(ret, count);
-            lua_settop(L, base);
-            return r;
-        }
-        count++;
-    }
-    lua_settop(L, base);
-    if (nret) *nret = count;
-    return count;
-}
-
-static int lua_rt_event(struct rmi_host *h, int cb, const rmi_value_t *args, int nargs) {
-    lua_State *L = (lua_State *)h->state;
-    if (!L) return RMI_ERR_NOIMPL;
-    int base = lua_gettop(L);
-    if (!lua_checkstack(L, nargs + 8)) return RMI_ERR_NOMEM;
-    lua_rawgeti(L, LUA_REGISTRYINDEX, cb);
-    if (!lua_isfunction(L, -1)) {
-        lua_settop(L, base);
-        return RMI_ERR_NOIMPL;
-    }
-    for (int i = 0; i < nargs; i++) push_value(L, &args[i]);
-    if (lua_pcall(L, nargs, 0, 0) != LUA_OK) {
-        const char *msg = lua_tostring(L, -1);
-        LOG_WARNING("rmi: lua event callback failed: %s", msg ? msg : "(non-string error)");
-        lua_settop(L, base);
-        return RMI_ERR_CALLBACK;
-    }
-    lua_settop(L, base);
-    return RMI_OK;
-}
-
-static void open_lib(lua_State *L);
-
-static int lua_rt_load(struct rmi_host *h, const char *path, const char *src, size_t len) {
-    lua_State *L = luaL_newstate();
-    if (!L) return RMI_ERR_NOMEM;
-    luaL_openlibs(L);
-    h->state = L;
-    open_lib(L);
-    bind_host(L, h);
-    int status = luaL_loadbuffer(L, src, len, path ? path : "rmi");
-    if (status == LUA_OK) status = lua_pcall(L, 0, 0, 0);
-    if (status != LUA_OK) {
-        const char *msg = lua_tostring(L, -1);
-        LOG_WARNING("rmi: lua servant '%s' failed to start: %s", path ? path : "?", msg ? msg : "(non-string error)");
-        h->state = NULL;
-        lua_close(L);
-        return RMI_ERR_CALLBACK;
-    }
-    lua_settop(L, 0);
-    return RMI_OK;
-}
-
-static void lua_rt_unload(struct rmi_host *h) {
-    if (h->state) {
-        lua_close((lua_State *)h->state);
-        h->state = NULL;
-    }
-}
-
-static void lua_rt_release(struct rmi_host *h, int cb) {
-    if (h->state && cb > 0) luaL_unref((lua_State *)h->state, LUA_REGISTRYINDEX, cb);
-}
-
-static const struct rmi_runtime_ops lua_runtime = {
-    .name = "lua",
-    .lang = RMI_LANG_LUA,
-    .singleton = 0,
-    .call = lua_rt_call,
-    .event = lua_rt_event,
-    .load = lua_rt_load,
-    .unload = lua_rt_unload,
-    .release = lua_rt_release,
-    .idle = NULL,
-};
 
 /* ---------------------------------------------------------------- */
 /* Typed space modules: rmi.fs, rmi.process, rmi.time, ...           */
@@ -1306,6 +1335,10 @@ static int spawn_result(lua_State *L, const char *path, int n) {
 
 static int l_process_spawn(lua_State *L) {
     const char *path = luaL_checkstring(L, 1);
+    /* The space takes (path, args): the path has to be on the stack below
+     * the packed arguments, because space_call() reads its arguments from
+     * the top of the stack. */
+    lua_pushvalue(L, 1);
     if (lua_isnoneornil(L, 2)) return spawn_result(L, path, space_call(L, "process", "spawn", 1));
     if (lua_istable(L, 2)) {
         luaL_Buffer b;
@@ -1325,6 +1358,8 @@ static int l_process_spawn(lua_State *L) {
         if (!lua_isstring(L, 2)) return luaL_argerror(L, 2, "expected a table of arguments, a string or rmi.bytes");
         lua_pushvalue(L, 2);
         string_to_bytes(L);
+    } else {
+        lua_pushvalue(L, 2);
     }
     return spawn_result(L, path, space_call(L, "process", "spawn", 2));
 }
@@ -1391,7 +1426,7 @@ static const luaL_Reg bytes_methods[] = {
     {"len", bytes_len}, {"str", bytes_str}, {"get", bytes_get}, {"hex", bytes_hex}, {NULL, NULL}};
 
 static const luaL_Reg buffer_methods[] = {
-    {"size", buffer_size}, {"read", buffer_read}, {"write", buffer_write}, {"set", buffer_set}, {"get", buffer_get}, {NULL, NULL}};
+    {"size", buffer_size}, {"read", buffer_read}, {"write", buffer_write}, {"set", buffer_set}, {"get", buffer_get}, {"__gc", buffer_gc}, {NULL, NULL}};
 
 static const luaL_Reg rmi_lib[] = {
     {"version", l_version},   {"import", l_import},   {"list", l_list},          {"self", l_self},
@@ -1452,38 +1487,62 @@ static void open_lib(lua_State *L) {
 
 void luos_register_rmi_lib(lua_State *L) {
     if (!L) return;
-    static int registered;
-    if (!registered) {
-        rmi_runtime_register(&lua_runtime);
-        registered = 1;
-    }
     open_lib(L);
-    if (host_of(L)) return;
-    struct rmi_host *h = rmi_host_create("lua");
-    if (!h) return;
-    h->state = L;
-    bind_host(L, h);
 }
 
 void luos_rmi_exec_enter(lua_State *L) {
-    if (!L) return;
-    rmi_host_enter(host_of(L));
+    (void)L;
 }
 
 void luos_rmi_exec_leave(lua_State *L) {
-    if (!L) return;
-    struct rmi_host *h = host_of(L);
-    if (!h) return;
-    rmi_host_leave(h);
-    /* callbacks that queued up while the interpreter was busy */
-    rmi_host_pump(h);
+    (void)L;
 }
 
 void luos_rmi_release_state(lua_State *L) {
-    if (!L) return;
-    struct rmi_host *h = host_of(L);
-    if (!h) return;
-    bind_host(L, NULL);
-    h->state = NULL; /* the caller closes the state itself */
-    rmi_host_destroy(h);
+    (void)L;
+}
+
+/* Forgets the callbacks of a state that is about to be closed.  The kernel
+ * keeps its subscriptions, but the records here no longer point into the
+ * closed interpreter, so a late event is ignored. */
+void luos_rmi_reset(void) {
+    memset(subs, 0, sizeof(subs));
+    memset(futures, 0, sizeof(futures));
+}
+
+/* Calls a Lua function the script exported (serve.c hands the arguments
+ * of the request in and takes the results back). */
+int script_lua_call(int ref, const rmi_value_t *args, int nargs, rmi_value_t *ret, int cap, int *nret) {
+    if (nret) *nret = 0;
+    lua_State *L = script_lua_state();
+    if (!L || ref <= 0) return RMI_ERR_NOIMPL;
+    int base = lua_gettop(L);
+    if (!lua_checkstack(L, nargs + 8)) return RMI_ERR_NOMEM;
+    lua_rawgeti(L, LUA_REGISTRYINDEX, ref);
+    if (!lua_isfunction(L, -1)) {
+        lua_settop(L, base);
+        return RMI_ERR_NOIMPL;
+    }
+    for (int i = 0; i < nargs; i++) push_value(L, &args[i]);
+    if (lua_pcall(L, nargs, LUA_MULTRET, 0) != LUA_OK) {
+        const char *msg = lua_tostring(L, -1);
+        printf("Lua error in callback: %s\n", msg ? msg : "?");
+        lua_settop(L, base);
+        return RMI_ERR_CALLBACK;
+    }
+    int n = lua_gettop(L) - base;
+    if (cap > n) cap = n;
+    int count = 0;
+    for (int i = 0; i < cap; i++) {
+        int r = to_owned_value(L, base + 1 + i, &ret[i]);
+        if (r != RMI_OK) {
+            free_values(ret, count);
+            lua_settop(L, base);
+            return r;
+        }
+        count++;
+    }
+    lua_settop(L, base);
+    if (nret) *nret = count;
+    return count;
 }

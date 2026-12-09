@@ -11,7 +11,7 @@
 extern "C" {
 #endif
 
-#define RMI_VERSION_STRING "RMI 1.0 (LuOS 0.11.10)"
+#define RMI_VERSION_STRING "RMI 1.0 (LuOS 0.11.14)"
 #define RMI_PROTO_VERSION 1u
 
 #define RMI_NAME_MAX 64
@@ -95,8 +95,6 @@ typedef enum rmi_host_kind {
 #define RMI_ERR_PERM (-15)
 #define RMI_ERR_INTR (-16)
 #define RMI_ERR_NOSYS (-17)
-/* A chain of @import directives that leads back to a file that is being
- * imported (a cycle), or that is nested deeper than RMI_IMPORT_DEPTH_MAX. */
 #define RMI_ERR_LOOP (-18)
 
 typedef struct rmi_value {

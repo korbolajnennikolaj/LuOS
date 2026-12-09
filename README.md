@@ -1,6 +1,6 @@
 # LuOS
 
-A hobby x86-64 kernel built from scratch, booted via [Limine](https://limine-bootloader.org), with BIOS and UEFI support. It includes its own drivers, filesystems, and embedded Lua and MicroPython interpreters capable of running scripts directly from attached disks and USB drives.
+A hobby x86-64 kernel built from scratch, booted via [Limine](https://limine-bootloader.org), with BIOS and UEFI support. It includes its own drivers, filesystems, and Lua and MicroPython interpreters running in ring 3 (outside the kernel), capable of running scripts directly from attached disks and USB drives.
 
 ## Kernel Features
 
@@ -14,8 +14,8 @@ A hobby x86-64 kernel built from scratch, booted via [Limine](https://limine-boo
 | Audio | Intel HD Audio (codec graph parsing, automatic output/input paths, jack-sense automute), AC'97 (ICH and compatibles, variable rate), USB Audio Class 1 and 2 playback and capture (webcam/headset microphones, asynchronous feedback, full and high speed) with hotplug; any PCM format/rate/channel count is converted on the fly; FreeBSD-compatible quirk tables; simultaneous output to several devices at once (multi-output routing: jack + speakers + a second controller) |
 | GPU | GPU stack on the linuxkpi subsystem, which runs GPU drivers through Mesa and the Linux DRM code; kernel-space GL/Vulkan batches, KMS multi-monitor management with resolution / refresh-rate / brightness controls and built-in kernel-space cube demos. External cards are not initialized by default — `gpu-init PATH` starts them |
 | Filesystems | FAT12/16/32 and exFAT (read/write, `mkfs`), ramfs, ext2/ext3 (read/write, `mkfs`), ext4, NTFS, ISO9660 with Rock Ridge and Joliet, tar/cpio initrd (read-only), per-volume locking for parallel I/O and a shared sector cache — see [Filesystems](#filesystems) |
-| Userspace | Unmodified Linux x86-64 programs (glibc or musl, static or dynamically linked) in ring 3: Linux system call ABI, processes and threads, demand-paged and shared mmap, memfd, futex, TLS, AVX state, pipes, files on every mounted volume and in the built-in filesystem — see [userspace/tests](userspace/tests) |
-| Scripting | Embedded Lua and MicroPython — `.lua` and `.py` scripts can be run directly from disk or a USB drive; full `gl` (OpenGL) and `vk` (Vulkan) libraries with constants, immediate mode, matrices, shaders, textures and buffers, writing graphics scripts on Mesa (llvmpipe CPU rendering works out of the box) |
+| Userspace | RMI servants in ring 3: static ELF images with the RMI ABI, processes and threads, demand-paged and shared mmap, memfd, futex, TLS, AVX state, pipes, files on every mounted volume and in the built-in filesystem. Arbitrary Linux programs are **not** executed: the Linux system call ABI is reserved for the Mesa host and the GPU stack — see [userspace/tests](userspace/tests) |
+| Scripting | Lua and MicroPython in ring 3 — both interpreters are linked into the kernel image as the `/rmi-script-servant` ELF and started from memory, so they work with or without a mounted filesystem; `.lua` and `.py` scripts can be run directly from disk or a USB drive; full `gl` (OpenGL) and `vk` (Vulkan) libraries with constants, immediate mode, matrices, shaders, textures and buffers, writing graphics scripts on Mesa (llvmpipe CPU rendering works out of the box) |
 | Scheduler | Preemptive SMP scheduler: per-core run queues, 16-level multi-level feedback queue (dynamic priority, level-dependent quantum), aging against starvation, wake-up placement, work stealing and load balancing, per-task FPU/SSE state, stack overflow canary |
 | Services | Service manager with priorities, dependencies, health checks and restarts (root fs, keyboard updater, mouse updater, USB hotplug, audio, shell) |
 | Logging | Kernel logger with a 256 KiB ring buffer, `[timestamp] [level] [caller] message` format, per-output levels for buffer/UART (COM1)/screen, interrupt-driven COM1 output through a 128 KiB TX queue (IRQ4, synchronous fallback), `dmesg` and `log-dump` to a `.txt` file, last messages shown on the panic screen |
@@ -227,7 +227,7 @@ scripts/          # linker script and build helpers
 | Core kernel idea | Implement the main userspace with an RMI connector |
 | OHCI hardware testing | Buy a real OHCI device and test the driver against real hardware, not just emulation |
 
-## RMI — Runtime Machine Interface (0.11.9)
+## RMI — Runtime Machine Interface (0.11.14)
 
 `src/components/RMI` holds RMI, LuOS' bridge between executables of different kinds — Lua and MicroPython
 scripts, C/C++ and Rust servants running in ring 3, and the kernel itself — and the only way user programs
@@ -240,9 +240,14 @@ read/write).
 * `RMI_FILE` spaces are described by a `.rmi` text file anywhere on a mounted filesystem. The kernel never
   loads them by itself: `rmi import /path/to/x.rmi` does, and the servant behind the space (a Lua or
   MicroPython script, or a static ELF built from C/C++/Rust) is started in ring 3 the first time something
-  in the space is triggered.
+  in the space is triggered.  Lua and MicroPython themselves are part of the ring-3 image
+  `/rmi-script-servant`, built from `userspace/script` and **linked into the kernel image** as a
+  byte array: the kernel copies it into a memfd and execs it from memory, so the interpreters do
+  not depend on a file in a mounted filesystem.  The kernel hands the process the space and the
+  script path, and every interpreter call — including the `lua`, `python` and `run` commands of the
+  shell — is an RMI request answered by that process.
 
-Named spaces in 0.11.9: `kernel`, `memory`, `power`, `time`, `console`, `display`, `fs`, `storage`, `pci`,
+Named spaces in 0.11.14: `kernel`, `memory`, `power`, `time`, `console`, `display`, `fs`, `storage`, `pci`,
 `usb`, `audio`, `gpu`, `keyboard`, `mouse`, `process`, `logger`, `scheduler`, `service`. Every space is
 read-only by default; functions that change state carry `public_rw`, and raw kernel-only operations stay
 `private`. File descriptors, process handles and audio routes are owned by the calling process and checked
@@ -254,8 +259,8 @@ The `gpu` space exposes the Mesa command layer: `client_open`, `call_gl` (`call_
 `args:bytes` (`int`, `float`, `double`, input bytes, output size, NULL); a Vulkan payload can also be
 passed raw with its pointer map. The C and Rust libraries wrap this into typed helpers.
 
-Every language consumes `.rmi` through its root library: `src/lua/luos_rmi.c` (Lua),
-`micropython/ports/luos/modrmi.c` (MicroPython), `userspace/rmi/libc` (C/C++, ring 3, a freestanding libc
+Every language consumes `.rmi` through its root library: `userspace/script/lua/luos_rmi.c` (Lua),
+`userspace/script/micropython/modrmi.c` (MicroPython), `userspace/rmi/libc` (C/C++, ring 3, a freestanding libc
 with `math`, `ctype`, `stdio`, `stdlib`, `string`, `time` and `unistd`) and `userspace/rmi/rust` (Rust,
 `no_std` + `alloc` with `console`, `fs`, `io`, `process`, `time`, `input`, `gpu`, `audio`, `usb`, `storage`,
 `pci`, `logger`, `scheduler` and `service` modules). Shared memory buffers, asynchronous calls and event

@@ -4,6 +4,7 @@
 #include "rmi_internal.h"
 #include "components/Interruptions/isr.h"
 #include "components/Memory/heap.h"
+#include "components/logger.h"
 #include "components/Memory/pmm.h"
 #include "kernel/proc/linux_abi.h"
 #include "kernel/proc/process.h"
@@ -46,9 +47,6 @@ static int handle(struct process *p, struct rmi_msg *m, uint8_t *buf) {
     uint32_t cap = m->buf_cap < RMI_MSG_BUF_MAX ? m->buf_cap : RMI_MSG_BUF_MAX;
     uint32_t len = m->buf_len < cap ? m->buf_len : cap;
     rmi_value_t vals[RMI_MAX_ARGS + RMI_MAX_RET];
-    /* The decoder only fills the argument part; the return area is handed
-     * to kernel handlers as-is.  Without this memset a handler that sets
-     * a STR/BYTES result could kfree() a stale stack pointer. */
     memset(vals, 0, sizeof(vals));
     int n = 0;
     int r = RMI_OK;
@@ -98,8 +96,6 @@ static int handle(struct process *p, struct rmi_msg *m, uint8_t *buf) {
                 r = RMI_ERR_NOENT;
                 break;
             }
-            /* Loading a space starts its servant (or runs its script);
-             * only the owner/kernel/servant may trigger that. */
             if (who != RMI_PRINCIPAL_KERNEL && who != sp->owner && !rmi_is_servant(sp, who))
                 r = RMI_ERR_PERM;
             else
@@ -227,15 +223,34 @@ static int handle(struct process *p, struct rmi_msg *m, uint8_t *buf) {
         }
 
         case RMI_OP_EXPORT: {
-            struct rmi_space *sp = NULL;
-            struct rmi_servant *srv = servant_of(p, m->space, &sp);
-            if (!srv) {
-                r = sp ? RMI_ERR_PERM : RMI_ERR_NOENT;
-                rmi_space_unref(sp);
+            struct rmi_space *sp = rmi_space_ref(m->space);
+            if (!sp) {
+                LOG_WARNING("rmi: export '%s': space %llu not found", m->name, (unsigned long long)m->space);
+                r = RMI_ERR_NOENT;
                 break;
             }
-            rmi_space_unref(sp);
+            int allowed = 0;
+            uint64_t fl = rmi_space_lock(sp);
+            struct rmi_servant *cur = sp->srv;
+            if (cur && cur->alive && cur->proc == p) allowed = 1;
+            if (sp->owner == who) allowed = 1;
+            rmi_space_unlock(sp, fl);
+            if (allowed && !(cur && cur->alive && cur->proc == p)) {
+                struct rmi_servant *bound = rmi_servant_attach(sp, p);
+                if (!bound) allowed = 0;
+            }
+            if (!allowed) {
+                LOG_WARNING("rmi: export '%s' into '%s' denied (kind %d, srv %p, caller %d)", m->name, sp->name,
+                            sp->kind, (void *)cur, (int)(who >> 32));
+                rmi_space_unref(sp);
+                r = RMI_ERR_PERM;
+                break;
+            }
             r = rmi_export_servant(m->space, m->name, who, len ? (const char *)buf : NULL);
+            if (r != RMI_OK)
+                LOG_WARNING("rmi: export '%s' into '%s' failed (%s)", m->name, sp->name, rmi_strerror(r));
+            rmi_space_unref(sp);
+            m->buf_len = 0;
             break;
         }
 
@@ -250,10 +265,6 @@ static int handle(struct process *p, struct rmi_msg *m, uint8_t *buf) {
                 r = RMI_ERR_PERM;
                 break;
             }
-            /* Only the owner of the space (or the servant the kernel just
-             * spawned for it) may become its servant.  Previously any
-             * ring-3 process could attach to a FILE/GLOBAL space and then
-             * intercept every call addressed to it. */
             int allowed = (who == RMI_PRINCIPAL_KERNEL) || (who == sp->owner);
             if (!allowed) {
                 uint64_t fl = rmi_space_lock(sp);
@@ -261,12 +272,9 @@ static int handle(struct process *p, struct rmi_msg *m, uint8_t *buf) {
                 allowed = cur && cur->alive && cur->proc == p;
                 rmi_space_unlock(sp, fl);
             }
-            /* The servant binary is spawned by the kernel and calls ATTACH
-             * before rmi_servant_start() has necessarily published
-             * srv->proc.  Allow the process that is being spawned for this
-             * space (matching the implementation path) during that window. */
-            if (!allowed && rmi_servant_spawning(sp) && p->exe[0] && sp->impl[0] &&
-                strcmp(p->exe, sp->impl) == 0)
+            if (!allowed && p->exe[0] && sp->impl[0] && strcmp(p->exe, sp->impl) == 0)
+                allowed = 1;
+            if (!allowed && p->exe[0] && strcmp(p->exe, RMI_SCRIPT_SERVANT) == 0 && rmi_script_lang(sp->lang))
                 allowed = 1;
             if (!allowed) {
                 rmi_space_unref(sp);
@@ -282,8 +290,6 @@ static int handle(struct process *p, struct rmi_msg *m, uint8_t *buf) {
             break;
         }
 
-        /* The image that hosts the Lua and Python implementations of spaces
-         * (rmi_scriptproc.c) attaches to the space the kernel started it for. */
         case RMI_OP_SCRIPT_ATTACH: {
             struct rmi_space *sp = rmi_space_by_name(m->name);
             if (!sp) {
@@ -295,9 +301,6 @@ static int handle(struct process *p, struct rmi_msg *m, uint8_t *buf) {
                 r = RMI_ERR_PERM;
                 break;
             }
-            /* Started by the kernel for this space (the spawning window), or
-             * a script space that has no servant right now: only the servant
-             * image can take it, and it runs what the space's .rmi says. */
             if (!rmi_servant_spawning(sp)) {
                 uint64_t fl = rmi_space_lock(sp);
                 struct rmi_servant *cur = sp->srv;
@@ -317,10 +320,8 @@ static int handle(struct process *p, struct rmi_msg *m, uint8_t *buf) {
             break;
         }
 
-        /* Run the next queued piece of work (call, load, event, completion)
-         * of the spaces this process is the servant of. */
         case RMI_OP_SCRIPT_SERVE:
-            r = rmi_script_serve(p, m->timeout_ms);
+            r = RMI_ERR_NOSYS;
             break;
 
         case RMI_OP_DETACH: {
@@ -373,14 +374,9 @@ static int handle(struct process *p, struct rmi_msg *m, uint8_t *buf) {
                 r = RMI_ERR_NOENT;
                 break;
             }
-            /* rmi_lock for the subscription table, the lock of the space for
-             * the event symbol. */
             uint64_t f = spin_lock_irqsave(&rmi_lock);
             uint64_t g = rmi_space_lock(sp);
             struct rmi_symbol *ev = rmi_sym_find_kind(sp, m->name, RMI_SYM_EVENT);
-            /* Global spaces create events on demand, exactly like the
-             * in-kernel rmi_subscribe() path; without this a ring-3
-             * subscriber always got NOENT on a fresh global event. */
             if (!ev && sp->kind == RMI_GLOBAL)
                 ev = rmi_sym_add(sp, m->name, RMI_SYM_EVENT, RMI_NIL, rmi_access_default_for(sp), who);
             int id = ev ? rmi_event_subscribe(sp, ev, who, NULL, NULL, NULL, 0, p) : RMI_ERR_NOENT;
@@ -464,8 +460,6 @@ static int handle(struct process *p, struct rmi_msg *m, uint8_t *buf) {
             uint64_t f = rmi_space_lock(sp);
             struct rmi_symbol *sym = rmi_sym_find_kind(sp, m->name, RMI_SYM_VAR);
             if (!sym || !(sym->flags & RMI_SYM_SHARED)) r = RMI_ERR_NOENT;
-            /* The mapping is installed read-write, so require write
-             * access, not just PUBLIC_READ. */
             else if (rmi_access_check(sym, who, true) != RMI_OK) r = RMI_ERR_ACCESS;
             else r = rmi_shm_map_fd(sym, p);
             rmi_space_unlock(sp, f);

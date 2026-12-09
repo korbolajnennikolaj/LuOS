@@ -8,6 +8,12 @@
 extern "C" {
 #endif
 
+#define HUGE_VAL (__builtin_huge_val())
+#define HUGE_VALF (__builtin_huge_valf())
+#define HUGE_VALL (__builtin_huge_vall())
+#define INFINITY (__builtin_inff())
+#define NAN (__builtin_nanf(""))
+
 #define M_E 2.7182818284590452354
 #define M_LOG2E 1.4426950408889634074
 #define M_LOG10E 0.43429448190325182765
@@ -23,6 +29,7 @@ extern "C" {
 #define M_SQRT1_2 0.70710678118654752440
 
 double fabs(double x);
+double copysign(double x, double y);
 double fmod(double x, double y);
 double remainder(double x, double y);
 double fmin(double x, double y);

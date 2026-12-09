@@ -24,9 +24,9 @@
 #define MICROPY_PY_BUILTINS_FLOAT         (1)
 #define MICROPY_FLOAT_IMPL                (MICROPY_FLOAT_IMPL_DOUBLE)
 // Both enabled: the "os" module (modos.c) and the global open()
-// builtin (modfile.c) are wired to the kernel's real rootfs mount (see
-// kernel/rootfs.h), not stubs - see the file-level comments in each
-// for how "no filesystem mounted" is reported.
+// builtin (modfile.c) are wired to the file descriptors of the process,
+// which the RMI libc turns into calls on the kernel fs space - see the
+// file-level comments in each for how "no filesystem mounted" is reported.
 #define MICROPY_PY_IO                     (1)
 #define MICROPY_PY_OS                     (1)
 #define MICROPY_PY_SYS                    (1)

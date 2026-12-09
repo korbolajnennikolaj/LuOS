@@ -10,6 +10,14 @@ union d64 {
     uint64_t u;
 };
 
+double copysign(double x, double y) {
+    union d64 a, b;
+    a.d = x;
+    b.d = y;
+    a.u = (a.u & 0x7FFFFFFFFFFFFFFFULL) | (b.u & 0x8000000000000000ULL);
+    return a.d;
+}
+
 double fabs(double x) {
     union d64 v;
     v.d = x;

@@ -36,8 +36,6 @@ static int64_t arg_int(const rmi_value_t *a, int n, int i, int64_t def) {
     return def;
 }
 
-/* Splits a NUL-separated bytes value (the format of `args` and `env`) into
- * at most `max` pointers into that value; empty entries are skipped. */
 static int split_bytes(const rmi_value_t *a, int n, int i, const char *out[], int max) {
     if (!a || i < 0 || i >= n || a[i].type != RMI_BYTES || !a[i].u.b.data) return 0;
     const char *data = (const char *)a[i].u.b.data;
@@ -92,8 +90,6 @@ static int pfn_info(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, in
     struct process *self = proc_current();
     struct process *p = proc_find_pid_ref(pid);
     if (!p) return RMI_ERR_NOENT;
-    /* Only the process itself, its parent, or the kernel may read the
-     * full exe/cwd/name record of a PID. */
     if (self && pid != self->pid && p->ppid != self->pid) {
         proc_put(p);
         return RMI_ERR_ACCESS;
@@ -105,37 +101,25 @@ static int pfn_info(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, in
     return ret_str(ret, cap, line);
 }
 
-/* ---- Collectable children -------------------------------------------------- */
-
 #define PS_CHILD_MAX 256
 
-/* One child handed out by `spawn` / `spawn_env` whose exit status its parent
- * has not collected yet.  While the child runs, `proc` holds a reference that
- * keeps its status readable.  When the child exits, rmi_space_process_on_exit()
- * copies the status into `status`, sets `has_status` and releases that
- * reference, so an uncollected child costs no kernel process slot. */
 struct ps_child {
     int pid;
     int ppid;
-    struct process *proc; /* NULL once the status has been copied */
+    struct process *proc;
     int has_status;
     int status;
 };
 
-/* Insertion order: index 0 is the oldest record. */
 static struct ps_child ps_children[PS_CHILD_MAX];
 static int ps_child_count;
 static spinlock_t ps_child_lock = SPINLOCK_INIT;
 
-/* Removes the record at `i`; the table lock must be held. */
 static void ps_children_remove(int i) {
     memmove(&ps_children[i], &ps_children[i + 1], sizeof(ps_children[0]) * (size_t)(ps_child_count - i - 1));
     ps_child_count--;
 }
 
-/* Keeps the reference that proc_spawn_abi() handed out, so the exit status of
- * `p` stays collectable.  When the table is full the oldest record is dropped
- * and its parent can no longer collect that status. */
 static void ps_child_add(struct process *p) {
     struct process *dead = NULL;
     int dropped = 0;
@@ -159,10 +143,6 @@ static void ps_child_add(struct process *p) {
         LOG_WARNING("process space: %d uncollected children, dropping the record of pid %d", PS_CHILD_MAX, dropped);
 }
 
-/* Looks up child `pid` of parent `ppid`.  Returns 1 when the record was found:
- * either the exit status was already captured (the record is removed and
- * `*status` is set), or the child still runs (`*proc` then gets a reference the
- * caller must drop with proc_put()).  Returns 0 when there is no such record. */
 static int ps_child_lookup(int pid, int ppid, int *status, struct process **proc) {
     int found = 0;
     uint64_t f = spin_lock_irqsave(&ps_child_lock);
@@ -183,10 +163,6 @@ static int ps_child_lookup(int pid, int ppid, int *status, struct process **proc
     return found;
 }
 
-/* Removes the first record of child `pid` of parent `ppid` (of any child of
- * `ppid` when `pid` is 0) and hands the reference the record held to the
- * caller (`*dead`, NULL when it held none).  Returns 1 when a record was
- * removed. */
 static int ps_child_take(int pid, int ppid, struct process **dead) {
     int removed = 0;
     *dead = NULL;
@@ -203,21 +179,17 @@ static int ps_child_take(int pid, int ppid, struct process **dead) {
     return removed;
 }
 
-/* Exit status of child `pid` of `self`, for children handed out by `spawn` and
- * `spawn_env()`.  Returns 1 and sets `*status` once the status was collected
- * (the record is removed and its reference released), 0 while the child still
- * runs (only when `block` is 0), and -1 when `pid` is not a child in the table. */
-static int ps_child_wait(struct process *self, int pid, int block, int *status) {
+static int ps_child_wait(int self_pid, int pid, int block, int *status) {
     struct process *p = NULL, *dead = NULL;
     int st = 0;
 
-    if (!ps_child_lookup(pid, self->pid, &st, &p)) return -1;
-    if (!p) { /* the child exited before this call: its status was kept */
+    if (!ps_child_lookup(pid, self_pid, &st, &p)) return -1;
+    if (!p) {
         *status = st;
         return 1;
     }
     if (block) {
-        proc_wait(p, &st); /* p cannot be freed while we hold this reference */
+        proc_wait(p, &st);
     } else if (!__atomic_load_n(&p->done, __ATOMIC_ACQUIRE)) {
         proc_put(p);
         return 0;
@@ -225,23 +197,17 @@ static int ps_child_wait(struct process *self, int pid, int block, int *status) 
         st = p->exit_code;
     }
     proc_put(p);
-    ps_child_take(pid, self->pid, &dead);
+    ps_child_take(pid, self_pid, &dead);
     proc_put(dead);
     *status = st;
     return 1;
 }
 
-/* The process with pid `ppid` exits and will not collect its children anymore:
- * drop their records. */
 static void ps_owner_release(int ppid) {
     struct process *dead;
     while (ps_child_take(0, ppid, &dead)) proc_put(dead);
 }
 
-/* Runs in the kernel exit path of every process, before it is marked done and
- * released.  When `p` is a collectable child its status is copied into its
- * record and the table's reference on `p` is released.  When `p` has
- * uncollected children their records are dropped. */
 void rmi_space_process_on_exit(struct process *p) {
     if (!p) return;
     struct process *dead = NULL;
@@ -262,8 +228,6 @@ void rmi_space_process_on_exit(struct process *p) {
 
 static int pfn_spawn(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, int cap) {
     (void)ctx;
-    struct process *self = proc_current();
-    if (!self) return RMI_ERR_PERM;
     const char *path = arg_str(a, n, 0, NULL);
     if (!path) return RMI_ERR_INVAL;
     const char *argv[PROC_MAX_ARGS];
@@ -273,14 +237,12 @@ static int pfn_spawn(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, i
     struct process *p = NULL;
     int r = proc_spawn_abi(path, argc, argv, 0, NULL, PROC_ABI_RMI, &p);
     if (r < 0) return r == -LX_ENOENT ? RMI_ERR_NOENT : r == -LX_ENOMEM ? RMI_ERR_NOMEM : RMI_ERR_IO;
-    ps_child_add(p); /* keeps the reference: the exit status stays collectable */
+    ps_child_add(p);
     return ret_int(ret, cap, p->pid);
 }
 
 static int pfn_spawn_env(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, int cap) {
     (void)ctx;
-    struct process *self = proc_current();
-    if (!self) return RMI_ERR_PERM;
     const char *path = arg_str(a, n, 0, NULL);
     if (!path) return RMI_ERR_INVAL;
     const char *argv[PROC_MAX_ARGS], *envp[PROC_MAX_ARGS + 1];
@@ -292,18 +254,18 @@ static int pfn_spawn_env(void *ctx, const rmi_value_t *a, int n, rmi_value_t *re
     struct process *p = NULL;
     int r = proc_spawn_abi(path, argc, argv, envc, envp, PROC_ABI_RMI, &p);
     if (r < 0) return r == -LX_ENOENT ? RMI_ERR_NOENT : r == -LX_ENOMEM ? RMI_ERR_NOMEM : RMI_ERR_IO;
-    ps_child_add(p); /* keeps the reference: the exit status stays collectable */
+    ps_child_add(p);
     return ret_int(ret, cap, p->pid);
 }
 
 static int pfn_kill(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, int cap) {
     (void)ctx;
     struct process *self = proc_current();
-    if (!self) return RMI_ERR_PERM;
+    int self_pid = self ? self->pid : 0;
     int pid = (int)arg_int(a, n, 0, -1);
     struct process *p = proc_find_pid_ref(pid);
     if (!p) return RMI_ERR_NOENT;
-    if (pid != self->pid && p->ppid != self->pid) {
+    if (pid != self_pid && p->ppid != self_pid) {
         proc_put(p);
         return RMI_ERR_ACCESS;
     }
@@ -315,15 +277,14 @@ static int pfn_kill(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, in
 static int pfn_wait(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, int cap) {
     (void)ctx;
     struct process *self = proc_current();
-    if (!self) return RMI_ERR_PERM;
+    int self_pid = self ? self->pid : 0;
     int pid = (int)arg_int(a, n, 0, -1);
-    if (pid == self->pid) return RMI_ERR_INVAL;
+    if (pid == self_pid) return RMI_ERR_INVAL;
     int status = 0;
-    if (ps_child_wait(self, pid, 1, &status) > 0) return ret_int(ret, cap, status);
-    /* Not a child handed out by spawn / spawn_env(): as before. */
+    if (ps_child_wait(self_pid, pid, 1, &status) > 0) return ret_int(ret, cap, status);
     struct process *p = proc_find_pid_ref(pid);
     if (!p) return RMI_ERR_NOENT;
-    if (p->ppid != self->pid) {
+    if (p->ppid != self_pid) {
         proc_put(p);
         return RMI_ERR_ACCESS;
     }
@@ -332,22 +293,16 @@ static int pfn_wait(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, in
     return ret_int(ret, cap, status);
 }
 
-/* Non-blocking wait: -2 when the pid is unknown or already reaped, -1 while
- * the process still runs, otherwise its exit status.  A child of spawn /
- * spawn_env keeps its status until it is collected here or with wait(). */
 static int pfn_wait_try(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, int cap) {
     (void)ctx;
     struct process *self = proc_current();
-    if (!self) return RMI_ERR_PERM;
+    int self_pid = self ? self->pid : 0;
     int pid = (int)arg_int(a, n, 0, -1);
-    if (pid == self->pid) return RMI_ERR_INVAL;
+    if (pid == self_pid) return RMI_ERR_INVAL;
     int status = 0;
-    int r = ps_child_wait(self, pid, 0, &status);
+    int r = ps_child_wait(self_pid, pid, 0, &status);
     if (r > 0) return ret_int(ret, cap, status);
     if (r == 0) return ret_int(ret, cap, -1);
-    /* Not a child handed out by spawn / spawn_env(): as before.  The kernel
-     * keeps no status for such a process and proc_find_pid_ref() skips
-     * finished processes, so the table is scanned. */
     struct process *p = NULL;
     int count = proc_count();
     for (int i = 0; i < count && !p; i++) {
@@ -358,7 +313,7 @@ static int pfn_wait_try(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret
     }
     if (!p) return ret_int(ret, cap, -2);
     status = __atomic_load_n(&p->done, __ATOMIC_ACQUIRE) ? p->exit_code : -1;
-    int mine = p->ppid == self->pid;
+    int mine = p->ppid == self_pid;
     proc_put(p);
     if (!mine) return RMI_ERR_ACCESS;
     return ret_int(ret, cap, status);
@@ -370,7 +325,7 @@ static int pfn_exit(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, in
     (void)cap;
     int code = (int)arg_int(a, n, 0, 0);
     struct process *self = proc_current();
-    if (self) ps_owner_release(self->pid); /* the kernel exit path repeats this */
+    if (self) ps_owner_release(self->pid);
     proc_exit_group(code & 0xFF);
     return 0;
 }

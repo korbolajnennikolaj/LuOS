@@ -1,26 +1,16 @@
-// SPDX-License-Identifier: MIT
-// Copyright (c) 2026 korbolajnennikolaj
-
-// modrmi.c — the MicroPython root library of RMI.
+// modrmi.c — the MicroPython root library of RMI, ring-3 edition.
 //
 //   import rmi
 //   vol = rmi.import_space(rmi.FILE, "/rmi/audio_server/audio_volume_controller.rmi")
 //   vol.call("set_volume", 70)            # ring-3 C servant, started on first use
 //   rmi.export("set_volume", lambda level: ..., "level:int -> int")
 //
-// MicroPython is the singleton runtime of LuOS: one interpreter serves
-// every Python script servant that runs while it is up. The interpreter
-// is started by mp_luos_init() for every shell command or REPL session
-// and freed by mp_luos_deinit() when that ends, so no script sees the
-// globals or the heap of an earlier one; a servant loaded in it is
-// dropped with it and loaded again on its next use. The objects the
-// kernel holds (exported
-// functions, event subscribers) live in one list that is registered as
-// a GC root; the runtime ops below hand them to the RMI core, which
-// calls them back by index (callback id = position in the list + 1).
-//
-// The header src/components/RMI/rmi.h is shared with the kernel, so the
-// C side of the API is identical here; only the object layer is new.
+// The interpreter runs in ring 3 (userspace/script): every call below is
+// one doorbell into the kernel.  A function the script exports is kept in
+// a list that is registered as a GC root and called back by index by the
+// RECV loop of the process (serve.c).  A .py file run from the shell is
+// loaded into the same runtime, so rmi.export/subscribe/publish find a
+// running script exactly as they do inside a servant.
 //
 // On top of the generic calls every kernel space has a typed module with
 // the functions and variables of that space:
@@ -31,12 +21,7 @@
 //   rmi.fs.O_CREAT | rmi.fs.O_WRONLY             # constants of the space
 //
 // The modules are described once in include/rmi_script_wraps.h, which the
-// Lua library (src/lua/luos_rmi.c) is built from as well. rmi.<space> is an
-// object of rmi_space_type: an attribute lookup returns a callable of
-// rmi_bound_type bound to the space and the symbol. Arguments and results
-// are forwarded unchanged (binary arguments are `bytes`), a function
-// without a result returns True, and an RMI error raises RuntimeError
-// like every other rmi function.
+// Lua library (userspace/script/lua/luos_rmi.c) is built from as well.
 
 #include <string.h>
 
@@ -50,12 +35,14 @@
 #include "py/objlist.h"
 
 /* the typed modules rmi.fs, rmi.process ... share their description
- * with the Lua library (src/lua/luos_rmi.c) */
+ * with the Lua library (userspace/script/lua/luos_rmi.c) */
 #include "rmi_script_wraps.h"
 #include "py/mphal.h"
 
-#include "../../../src/components/RMI/rmi.h"
-#include "../../../src/components/RMI/rmi_internal.h"
+#include <unistd.h>
+#include "rmi.h"
+#include "rmi_sys.h"
+#include "script.h"
 #include "mp_luos.h"
 
 MP_REGISTER_ROOT_POINTER(mp_obj_t rmi_mp_callbacks);
@@ -137,15 +124,13 @@ static int from_mp(mp_obj_t o, rmi_value_t *v) {
 }
 
 /* ---------------------------------------------------------------- */
-/* Runtime ops (the singleton MicroPython host)                     */
+/* Runtime ops (the Python side of the ring-3 servant)              */
 /* ---------------------------------------------------------------- */
 
-static int mp_rt_call(struct rmi_host *h, int cb, const rmi_value_t *args, int nargs, rmi_value_t *ret, int cap,
-                      int *nret) {
-    (void)h;
+int script_py_call(int ref, const rmi_value_t *args, int nargs, rmi_value_t *ret, int cap, int *nret) {
     /* the callback objects live on the stack of the thread that runs them */
     mp_luos_bind_thread();
-    mp_obj_t fn = cb_item(cb);
+    mp_obj_t fn = cb_item(ref);
     mp_obj_t a[RMI_MAX_ARGS];
     int n = nargs > RMI_MAX_ARGS ? RMI_MAX_ARGS : nargs;
     for (int i = 0; i < n; i++) a[i] = to_mp(&args[i]);
@@ -153,6 +138,7 @@ static int mp_rt_call(struct rmi_host *h, int cb, const rmi_value_t *args, int n
     nlr_buf_t nlr;
     if (nlr_push(&nlr) != 0) {
         mp_obj_print_exception(&mp_plat_print, MP_OBJ_FROM_PTR(nlr.ret_val));
+        if (nret) *nret = 0;
         return RMI_ERR_CALLBACK;
     }
     mp_obj_t r = mp_call_function_n_kw(fn, (size_t)n, 0, a);
@@ -173,83 +159,47 @@ static int mp_rt_call(struct rmi_host *h, int cb, const rmi_value_t *args, int n
     return cnt;
 }
 
-static int mp_rt_event(struct rmi_host *h, int cb, const rmi_value_t *args, int nargs) {
-    rmi_value_t ret[RMI_MAX_RET];
-    int n = 0;
-    return mp_rt_call(h, cb, args, nargs, ret, 0, &n) < 0 ? RMI_ERR_CALLBACK : RMI_OK;
-}
-
 /* Runs the top level of a script servant in its own globals dict. The
  * functions it defines carry that dict, so no per-script state has to
  * be kept by the host. */
-static int mp_rt_load(struct rmi_host *h, const char *path, const char *src, size_t len) {
-    (void)h;
-    /* the servant may be the first Python code of a session: start the runtime */
-    if (mp_luos_init() != 0) return RMI_ERR_NOMEM;
+int script_py_load_script(const char *path) {
+    /* a reload starts from a fresh interpreter, so nothing of the script
+     * that was loaded before survives */
+    mp_luos_deinit();
+    script_export_clear_space(script_self_space);
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return RMI_ERR_NOENT;
+    fseek(fp, 0, SEEK_END);
+    long size = ftell(fp);
+    fseek(fp, 0, SEEK_SET);
+    if (size < 0 || size > (8 * 1024 * 1024)) {
+        fclose(fp);
+        return RMI_ERR_TOOBIG;
+    }
+    char *src = m_new(char, (size_t)size + 1);
+    size_t got = fread(src, 1, (size_t)size, fp);
+    fclose(fp);
+    src[got] = '\0';
+
+    if (mp_luos_init() != 0) {
+        m_free(src);
+        return RMI_ERR_NOMEM;
+    }
     mp_luos_bind_thread();
     mp_obj_dict_t *g = mp_obj_new_dict(0);
     mp_obj_dict_store(MP_OBJ_FROM_PTR(g), MP_OBJ_NEW_QSTR(MP_QSTR___name__), mp_obj_new_str(path, strlen(path)));
 
     nlr_buf_t nlr;
+    int r = RMI_OK;
     if (nlr_push(&nlr) == 0) {
-        mp_lexer_t *lex = mp_lexer_new_from_str_len(qstr_from_strn(path, strlen(path)), src, len, 0);
+        mp_lexer_t *lex = mp_lexer_new_from_str_len(qstr_from_strn(path, strlen(path)), src, got, 0);
         mp_parse_compile_execute(lex, MP_PARSE_FILE_INPUT, g, g);
         nlr_pop();
-        return RMI_OK;
+    } else {
+        mp_obj_print_exception(&mp_plat_print, MP_OBJ_FROM_PTR(nlr.ret_val));
+        r = RMI_ERR_CALLBACK;
     }
-    mp_obj_print_exception(&mp_plat_print, MP_OBJ_FROM_PTR(nlr.ret_val));
-    return RMI_ERR_CALLBACK;
-}
-
-static void mp_rt_release(struct rmi_host *h, int cb) {
-    (void)h;
-    mp_obj_list_t *l = (mp_obj_list_t *)MP_OBJ_TO_PTR(cb_list());
-    if (cb > 0 && cb <= (int)l->len) l->items[cb - 1] = mp_const_none;
-}
-
-static const struct rmi_runtime_ops mp_rmi_ops = {
-    "micropython",
-    RMI_LANG_PYTHON,
-    1, /* singleton: one interpreter for every Python servant of a session */
-    mp_rt_call,
-    mp_rt_event,
-    mp_rt_load,
-    NULL, /* no unload: the interpreter is freed as a whole (mp_luos_deinit) */
-    mp_rt_release,
-    NULL,
-};
-
-static void ensure_ops(void) {
-    static int done;
-    if (!done) {
-        rmi_runtime_register(&mp_rmi_ops);
-        done = 1;
-    }
-}
-
-/* Registered as soon as MicroPython is up (mp_luos_init), not only when a
- * script says `import rmi`: a Lua script may call a Python servant before
- * any Python code has run, and the loader finds the runtime by language. */
-void mp_rmi_runtime_register(void) {
-    ensure_ops();
-}
-
-/* Called by mp_luos_deinit() before the heap goes away: the host and the
- * callback numbers the kernel kept in this runtime are dropped, so no call
- * can reach into the freed interpreter. */
-void mp_rmi_runtime_release(void) {
-    rmi_runtime_host_destroy("micropython");
-}
-
-/* A .py file run from the shell (`run`, `python-file`) is an RMI script as
- * well: it executes inside the MicroPython runtime, so rmi.export/subscribe/
- * publish find a running host exactly as they do inside a servant. */
-int mp_rmi_exec_script(const char *src) {
-    ensure_ops();
-    struct rmi_host *h = rmi_host_create("micropython");
-    if (h) rmi_host_enter(h);
-    int r = mp_luos_exec_str(src);
-    if (h) rmi_host_leave(h);
+    m_free(src);
     return r;
 }
 
@@ -276,7 +226,6 @@ static int kind_arg(mp_obj_t o) {
 
 static mp_obj_t rmi_py_import(size_t n_args, const mp_obj_t *args) {
     (void)n_args;
-    ensure_ops();
     rmi_space_t sp = rmi_import((rmi_space_kind_t)kind_arg(args[0]), mp_obj_str_get_str(args[1]));
     if (!sp) fail(rmi_errno());
     return mp_obj_new_int_from_uint((mp_uint_t)sp);
@@ -294,9 +243,8 @@ static mp_obj_t rmi_py_list(size_t n_args, const mp_obj_t *args) {
 }
 
 static mp_obj_t rmi_py_self(void) {
-    struct rmi_host *h = rmi_host_current();
-    if (!h || !h->self_space) return mp_const_none;
-    return mp_obj_new_int_from_uint((mp_uint_t)h->self_space);
+    if (!script_self_space) return mp_const_none;
+    return mp_obj_new_int_from_uint((mp_uint_t)script_self_space);
 }
 
 static mp_obj_t rmi_py_get(size_t n_args, const mp_obj_t *args) {
@@ -346,9 +294,13 @@ static mp_obj_t do_call(rmi_space_t sp, const char *fn, size_t count, const mp_o
         int r = from_mp(vals[i], &a[i]);
         if (r != RMI_OK) fail(r);
     }
-    int r = rmi_call(sp, fn, a, (int)count, ret, RMI_MAX_RET, &nr);
+    /* a function this interpreter exported into the space is called
+     * directly, so a script can use its own space without deadlocking */
+    int ref = script_export_find(sp, fn);
+    int r = ref >= 0 ? script_py_call(ref, a, (int)count, ret, RMI_MAX_RET, &nr)
+                     : rmi_call(sp, fn, a, (int)count, ret, RMI_MAX_RET, &nr);
     for (size_t i = 0; i < count; i++) rmi_value_free(&a[i]);
-    if (r != RMI_OK) {
+    if (r < 0) {
         for (int i = 0; i < nr; i++) rmi_value_free(&ret[i]);
         fail(r);
     }
@@ -361,7 +313,6 @@ static mp_obj_t do_call(rmi_space_t sp, const char *fn, size_t count, const mp_o
 }
 
 static mp_obj_t rmi_py_call(size_t n_args, const mp_obj_t *args) {
-    ensure_ops();
     return do_call(sp_arg(args[0]), mp_obj_str_get_str(args[1]), n_args - 2, args + 2);
 }
 
@@ -623,19 +574,12 @@ RMI_SPACE_OBJ(storage);
 RMI_SPACE_OBJ(time);
 RMI_SPACE_OBJ(usb);
 
-static void script_host(void) {
-    ensure_ops();
-    if (!rmi_host_current()) mp_raise_TypeError(MP_ERROR_TEXT("rmi.export/subscribe need a running rmi script"));
-}
-
 /* rmi.export("name", fn[, sig]) or rmi.export(space, "name", fn[, sig]) */
 static mp_obj_t rmi_py_export(size_t n_args, const mp_obj_t *args) {
-    script_host();
-    struct rmi_host *h = rmi_host_current();
     rmi_space_t sp;
     size_t name_at;
     if (mp_obj_is_str(args[0])) {
-        sp = h->self_space;
+        sp = script_self_space;
         name_at = 0;
     } else {
         sp = sp_arg(args[0]);
@@ -644,25 +588,65 @@ static mp_obj_t rmi_py_export(size_t n_args, const mp_obj_t *args) {
     if (!sp) mp_raise_TypeError(MP_ERROR_TEXT("no space to export into"));
     const char *sig = n_args > name_at + 2 ? mp_obj_str_get_str(args[name_at + 2]) : NULL;
     int cb = cb_add(args[name_at + 1]);
-    int r = rmi_export_script(sp, mp_obj_str_get_str(args[name_at]), h, cb, sig);
+    int r = script_export_add(sp, mp_obj_str_get_str(args[name_at]), cb);
+    if (r == RMI_OK) {
+        struct rmi_msg m;
+        memset(&m, 0, sizeof(m));
+        m.op = RMI_OP_EXPORT;
+        m.ver = RMI_MSG_VERSION;
+        m.space = sp;
+        snprintf(m.name, sizeof(m.name), "%s", mp_obj_str_get_str(args[name_at]));
+        m.buf = (uint64_t)(uintptr_t)(sig ? sig : "");
+        m.buf_len = (uint32_t)strlen(sig ? sig : "") + 1;
+        m.buf_cap = m.buf_len;
+        m.aux[0] = 1;
+        r = rmi_doorbell(&m);
+    }
     if (r != RMI_OK) {
-        mp_rt_release(h, cb);
+        script_export_remove(sp, mp_obj_str_get_str(args[name_at]));
+        mp_obj_list_t *l = (mp_obj_list_t *)MP_OBJ_TO_PTR(cb_list());
+        if (cb > 0 && cb <= (int)l->len) l->items[cb - 1] = mp_const_none;
         fail(r);
     }
+    script_track_space(sp);
     return mp_const_true;
+}
+
+/* The subscription records of the interpreter: librmi calls on_event()
+ * with the record as ctx, the record knows the callback index. */
+#define MP_MAX_SUBS 32
+struct py_sub {
+    int used;
+    int id;
+    int ref;
+};
+static struct py_sub py_subs[MP_MAX_SUBS];
+
+static void on_event(void *ctx, const rmi_value_t *args, int nargs) {
+    struct py_sub *s = (struct py_sub *)ctx;
+    if (!s || !s->used) return;
+    script_py_call(s->ref, args, nargs, NULL, 0, NULL);
 }
 
 /* rmi.subscribe(space, "event", fn) -> subscription id */
 static mp_obj_t rmi_py_subscribe(size_t n_args, const mp_obj_t *args) {
     (void)n_args;
-    script_host();
-    struct rmi_host *h = rmi_host_current();
+    struct py_sub *s = NULL;
+    for (int i = 0; i < MP_MAX_SUBS && !s; i++)
+        if (!py_subs[i].used) s = &py_subs[i];
+    if (!s) mp_raise_msg(&mp_type_RuntimeError, MP_ERROR_TEXT("too many subscriptions"));
     int cb = cb_add(args[2]);
-    int id = rmi_subscribe_script(sp_arg(args[0]), mp_obj_str_get_str(args[1]), h, cb);
+    s->used = 1;
+    s->ref = cb;
+    s->id = 0;
+    int id = rmi_subscribe(sp_arg(args[0]), mp_obj_str_get_str(args[1]), on_event, s);
     if (id < 0) {
-        mp_rt_release(h, cb);
+        mp_obj_list_t *l = (mp_obj_list_t *)MP_OBJ_TO_PTR(cb_list());
+        if (cb > 0 && cb <= (int)l->len) l->items[cb - 1] = mp_const_none;
+        s->used = 0;
         fail(id);
     }
+    s->id = id;
     return mp_obj_new_int_from_uint((mp_uint_t)id);
 }
 
@@ -684,6 +668,8 @@ static mp_obj_t rmi_py_publish(size_t n_args, const mp_obj_t *args) {
     int r = rmi_publish(sp_arg(args[0]), mp_obj_str_get_str(args[1]), a, count);
     for (int i = 0; i < count; i++) rmi_value_free(&a[i]);
     if (r != RMI_OK) fail(r);
+    /* deliver the event to the subscribers of this process at once */
+    rmi_poll(0);
     return mp_const_true;
 }
 
@@ -771,3 +757,8 @@ const mp_obj_module_t rmi_user_module = {
 };
 
 MP_REGISTER_MODULE(MP_QSTR_rmi, rmi_user_module);
+
+/* Delivers the events the kernel queued for this process. */
+void script_py_pump(void) {
+    rmi_poll(0);
+}

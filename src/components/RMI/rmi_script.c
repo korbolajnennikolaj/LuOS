@@ -101,8 +101,6 @@ static void host_destroy(struct rmi_host *h, const struct rmi_runtime_ops *expec
     }
     h->destroying = 1;
     spin_unlock_irqrestore(&rmi_lock, f);
-    /* no symbol may keep a callback number into this host's interpreter:
-     * the slot is reused by the next script */
     rmi_spaces_detach_host(h);
     rmi_event_drop_host(h);
     host_wait_idle(h);
@@ -128,9 +126,6 @@ void rmi_host_destroy(struct rmi_host *h) {
     host_destroy(h, NULL);
 }
 
-/* Ends every host of the runtime `lang`.  A singleton runtime shares one
- * interpreter with all of its scripts; it calls this when that interpreter
- * is destroyed, and what the scripts exported into it is dropped with it. */
 void rmi_runtime_host_destroy(const char *lang) {
     const struct rmi_runtime_ops *ops = runtime_for(lang);
     if (!ops) return;
@@ -266,7 +261,6 @@ bool rmi_host_runnable(struct rmi_host *h) {
 int rmi_script_runtime_enter(const char *lang) {
     const struct rmi_runtime_ops *ops = runtime_for(lang);
     if (!ops) return RMI_ERR_NOIMPL;
-    /* only the one interpreter of a singleton runtime is shared */
     if (!ops->singleton) return RMI_OK;
     struct rmi_host *h = rmi_host_create(lang);
     if (!h) return RMI_ERR_NOMEM;
@@ -278,7 +272,6 @@ int rmi_script_runtime_enter(const char *lang) {
         if (ok) h->ext_task = me;
         spin_unlock_irqrestore(&rmi_lock, f);
         if (ok) return RMI_OK;
-        /* as long as a call into a script may take */
         if (waited >= RMI_CALL_TIMEOUT_MS) return RMI_ERR_BUSY;
         scheduler_sleep_ms(2);
         waited += 2;
@@ -336,9 +329,6 @@ int rmi_script_call(struct rmi_host *h, int cb, const rmi_value_t *args, int nar
 int rmi_script_event(struct rmi_host *h, int cb, const rmi_value_t *args, int nargs, const char *name,
                      struct rmi_space *sp, struct rmi_future *fut) {
     if (!h || !h->used) return RMI_ERR_NOENT;
-    /* The interpreter of a script servant runs on the thread of its process
-     * only: what another thread wants to run in it is queued and the
-     * servant picks it up (rmi_script_serve). */
     if (h->proc) return queue_for_host(h, name != NULL, cb, name, args, nargs, fut);
     uint64_t f = spin_lock_irqsave(&rmi_lock);
     bool ok = host_may_run(h);
@@ -396,8 +386,6 @@ int rmi_script_load_space(struct rmi_space *sp, const char *path) {
     return rmi_script_load_into(sp, ops, h, path);
 }
 
-/* Runs the top level of the script `path` inside the interpreter h, which
- * becomes the implementation of sp. */
 int rmi_script_load_into(struct rmi_space *sp, const struct rmi_runtime_ops *ops, struct rmi_host *h, const char *path) {
     char *src = NULL;
     size_t len = 0;

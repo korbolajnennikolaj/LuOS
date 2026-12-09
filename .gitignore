@@ -6,6 +6,9 @@
 
 # kernel build
 build/
+userspace/script/build/
+userspace/script/micropython/build/
+userspace/script/rmi-script-servant
 kernel.bin
 *.o
 *.a

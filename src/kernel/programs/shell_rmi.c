@@ -20,19 +20,14 @@
 #include "components/Memory/heap.h"
 #include "components/RMI/rmi.h"
 #include "components/RMI/rmi_internal.h"
+#include "shell_script.h"
 #include "components/logger.h"
 #include "kernel/proc/process.h"
 #include "kernel/proc/syscall.h"
-#include "lua/luos_rmi.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-struct lua_State;
-extern struct lua_State *luos_lua_init(void);
-extern int luos_lua_dostring(struct lua_State *L, const char *code);
-extern void luos_lua_close(struct lua_State *L);
 
 static int split(char *s, char *argv[], int max) {
     int n = 0;
@@ -328,18 +323,8 @@ static int selftest(void) {
         "local fs = ok(rmi.import(rmi.NAMED, 'fs'), 'import fs')\n"
         "print('  fs.mounts bytes  = ' .. #ok(fs:call('mounts'), 'fs.mounts'))\n"
         "print('  rmi.selftest: PASS')\n";
-    struct lua_State *L = luos_lua_init();
-    if (!L) {
-        printf("  rmi.selftest: cannot create a Lua state\n");
-        return 1;
-    }
-    luos_register_rmi_lib(L);
-    luos_rmi_exec_enter(L);
-    int status = luos_lua_dostring(L, script);
-    luos_rmi_exec_leave(L);
+    int status = shell_script_dostring("lua", script);
     if (status != 0) printf("  rmi.selftest: FAIL\n");
-    luos_rmi_release_state(L);
-    luos_lua_close(L);
     return status == 0 ? 0 : -1;
 }
 

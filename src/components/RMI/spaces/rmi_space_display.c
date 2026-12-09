@@ -103,11 +103,6 @@ static int dfn_clear(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, i
     return ret_int(ret, cap, 0);
 }
 
-/* Scanout buffer for blit().  Without a display driver the firmware framebuffer is the
- * scanout and the pixels go there directly.  Once gpu-init has bound a driver the firmware
- * buffer is no longer shown: the console draws into its backbuffer and the driver flushes
- * damaged rectangles out of it, so blit() has to draw into that backbuffer and report the
- * rectangle as damaged, otherwise nothing a ring-3 renderer draws reaches the screen. */
 static bool display_scanout(uint8_t **fb, uint32_t *w, uint32_t *h, uint32_t *pitch, bool *via_console) {
     *via_console = false;
     if (limine_video_driver_owns_scanout() && limine_video_fb_info(fb, w, h, pitch)) {
@@ -117,13 +112,6 @@ static bool display_scanout(uint8_t **fb, uint32_t *w, uint32_t *h, uint32_t *pi
     return limine_video_fw_info(fb, w, h, pitch);
 }
 
-/* Draw a block of 32-bit pixels (0x00RRGGBB, alpha ignored) into the
- * scanout buffer, optionally scaled by an integer factor.  This is
- * the fast path for RMI programs that render on the CPU (DOOM, emulators,
- * software renderers): each call carries at most RMI_MSG_BUF_MAX bytes,
- * so a client splits a frame into horizontal strips and calls blit() once
- * per strip.  Pixels go straight into the scanout buffer, or into the console
- * backbuffer in front of it; no GPU command is submitted. */
 static int dfn_blit(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, int cap) {
     (void)ctx;
     int64_t dx = arg_int(a, n, 0, 0);

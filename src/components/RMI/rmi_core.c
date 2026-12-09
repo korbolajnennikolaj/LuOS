@@ -88,11 +88,6 @@ struct rmi_space *rmi_space_new(int kind, const char *name, rmi_principal_t owne
     sp->kind = kind;
     sp->owner = owner;
     sp->refs = 1;
-    /* NAMED spaces are kernel-owned and read-only to user processes; user
-     * FILE/GLOBAL spaces used to default to PUBLIC_RW, which let every
-     * process overwrite another process' data.  The owner still has full
-     * access (PUBLIC_READ includes OWNER_RW) and can grant PUBLIC_RW
-     * explicitly where sharing is intended. */
     sp->default_access = RMI_ACCESS_PUBLIC_READ;
     strncpy(sp->name, name ? name : "", sizeof(sp->name) - 1);
     return sp;
@@ -198,12 +193,6 @@ int rmi_host_space_users(struct rmi_host *h) {
     return n;
 }
 
-/* The interpreter behind script host h is going away (its lua_State is
- * closed, the MicroPython heap is freed).  A symbol must not keep the
- * callback number it had there: the host slot is reused by the next script
- * and a call would then look the number up in that script's state.  What h
- * implemented is unimplemented from here on; a space whose servant ran in
- * h is unloaded, so its next use loads the servant again. */
 void rmi_spaces_detach_host(struct rmi_host *h) {
     if (!h) return;
     uint64_t f = spin_lock_irqsave(&rmi_lock);
@@ -358,7 +347,6 @@ int rmi_resolve_path(const char *base, const char *path, char *out, size_t cap) 
         strcpy(out, path);
         return RMI_OK;
     }
-    /* a directory that ends with a slash (the root) takes no second one */
     size_t bl = strlen(base);
     int n = snprintf(out, cap, "%s%s%s", base, base[bl - 1] == '/' ? "" : "/", path);
     if (n < 0 || (size_t)n >= cap) return RMI_ERR_TOOBIG;
@@ -514,8 +502,6 @@ static void unload_space(struct rmi_space *sp) {
     rmi_servant_stop(sp);
     struct rmi_host *rt = sp->rt;
     if (rt) {
-        /* The callbacks are released after the lock: releasing runs code of
-         * the interpreter, which must not happen with a spin lock held. */
         int cbs[RMI_MAX_SYMS];
         int ncbs = 0;
         uint64_t g = rmi_space_lock(sp);
@@ -615,8 +601,6 @@ static void sym_info_fill(const struct rmi_space *sp, const struct rmi_symbol *s
 }
 
 int rmi_symbols(rmi_space_t h, struct rmi_sym_info *out, int max) {
-    /* rmi_lock first: the subscriber count of an event lives in the
-     * subscription table, sp->lock second for the symbols themselves. */
     uint64_t f = spin_lock_irqsave(&rmi_lock);
     struct rmi_space *sp = rmi_space_ref_locked(h);
     if (!sp) {
@@ -685,8 +669,6 @@ int rmi_get(rmi_space_t h, const char *name, rmi_value_t *out) {
     int r = rmi_access_check(sym, who, false);
     if (r == RMI_OK) {
         if (sym->flags & RMI_SYM_SHARED) {
-            /* Take a reference to the memfd before dropping the lock: the
-             * symbol may be removed (and its shm destroyed) concurrently. */
             struct ufile *sf = sym->shm ? ufile_get(sym->shm) : NULL;
             uint32_t ssz = sym->shm_size;
             rmi_space_unlock(sp, f);
@@ -753,13 +735,10 @@ int rmi_set(rmi_space_t h, const char *name, const rmi_value_t *v) {
             rmi_space_unref(sp);
             return rmi_set_error(v->type != RMI_BYTES ? RMI_ERR_INVAL : RMI_ERR_NOENT);
         }
-        /* A memfd grows on pwrite, so keep the write inside the declared
-         * buffer size as rmi_shm_write() does. */
         uint32_t n = v->u.b.len < ssz ? v->u.b.len : ssz;
         r = rmi_shm_write_ufile(sf, v->u.b.data, n, 0);
         ufile_put(sf);
         rmi_space_unref(sp);
-        /* Same as above: a positive write length is success. */
         return rmi_set_error(r < 0 ? r : RMI_OK);
     }
     if (sym->flags & RMI_SYM_DYNAMIC) {
@@ -787,8 +766,6 @@ int rmi_var(rmi_space_t h, const char *name, rmi_type_t type, const rmi_value_t 
     struct rmi_space *sp = rmi_space_ref(h);
     if (!sp) return rmi_set_error(RMI_ERR_NOENT);
     rmi_principal_t who = rmi_principal_current();
-    /* Anyone may declare a new symbol in a global space; it then belongs to
-     * its creator, and an existing name still fails with RMI_ERR_EXIST. */
     bool may_add = sp->kind == RMI_GLOBAL || who == RMI_PRINCIPAL_KERNEL || who == sp->owner || rmi_is_servant(sp, who);
     if (!may_add) {
         rmi_space_unref(sp);
@@ -993,7 +970,6 @@ int rmi_export_servant(rmi_space_t h, const char *fn, rmi_principal_t who, const
     return export_binary(h, fn, who, sig, 0);
 }
 
-/* Load state of a space, read under its own lock. */
 static inline bool rmi_space_is_loaded(struct rmi_space *sp) {
     uint64_t g = rmi_space_lock(sp);
     bool loaded = sp->loaded != 0;
@@ -1014,8 +990,6 @@ int rmi_ensure_loaded(struct rmi_space *sp) {
     if (mine) return RMI_OK;
     if (!needed) {
         if (already && !rmi_space_is_loaded(sp)) {
-            /* starting a servant process and its script takes longer than
-             * an in-kernel load: wait as long as a call may take */
             for (int i = 0; i < (int)(RMI_CALL_TIMEOUT_MS / 10) && !rmi_space_is_loaded(sp); i++)
                 scheduler_sleep_ms(10);
             return rmi_space_is_loaded(sp) ? RMI_OK : RMI_ERR_NOTLOADED;
@@ -1023,7 +997,6 @@ int rmi_ensure_loaded(struct rmi_space *sp) {
         return rmi_space_is_loaded(sp) || !sp->impl[0] ? RMI_OK : RMI_ERR_NOTLOADED;
     }
     int r;
-    /* a script runs in a servant process of its space (rmi_scriptproc.c) */
     if (sp->lang == RMI_LANG_LUA || sp->lang == RMI_LANG_PYTHON) r = rmi_script_servant_start(sp);
     else r = rmi_servant_start(sp);
     f = rmi_space_lock(sp);
@@ -1042,10 +1015,6 @@ int rmi_dispatch_call(struct rmi_space *sp, const char *fname, rmi_principal_t c
     if (ret && cap > 0) memset(ret, 0, sizeof(*ret) * (size_t)cap);
     for (int attempt = 0; attempt < 2; attempt++) {
         uint64_t f = rmi_space_lock(sp);
-        /* Look the function up again and repeat the access check under the
-         * same lock that protects the symbol table.  rmi_call_as() checked
-         * it earlier, but the table may have changed in between (a symbol
-         * can be removed and another one shifted into its place). */
         struct rmi_symbol *sym = fname ? rmi_sym_find_kind(sp, fname, RMI_SYM_FUNC) : NULL;
         if (!sym || sym->kind != RMI_SYM_FUNC) {
             rmi_space_unlock(sp, f);
@@ -1069,11 +1038,6 @@ int rmi_dispatch_call(struct rmi_space *sp, const char *fname, rmi_principal_t c
             return RMI_OK;
         }
         if (host == RMI_HOST_SCRIPT && rt) {
-            /* The interpreter of a script servant runs on the thread of its
-             * process: the call goes through the queue of the servant and is
-             * answered there, with the pid of that process — unless this
-             * already is the thread of that process (a script that calls
-             * its own space must not wait for itself). */
             struct task *me = current_task();
             bool own_thread = me && me->proc && (struct process *)me->proc == rt->proc;
             if (rt->proc && !own_thread) return rmi_servant_call(sp, fname, caller, args, nargs, ret, cap, nret);
