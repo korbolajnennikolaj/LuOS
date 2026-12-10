@@ -9,6 +9,10 @@
 // Use the basic feature set (compiler + REPL), nothing extra.
 #define MICROPY_CONFIG_ROM_LEVEL          (MICROPY_CONFIG_ROM_LEVEL_CORE_FEATURES)
 
+// The C stack is checked: without the check a deep recursion runs over the
+// end of the stack of the process instead of raising RecursionError.
+#define MICROPY_STACK_CHECK               (1)
+
 #define MICROPY_ENABLE_COMPILER           (1)
 #define MICROPY_ENABLE_GC                 (1)
 #define MICROPY_HELPER_REPL               (1)

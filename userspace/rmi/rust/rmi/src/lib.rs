@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 korbolajnennikolaj
 
-//! Root RMI library for Rust servants on LuOS (RMI 1.0 / LuOS 0.11.9).
+//! Root RMI library for Rust servants on LuOS (RMI 1.0 / LuOS 0.11.15).
 //!
-//! The library is `no_std` and allocation free. A servant is a static
+//! The library is `no_std` with `alloc`. A servant is a static
 //! ELF that the kernel starts in ring 3 (argv = [path, space name]) and
 //! that talks to the RMI core through the "doorbell" syscall (number
 //! `0x4C554F53`, "LUOS" in hex) with one `Msg` struct and a 64 KiB
@@ -234,15 +234,19 @@ impl Msg {
     pub fn ring(&mut self) -> i32 {
         self.ver = MSG_VERSION;
         let ptr = self as *mut Msg;
+        let ret;
         unsafe {
             asm!(
                 "syscall",
-                inout("rax") DOORBELL_NR as i64 => _,
+                inout("rax") DOORBELL_NR as i64 => ret,
                 in("rdi") ptr as usize,
                 lateout("rcx") _,
                 lateout("r11") _,
                 options(nostack)
             );
+        }
+        if ret != 0 {
+            self.status = ret as i32;
         }
         self.status
     }

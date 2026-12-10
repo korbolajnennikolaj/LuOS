@@ -133,14 +133,13 @@ int script_py_call(int ref, const rmi_value_t *args, int nargs, rmi_value_t *ret
     mp_obj_t fn = cb_item(ref);
     mp_obj_t a[RMI_MAX_ARGS];
     int n = nargs > RMI_MAX_ARGS ? RMI_MAX_ARGS : nargs;
-    for (int i = 0; i < n; i++) a[i] = to_mp(&args[i]);
-
     nlr_buf_t nlr;
     if (nlr_push(&nlr) != 0) {
         mp_obj_print_exception(&mp_plat_print, MP_OBJ_FROM_PTR(nlr.ret_val));
         if (nret) *nret = 0;
         return RMI_ERR_CALLBACK;
     }
+    for (int i = 0; i < n; i++) a[i] = to_mp(&args[i]);
     mp_obj_t r = mp_call_function_n_kw(fn, (size_t)n, 0, a);
     nlr_pop();
 
@@ -166,40 +165,40 @@ int script_py_load_script(const char *path) {
     /* a reload starts from a fresh interpreter, so nothing of the script
      * that was loaded before survives */
     mp_luos_deinit();
-    script_export_clear_space(script_self_space);
+    script_export_clear_all();
     FILE *fp = fopen(path, "rb");
     if (!fp) return RMI_ERR_NOENT;
     fseek(fp, 0, SEEK_END);
     long size = ftell(fp);
     fseek(fp, 0, SEEK_SET);
-    if (size < 0 || size > (8 * 1024 * 1024)) {
+    if (size < 0 || size > (2 * 1024 * 1024)) {
         fclose(fp);
         return RMI_ERR_TOOBIG;
     }
-    char *src = m_new(char, (size_t)size + 1);
-    size_t got = fread(src, 1, (size_t)size, fp);
-    fclose(fp);
-    src[got] = '\0';
-
     if (mp_luos_init() != 0) {
-        m_free(src);
+        fclose(fp);
         return RMI_ERR_NOMEM;
     }
     mp_luos_bind_thread();
-    mp_obj_dict_t *g = mp_obj_new_dict(0);
-    mp_obj_dict_store(MP_OBJ_FROM_PTR(g), MP_OBJ_NEW_QSTR(MP_QSTR___name__), mp_obj_new_str(path, strlen(path)));
 
     nlr_buf_t nlr;
     int r = RMI_OK;
     if (nlr_push(&nlr) == 0) {
+        char *src = m_new(char, (size_t)size + 1);
+        size_t got = fread(src, 1, (size_t)size, fp);
+        fclose(fp);
+        fp = NULL;
+        src[got] = '\0';
+        mp_obj_dict_t *g = mp_obj_new_dict(0);
+        mp_obj_dict_store(MP_OBJ_FROM_PTR(g), MP_OBJ_NEW_QSTR(MP_QSTR___name__), mp_obj_new_str(path, strlen(path)));
         mp_lexer_t *lex = mp_lexer_new_from_str_len(qstr_from_strn(path, strlen(path)), src, got, 0);
         mp_parse_compile_execute(lex, MP_PARSE_FILE_INPUT, g, g);
         nlr_pop();
     } else {
+        if (fp) fclose(fp);
         mp_obj_print_exception(&mp_plat_print, MP_OBJ_FROM_PTR(nlr.ret_val));
         r = RMI_ERR_CALLBACK;
     }
-    m_free(src);
     return r;
 }
 
@@ -278,7 +277,7 @@ static mp_obj_t rmi_py_var(size_t n_args, const mp_obj_t *args) {
         rmi_value_free(&v);
         fail(r);
     }
-    int access = n_args > 4 ? (int)mp_obj_get_int(args[4]) : RMI_ACCESS_PUBLIC_RW;
+    int access = n_args > 4 ? (int)mp_obj_get_int(args[4]) : 0;
     r = rmi_var(sp_arg(args[0]), mp_obj_str_get_str(args[1]), (rmi_type_t)type, &v, access);
     rmi_value_free(&v);
     if (r != RMI_OK) fail(r);
@@ -288,7 +287,7 @@ static mp_obj_t rmi_py_var(size_t n_args, const mp_obj_t *args) {
 static mp_obj_t do_call(rmi_space_t sp, const char *fn, size_t count, const mp_obj_t *vals) {
     rmi_value_t a[RMI_MAX_ARGS], ret[RMI_MAX_RET];
     int nr = 0;
-    if (count > RMI_MAX_ARGS) count = RMI_MAX_ARGS;
+    if (count > RMI_MAX_ARGS) fail(RMI_ERR_TOOBIG);
     memset(ret, 0, sizeof(ret));
     for (size_t i = 0; i < count; i++) {
         int r = from_mp(vals[i], &a[i]);
@@ -587,15 +586,23 @@ static mp_obj_t rmi_py_export(size_t n_args, const mp_obj_t *args) {
     }
     if (!sp) mp_raise_TypeError(MP_ERROR_TEXT("no space to export into"));
     const char *sig = n_args > name_at + 2 ? mp_obj_str_get_str(args[name_at + 2]) : NULL;
-    int cb = cb_add(args[name_at + 1]);
-    int r = script_export_add(sp, mp_obj_str_get_str(args[name_at]), cb);
+    const char *name = mp_obj_str_get_str(args[name_at]);
+    int old = script_export_find(sp, name);
+    int cb = old;
+    if (cb > 0) {
+        mp_obj_list_t *l = (mp_obj_list_t *)MP_OBJ_TO_PTR(cb_list());
+        if (cb <= (int)l->len) l->items[cb - 1] = args[name_at + 1];
+    } else {
+        cb = cb_add(args[name_at + 1]);
+    }
+    int r = script_export_add(sp, name, cb);
     if (r == RMI_OK) {
         struct rmi_msg m;
         memset(&m, 0, sizeof(m));
         m.op = RMI_OP_EXPORT;
         m.ver = RMI_MSG_VERSION;
         m.space = sp;
-        snprintf(m.name, sizeof(m.name), "%s", mp_obj_str_get_str(args[name_at]));
+        snprintf(m.name, sizeof(m.name), "%s", name);
         m.buf = (uint64_t)(uintptr_t)(sig ? sig : "");
         m.buf_len = (uint32_t)strlen(sig ? sig : "") + 1;
         m.buf_cap = m.buf_len;
@@ -603,7 +610,7 @@ static mp_obj_t rmi_py_export(size_t n_args, const mp_obj_t *args) {
         r = rmi_doorbell(&m);
     }
     if (r != RMI_OK) {
-        script_export_remove(sp, mp_obj_str_get_str(args[name_at]));
+        script_export_remove(sp, name);
         mp_obj_list_t *l = (mp_obj_list_t *)MP_OBJ_TO_PTR(cb_list());
         if (cb > 0 && cb <= (int)l->len) l->items[cb - 1] = mp_const_none;
         fail(r);
@@ -619,8 +626,23 @@ struct py_sub {
     int used;
     int id;
     int ref;
+    rmi_space_t sp;
+    char event[RMI_NAME_MAX];
 };
 static struct py_sub py_subs[MP_MAX_SUBS];
+
+/* Ends the subscriptions of the interpreter that is being closed: librmi
+ * would otherwise keep calling on_event() for a runtime that is gone. */
+void script_py_reset(void) {
+    for (int i = 0; i < MP_MAX_SUBS; i++) {
+        struct py_sub *s = &py_subs[i];
+        if (!s->used) continue;
+        if (s->id > 0) rmi_unsubscribe(s->sp, s->event, s->id);
+        s->used = 0;
+        s->id = 0;
+        s->ref = 0;
+    }
+}
 
 static void on_event(void *ctx, const rmi_value_t *args, int nargs) {
     struct py_sub *s = (struct py_sub *)ctx;
@@ -639,7 +661,9 @@ static mp_obj_t rmi_py_subscribe(size_t n_args, const mp_obj_t *args) {
     s->used = 1;
     s->ref = cb;
     s->id = 0;
-    int id = rmi_subscribe(sp_arg(args[0]), mp_obj_str_get_str(args[1]), on_event, s);
+    s->sp = sp_arg(args[0]);
+    snprintf(s->event, sizeof(s->event), "%s", mp_obj_str_get_str(args[1]));
+    int id = rmi_subscribe(s->sp, s->event, on_event, s);
     if (id < 0) {
         mp_obj_list_t *l = (mp_obj_list_t *)MP_OBJ_TO_PTR(cb_list());
         if (cb > 0 && cb <= (int)l->len) l->items[cb - 1] = mp_const_none;
@@ -652,8 +676,22 @@ static mp_obj_t rmi_py_subscribe(size_t n_args, const mp_obj_t *args) {
 
 static mp_obj_t rmi_py_unsubscribe(size_t n_args, const mp_obj_t *args) {
     (void)n_args;
-    int r = rmi_unsubscribe(sp_arg(args[0]), mp_obj_str_get_str(args[1]), (int)mp_obj_get_int(args[2]));
+    rmi_space_t sp = sp_arg(args[0]);
+    const char *event = mp_obj_str_get_str(args[1]);
+    int id = (int)mp_obj_get_int(args[2]);
+    int r = rmi_unsubscribe(sp, event, id);
     if (r != RMI_OK) fail(r);
+    mp_obj_list_t *l = (mp_obj_list_t *)MP_OBJ_TO_PTR(cb_list());
+    for (int i = 0; i < MP_MAX_SUBS; i++) {
+        struct py_sub *s = &py_subs[i];
+        if (!s->used || s->sp != sp) continue;
+        if (id > 0 && s->id != id) continue;
+        if (event[0] && strcmp(s->event, event) != 0) continue;
+        if (s->ref > 0 && s->ref <= (int)l->len) l->items[s->ref - 1] = mp_const_none;
+        s->used = 0;
+        s->id = 0;
+        s->ref = 0;
+    }
     return mp_const_true;
 }
 

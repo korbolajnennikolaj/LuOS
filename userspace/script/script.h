@@ -93,6 +93,7 @@ int script_py_loadfile(const char *path, char *err, size_t err_cap);
 int script_py_eval(const char *line);
 const char *script_py_version(void);
 int script_py_call(int ref, const rmi_value_t *args, int nargs, rmi_value_t *ret, int cap, int *nret);
+void script_py_reset(void);
 int script_py_load_script(const char *path);
 void script_py_pump(void);
 

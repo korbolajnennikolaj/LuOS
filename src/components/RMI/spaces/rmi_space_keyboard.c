@@ -4,6 +4,7 @@
 #include "components/RMI/rmi_spaces.h"
 #include "components/Memory/heap.h"
 #include "drivers/Input/keyboard_driver.h"
+#include "kernel/scheduler/spinlock.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -14,6 +15,7 @@ static struct key_event kbd_queue[RMI_KBD_QUEUE];
 static volatile uint32_t kbd_head;
 static volatile uint32_t kbd_tail;
 static volatile int kbd_in_listener;
+static spinlock_t kbd_lock = SPINLOCK_INIT;
 
 static int ret_int(rmi_value_t *ret, int cap, int64_t v) {
     if (cap < 1) return RMI_ERR_TOOBIG;
@@ -41,19 +43,20 @@ static struct keyboard_driver *kbd(void) {
 }
 
 static void kbd_push(const struct key_event *ev) {
+    uint64_t f = spin_lock_irqsave(&kbd_lock);
     uint32_t next = (kbd_head + 1) % RMI_KBD_QUEUE;
     if (next == kbd_tail) kbd_tail = (kbd_tail + 1) % RMI_KBD_QUEUE;
     kbd_queue[kbd_head] = *ev;
     kbd_head = next;
+    spin_unlock_irqrestore(&kbd_lock, f);
 }
 
 static void kbd_listener(const struct key_event *ev) {
     kbd_push(ev);
-    if (kbd_in_listener) return;
-    kbd_in_listener = 1;
+    if (__atomic_exchange_n(&kbd_in_listener, 1, __ATOMIC_ACQ_REL)) return;
     rmi_space_t sp = rmi_import(RMI_NAMED, "keyboard");
     if (!sp) {
-        kbd_in_listener = 0;
+        __atomic_store_n(&kbd_in_listener, 0, __ATOMIC_RELEASE);
         return;
     }
     rmi_value_t v[5];
@@ -68,8 +71,8 @@ static void kbd_listener(const struct key_event *ev) {
     v[3].u.i = ev->shift ? 1 : 0;
     v[4].type = RMI_BOOL;
     v[4].u.i = ev->alt ? 1 : 0;
-    rmi_publish(sp, "key", v, 5);
-    kbd_in_listener = 0;
+    rmi_publish_kernel(sp, "key", v, 5);
+    __atomic_store_n(&kbd_in_listener, 0, __ATOMIC_RELEASE);
 }
 
 void rmi_space_keyboard_init(void) {
@@ -140,9 +143,14 @@ static int kfn_key_event(void *ctx, const rmi_value_t *a, int n, rmi_value_t *re
     (void)ctx;
     (void)a;
     (void)n;
-    if (kbd_head == kbd_tail) return RMI_ERR_NOENT;
+    uint64_t f = spin_lock_irqsave(&kbd_lock);
+    if (kbd_head == kbd_tail) {
+        spin_unlock_irqrestore(&kbd_lock, f);
+        return RMI_ERR_NOENT;
+    }
     struct key_event ev = kbd_queue[kbd_tail];
     kbd_tail = (kbd_tail + 1) % RMI_KBD_QUEUE;
+    spin_unlock_irqrestore(&kbd_lock, f);
     char line[160];
     snprintf(line, sizeof(line), "code=%d scancode=%u ch=%u ctrl=%d shift=%d alt=%d enter=%d backspace=%d", ev.code,
              ev.scancode, (unsigned char)ev.ch, ev.ctrl ? 1 : 0, ev.shift ? 1 : 0, ev.alt ? 1 : 0,

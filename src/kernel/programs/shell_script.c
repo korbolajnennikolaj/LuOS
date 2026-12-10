@@ -10,8 +10,8 @@
 // waits until it is up and forwards the commands of the shell.
 //
 // A call into the interpreter may run for as long as the script runs
-// (a REPL, io.read(), a long loop): the shell waits without a timeout,
-// exactly as the in-kernel interpreter used to run on the shell thread.
+// (a REPL, io.read(), a long loop): the shell waits up to a minute and
+// then reports a timeout instead of blocking forever.
 
 #include "shell_script.h"
 
@@ -47,7 +47,7 @@ static int call(rmi_space_t h, const char *fn, const rmi_value_t *args, int narg
                 int *nret) {
     struct rmi_space *sp = rmi_space_ref(h);
     if (!sp) return RMI_ERR_NOENT;
-    int r = rmi_servant_call_timeout(sp, fn, RMI_PRINCIPAL_KERNEL, args, nargs, ret, cap, nret, RMI_WAIT_FOREVER);
+    int r = rmi_servant_call_timeout(sp, fn, RMI_PRINCIPAL_KERNEL, args, nargs, ret, cap, nret, 60u * 1000u);
     rmi_space_unref(sp);
     return r;
 }

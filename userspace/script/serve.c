@@ -16,7 +16,7 @@
 #include <string.h>
 
 #define MAX_EXPORTS 64
-#define MAX_SPACES 16
+#define MAX_SPACES RMI_MAX_SPACES
 
 struct export {
     rmi_space_t sp;
@@ -119,7 +119,7 @@ int script_reply(rmi_space_t sp, uint32_t seq, int status, const void *data, uin
     m.aux[0] = (uint64_t)(int64_t)status;
     m.aux[1] = seq;
     if (status == RMI_OK && data && len) {
-        if (len > sizeof(reply_buf)) len = sizeof(reply_buf);
+        if (len > sizeof(reply_buf)) return RMI_ERR_TOOBIG;
         if (data != reply_buf) memcpy(reply_buf, data, len);
         m.buf = (uint64_t)(uintptr_t)reply_buf;
         m.buf_len = len;
@@ -130,10 +130,8 @@ int script_reply(rmi_space_t sp, uint32_t seq, int status, const void *data, uin
 
 static int answer(rmi_space_t sp, uint32_t seq, int status, const rmi_value_t *rets, int nret) {
     if (status != RMI_OK) return script_reply(sp, seq, status, NULL, 0);
-    int size = rmi_wire_size(rets, nret);
-    if (size < 0) return script_reply(sp, seq, size, NULL, 0);
-    uint32_t len = (uint32_t)rmi_wire_encode(reply_buf, sizeof(reply_buf), rets, nret);
-    return script_reply(sp, seq, RMI_OK, reply_buf, len);
+    int len = rmi_wire_encode(reply_buf, sizeof(reply_buf), rets, nret);
+    return script_reply(sp, seq, len < 0 ? len : RMI_OK, reply_buf, len < 0 ? 0 : (uint32_t)len);
 }
 
 /* ---------------------------------------------------------------- */
@@ -276,10 +274,12 @@ int script_serve_space(rmi_space_t sp, uint32_t timeout_ms) {
     rmi_value_t args[RMI_MAX_ARGS];
     memset(args, 0, sizeof(args));
     int nargs = 0;
-    if (rmi_wire_decode(io_buf, m.buf_len, args, RMI_MAX_ARGS, &nargs) != RMI_OK) nargs = 0;
-    int dr = dispatch(sp, &m, args, nargs);
+    rmi_arena_reset();
+    int dr = rmi_wire_decode(io_buf, m.buf_len, args, RMI_MAX_ARGS, &nargs);
+    if (dr == RMI_OK) dr = dispatch(sp, &m, args, nargs);
+    else script_reply(sp, (uint32_t)m.aux[0], dr, NULL, 0);
     for (int i = 0; i < nargs; i++) rmi_value_free(&args[i]);
-    return dr == RMI_OK ? 1 : dr;
+    return 1;
 }
 
 void script_pump(void) {

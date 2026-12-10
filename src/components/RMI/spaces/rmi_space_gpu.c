@@ -278,7 +278,7 @@ static struct rmi_gpu_client rmi_gpu_clients[GPU_MAX_CLIENTS];
 static spinlock_t rmi_gpu_lock = SPINLOCK_INIT;
 
 static int current_pid(void) {
-    struct process *p = proc_current();
+    struct process *p = rmi_caller();
     return p ? p->pid : 0;
 }
 
@@ -299,11 +299,12 @@ static void client_reap(void) {
     uint64_t f = spin_lock_irqsave(&rmi_gpu_lock);
     for (int i = 0; i < GPU_MAX_CLIENTS; i++) {
         struct rmi_gpu_client *c = &rmi_gpu_clients[i];
-        if (!c->used || c->pid == 0) continue;
+        if (!c->used || c->pid == 0 || c->batch_open) continue;
         if (!proc_find_pid(c->pid)) {
-            spin_unlock_irqrestore(&rmi_gpu_lock, f);
-            gpu_client_close(c->id);
+            int id = c->id;
             memset(c, 0, sizeof(*c));
+            spin_unlock_irqrestore(&rmi_gpu_lock, f);
+            gpu_client_close(id);
             f = spin_lock_irqsave(&rmi_gpu_lock);
         }
     }

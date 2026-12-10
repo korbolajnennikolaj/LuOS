@@ -113,6 +113,8 @@ int proc_spawn(const char *path, int argc, const char *const *argv, int envc, co
                struct process **out);
 int proc_spawn_abi(const char *path, int argc, const char *const *argv, int envc, const char *const *envp, int abi,
                    struct process **out);
+int proc_spawn_as(struct process *parent, const char *path, int argc, const char *const *argv, int envc,
+                  const char *const *envp, int abi, struct process **out);
 /* Starts an ELF image that lives in kernel memory (the embedded script
  * runtime), through a memfd instead of a path. */
 int proc_spawn_image(const void *image, size_t len, const char *name, int argc, const char *const *argv,

@@ -3,6 +3,7 @@
 
 #include "components/RMI/rmi_spaces.h"
 #include "components/Memory/heap.h"
+#include "fs/fs.h"
 #include "kernel/proc/linux_abi.h"
 #include "kernel/proc/process.h"
 #include "kernel/proc/vfs.h"
@@ -63,7 +64,7 @@ static int fs_err(int e) {
 
 static int abs_path(const char *path, char *out, size_t cap) {
     if (!path || !path[0]) return RMI_ERR_INVAL;
-    struct process *p = proc_current();
+    struct process *p = rmi_caller();
     if (p) {
         int r = vfs_abs_path(p, LX_AT_FDCWD, path, out, cap);
         return r ? fs_err(r) : RMI_OK;
@@ -74,7 +75,7 @@ static int abs_path(const char *path, char *out, size_t cap) {
 
 static int f_open(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, int cap) {
     (void)ctx;
-    struct process *p = proc_current();
+    struct process *p = rmi_caller();
     if (!p) return RMI_ERR_PERM;
     const char *path = arg_str(a, n, 0, NULL);
     if (!path) return RMI_ERR_INVAL;
@@ -99,7 +100,7 @@ static int f_open(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, int 
 
 static int f_close(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, int cap) {
     (void)ctx;
-    struct process *p = proc_current();
+    struct process *p = rmi_caller();
     if (!p) return RMI_ERR_PERM;
     int fd = (int)arg_int(a, n, 0, -1);
     if (fd < 0) return RMI_ERR_INVAL;
@@ -109,7 +110,7 @@ static int f_close(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, int
 
 static int f_read(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, int cap) {
     (void)ctx;
-    struct process *p = proc_current();
+    struct process *p = rmi_caller();
     if (!p) return RMI_ERR_PERM;
     int fd = (int)arg_int(a, n, 0, -1);
     int64_t len = arg_int(a, n, 1, 4096);
@@ -142,7 +143,7 @@ static int f_read(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, int 
 
 static int f_write(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, int cap) {
     (void)ctx;
-    struct process *p = proc_current();
+    struct process *p = rmi_caller();
     if (!p) return RMI_ERR_PERM;
     int fd = (int)arg_int(a, n, 0, -1);
     if (fd < 0 || n < 2 || a[1].type != RMI_BYTES) return RMI_ERR_INVAL;
@@ -164,7 +165,7 @@ static int f_write(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, int
 
 static int f_lseek(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, int cap) {
     (void)ctx;
-    struct process *p = proc_current();
+    struct process *p = rmi_caller();
     if (!p) return RMI_ERR_PERM;
     int fd = (int)arg_int(a, n, 0, -1);
     int64_t off = arg_int(a, n, 1, 0);
@@ -309,7 +310,7 @@ static int f_truncate(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, 
 
 static int f_ftruncate(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, int cap) {
     (void)ctx;
-    struct process *p = proc_current();
+    struct process *p = rmi_caller();
     if (!p) return RMI_ERR_PERM;
     int fd = (int)arg_int(a, n, 0, -1);
     int64_t size = arg_int(a, n, 1, 0);
@@ -326,14 +327,14 @@ static int f_getcwd(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, in
     (void)ctx;
     (void)a;
     (void)n;
-    struct process *p = proc_current();
+    struct process *p = rmi_caller();
     const char *cwd = p ? p->cwd : rootfs_cwd();
     return ret_str(ret, cap, cwd && cwd[0] ? cwd : "/");
 }
 
 static int f_chdir(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, int cap) {
     (void)ctx;
-    struct process *p = proc_current();
+    struct process *p = rmi_caller();
     if (!p) return RMI_ERR_PERM;
     const char *path = arg_str(a, n, 0, NULL);
     if (!path) return RMI_ERR_INVAL;
@@ -366,6 +367,21 @@ static int f_mounts(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, in
     return ret_str(ret, cap, buf);
 }
 
+static int mount_err(int r, int fs_code) {
+    switch (r) {
+        case ROOTFS_ERR_PARAM: return RMI_ERR_INVAL;
+        case ROOTFS_ERR_NODEV: case ROOTFS_ERR_NOENT: return RMI_ERR_NOENT;
+        case ROOTFS_ERR_BUSY: case ROOTFS_ERR_INUSE: return RMI_ERR_BUSY;
+        case ROOTFS_ERR_NOSPACE: return RMI_ERR_NOSPACE;
+        case ROOTFS_ERR_FS:
+            if (fs_code == FS_ERR_PARAM) return RMI_ERR_INVAL;
+            if (fs_code == FS_ERR_NOSUPP) return RMI_ERR_NOIMPL;
+            if (fs_code == FS_ERR_NOMEM) return RMI_ERR_NOMEM;
+            return RMI_ERR_IO;
+        default: return RMI_ERR_IO;
+    }
+}
+
 static int f_mount(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, int cap) {
     (void)ctx;
     const char *dev = arg_str(a, n, 0, NULL);
@@ -373,7 +389,7 @@ static int f_mount(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, int
     if (!dev || !point) return RMI_ERR_INVAL;
     int fs_err_out = 0;
     int r = rootfs_mount_device(dev, point, &fs_err_out);
-    if (r) return RMI_ERR_IO;
+    if (r) return mount_err(r, fs_err_out);
     return ret_int(ret, cap, 0);
 }
 
@@ -382,7 +398,7 @@ static int f_umount(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, in
     const char *point = arg_str(a, n, 0, "/");
     if (!point) return RMI_ERR_INVAL;
     int r = rootfs_unmount_point(point);
-    if (r) return RMI_ERR_BUSY;
+    if (r) return mount_err(r, 0);
     return ret_int(ret, cap, 0);
 }
 

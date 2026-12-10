@@ -38,12 +38,18 @@ int script_lua_begin(void) {
     return g_L ? 0 : -1;
 }
 
-void script_lua_end(void) {
-    if (!g_L) return;
+/* Closes an interpreter together with what its scripts left behind: the
+ * kernel would otherwise deliver the events of a callback that is gone. */
+static void close_state(lua_State *L) {
     luos_rmi_reset();
     script_export_clear_all();
-    lua_close(g_L);
-    g_L = NULL;
+    if (g_L == L) g_L = NULL;
+    lua_close(L);
+}
+
+void script_lua_end(void) {
+    if (!g_L) return;
+    close_state(g_L);
 }
 
 static int run_chunk(lua_State *L, const char *code, size_t len, const char *name) {
@@ -68,9 +74,9 @@ int script_lua_dostring(const char *code) {
     if (g_L) return run_chunk(g_L, code, strlen(code), "=(shell)");
     lua_State *L = open_state();
     if (!L) return -1;
+    g_L = L;
     int r = run_chunk(L, code, strlen(code), "=(shell)");
-    script_export_clear_all();
-    lua_close(L);
+    close_state(L);
     return r;
 }
 
@@ -95,19 +101,28 @@ int script_lua_loadfile(const char *path, char *err, size_t err_cap) {
         const char *msg = lua_tostring(L, -1);
         if (err && err_cap) snprintf(err, err_cap, "%s", msg ? msg : "runtime error");
         lua_pop(L, 1);
-        lua_close(L);
+        close_state(L);
         return -1;
     }
-    lua_close(L);
+    close_state(L);
     return 0;
+}
+
+static int to_string(lua_State *L) {
+    luaL_tolstring(L, 1, NULL);
+    return 1;
 }
 
 int script_lua_eval(const char *line) {
     if (!line) return -1;
     if (!g_L) return -1;
-    char try_expr[1024];
-    snprintf(try_expr, sizeof(try_expr), "return %s", line);
+    size_t len = strlen(line);
+    char *try_expr = malloc(len + 8);
+    if (!try_expr) return -1;
+    memcpy(try_expr, "return ", 7);
+    memcpy(try_expr + 7, line, len + 1);
     int status = luaL_loadstring(g_L, try_expr);
+    free(try_expr);
     if (status == LUA_OK) {
         status = lua_pcall(g_L, 0, LUA_MULTRET, 0);
         if (status == LUA_OK) {
@@ -115,7 +130,15 @@ int script_lua_eval(const char *line) {
             if (nresults > 0) {
                 for (int i = 1; i <= nresults; i++) {
                     if (i > 1) printf("\t");
-                    const char *s = luaL_tolstring(g_L, i, NULL);
+                    lua_pushcfunction(g_L, to_string);
+                    lua_pushvalue(g_L, i);
+                    if (lua_pcall(g_L, 1, 1, 0) != LUA_OK) {
+                        printf("Error: __tostring failed\n");
+                        lua_pop(g_L, 1);
+                        lua_settop(g_L, 0);
+                        return -1;
+                    }
+                    const char *s = lua_tostring(g_L, -1);
                     if (s) printf("%s", s);
                     lua_pop(g_L, 1);
                 }
@@ -137,8 +160,8 @@ const char *script_lua_version(void) { return LUA_VERSION; }
 
 int script_lua_load_script(const char *path) {
     if (!path) return RMI_ERR_INVAL;
-    script_export_clear_space(script_self_space);
     script_lua_end();
+    script_export_clear_all();
     g_L = open_state();
     if (!g_L) return RMI_ERR_NOMEM;
     int status = luaL_loadfile(g_L, path);
@@ -146,8 +169,7 @@ int script_lua_load_script(const char *path) {
     if (status != LUA_OK) {
         const char *msg = lua_tostring(g_L, -1);
         printf("rmi: lua script '%s' failed to start: %s\n", path, msg ? msg : "(non-string error)");
-        lua_close(g_L);
-        g_L = NULL;
+        close_state(g_L);
         return RMI_ERR_CALLBACK;
     }
     lua_settop(g_L, 0);

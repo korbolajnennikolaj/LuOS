@@ -109,23 +109,31 @@ impl File {
 
     pub fn read(&self, buf: &mut [u8]) -> Result<usize, i32> {
         let sp = fs_space()?;
-        let mut out = [Value::Nil; MAX_RET];
-        let n = sp.call(
-            "read",
-            &[Value::Int(self.fd as i64), Value::Int(buf.len() as i64)],
-            &mut out,
-        )?;
-        if n == 0 {
-            return Ok(0);
-        }
-        match out[0] {
-            Value::Bytes(data) => {
-                let len = data.len().min(buf.len());
-                buf[..len].copy_from_slice(&data[..len]);
-                Ok(len)
+        let mut total = 0;
+        while total < buf.len() {
+            let want = (buf.len() - total).min(60000);
+            let mut out = [Value::Nil; MAX_RET];
+            let n = sp.call(
+                "read",
+                &[Value::Int(self.fd as i64), Value::Int(want as i64)],
+                &mut out,
+            )?;
+            if n == 0 {
+                break;
             }
-            _ => Ok(0),
+            match out[0] {
+                Value::Bytes(data) => {
+                    let len = data.len().min(want);
+                    buf[total..total + len].copy_from_slice(&data[..len]);
+                    if len == 0 {
+                        break;
+                    }
+                    total += len;
+                }
+                _ => break,
+            }
         }
+        Ok(total)
     }
 
     pub fn write(&self, buf: &[u8]) -> Result<usize, i32> {

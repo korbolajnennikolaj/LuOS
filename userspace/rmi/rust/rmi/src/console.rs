@@ -21,7 +21,12 @@ impl Console {
         let sp = console().ok_or(crate::ERR_NOENT)?;
         let mut out = [Value::Nil; MAX_RET];
         let n = sp.call("write", &[Value::Str(s.as_bytes())], &mut out)?;
-        Ok(n)
+        if n > 0 {
+            if let Some(v) = out[0].as_int() {
+                return Ok(v as usize);
+            }
+        }
+        Ok(0)
     }
 
     pub fn clear(&self) -> Result<(), i32> {

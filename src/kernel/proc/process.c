@@ -230,7 +230,7 @@ struct process *proc_find_pid(int pid) {
 
 static int proc_spawn_impl(const char *path, const char *name, struct ufile *img, int argc,
                            const char *const *argv, int envc, const char *const *envp, int abi,
-                           struct process **out) {
+                           struct process **out, struct process *parent) {
     if (out) *out = NULL;
     if (!path || !path[0]) return -LX_ENOENT;
     if (argc > PROC_MAX_ARGS || envc > PROC_MAX_ARGS) return -LX_E2BIG;
@@ -247,7 +247,6 @@ static int proc_spawn_impl(const char *path, const char *name, struct ufile *img
 
     strncpy(p->name, name, sizeof(p->name) - 1);
     strncpy(p->exe, path, sizeof(p->exe) - 1);
-    struct process *parent = proc_current();
     /* A child starts in the working directory of the process that created it: for a user
      * process that is the directory it selected with chdir(), kernel callers use the global one. */
     strncpy(p->cwd, (parent && parent->cwd[0]) ? parent->cwd : rootfs_cwd(), sizeof(p->cwd) - 1);
@@ -323,12 +322,17 @@ static int proc_spawn_impl(const char *path, const char *name, struct ufile *img
     return p->pid;
 }
 
-int proc_spawn_abi(const char *path, int argc, const char *const *argv, int envc, const char *const *envp, int abi,
-                   struct process **out) {
+int proc_spawn_as(struct process *parent, const char *path, int argc, const char *const *argv, int envc,
+                  const char *const *envp, int abi, struct process **out) {
     const char *base = path;
     for (const char *s = path; *s; s++)
         if (*s == '/') base = s + 1;
-    return proc_spawn_impl(path, base, NULL, argc, argv, envc, envp, abi, out);
+    return proc_spawn_impl(path, base, NULL, argc, argv, envc, envp, abi, out, parent);
+}
+
+int proc_spawn_abi(const char *path, int argc, const char *const *argv, int envc, const char *const *envp, int abi,
+                   struct process **out) {
+    return proc_spawn_as(proc_current(), path, argc, argv, envc, envp, abi, out);
 }
 
 /* Starts an ELF image that lives in kernel memory (the embedded script
@@ -351,7 +355,7 @@ int proc_spawn_image(const void *image, size_t len, const char *name, int argc, 
     const char *base = name;
     for (const char *s = name; *s; s++)
         if (*s == '/') base = s + 1;
-    r = proc_spawn_impl(name, base, f, argc, argv, envc, envp, abi, out);
+    r = proc_spawn_impl(name, base, f, argc, argv, envc, envp, abi, out, proc_current());
     ufile_put(f);
     return r;
 }

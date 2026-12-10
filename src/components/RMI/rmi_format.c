@@ -78,12 +78,20 @@ struct lexer {
     int line;
     char tok[RMI_PATH_MAX * 2];
     bool quoted;
+    int bad;
 };
 
 static void lex_advance_line(struct lexer *lx) {
     const char *nl = strchr(lx->p, '\n');
     lx->p = nl ? nl + 1 : lx->p + strlen(lx->p);
     lx->line++;
+}
+
+static int hex_digit(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
 }
 
 static bool lex_next(struct lexer *lx) {
@@ -101,13 +109,21 @@ static bool lex_next(struct lexer *lx) {
                 if (e == 'n') c = '\n';
                 else if (e == 't') c = '\t';
                 else if (e == 'r') c = '\r';
-                else if (e == 'x' && lx->p[0] && lx->p[1]) {
-                    char hex[3] = { lx->p[0], lx->p[1], 0 };
-                    c = (char)strtol(hex, NULL, 16);
+                else if (e == 'x') {
+                    int hi = hex_digit(lx->p[0]), lo = hex_digit(lx->p[1]);
+                    if (hi < 0 || lo < 0 || (hi == 0 && lo == 0)) {
+                        lx->bad = 1;
+                        break;
+                    }
+                    c = (char)((hi << 4) | lo);
                     lx->p += 2;
                 } else c = e;
             }
             if (o + 1 < sizeof(lx->tok)) lx->tok[o++] = c;
+            else lx->bad = 2;
+        }
+        if (lx->bad == 1) {
+            while (*lx->p && *lx->p != '"' && *lx->p != '\n') lx->p++;
         }
         if (*lx->p == '"') lx->p++;
         lx->tok[o] = '\0';
@@ -164,6 +180,12 @@ static int lang_from_name(const char *s) {
     return -1;
 }
 
+static int lang_from_path(const char *path) {
+    size_t n = strlen(path);
+    if (n > 3 && strcmp(path + n - 3, ".py") == 0) return RMI_LANG_PYTHON;
+    return RMI_LANG_LUA;
+}
+
 const char *rmi_lang_name(int lang) {
     switch (lang) {
         case RMI_LANG_C: return "c";
@@ -199,15 +221,6 @@ static int parse_typed(const char *word, char *name, size_t ncap, int *type, uin
         if (*arr == 0 || *arr > RMI_MAX_BYTES) return RMI_ERR_INVAL;
     }
     return RMI_OK;
-}
-
-static bool ident_ok(const char *s) {
-    if (!*s) return false;
-    for (; *s; s++) {
-        char c = *s;
-        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_')) return false;
-    }
-    return true;
 }
 
 static int parse_args(struct lexer *lx, struct parse_ctx *c, char *sig, size_t cap) {
@@ -250,7 +263,7 @@ static int parse_line(struct lexer *lx, struct parse_ctx *c) {
         if (!c->sp) return RMI_OK;
         struct rmi_space *sp = c->sp;
         if (strcmp(key, "space") == 0) {
-            if (!ident_ok(lx->tok)) return fail(c, line, "bad space name");
+            if (!rmi_name_ok(lx->tok)) return fail(c, line, "bad space name");
             snprintf(sp->name, sizeof(sp->name), "%s", lx->tok);
         } else if (strcmp(key, "lang") == 0) {
             int lang = lang_from_name(lx->tok);
@@ -265,8 +278,10 @@ static int parse_line(struct lexer *lx, struct parse_ctx *c) {
             int r = rmi_resolve_path(c->base_dir, lx->tok, rel, sizeof(rel));
             if (r != RMI_OK) return fail(c, line, "implementation path too long");
             snprintf(sp->impl, sizeof(sp->impl), "%s", rel);
-            if (key[0] == 's' && sp->lang == RMI_LANG_NONE) sp->lang = RMI_LANG_LUA;
+            if (key[0] == 's' && sp->lang == RMI_LANG_NONE) sp->lang = lang_from_path(lx->tok);
             if (key[0] == 'b' && sp->lang == RMI_LANG_NONE) sp->lang = RMI_LANG_C;
+        } else if (strcmp(key, "desc") == 0) {
+            snprintf(sp->desc, sizeof(sp->desc), "%s", lx->tok);
         } else if (strcmp(key, "import") == 0) {
             if (c->imports >= RMI_MAX_IMPORTS) return fail(c, line, "too many @import directives");
             char rel[RMI_PATH_MAX];
@@ -289,8 +304,9 @@ static int parse_line(struct lexer *lx, struct parse_ctx *c) {
     if (is_var) {
         if (parse_typed(lx->tok, name, sizeof(name), &type, &arr) != RMI_OK)
             return fail(c, line, "variable must look like name:type");
+        if (!rmi_name_ok(name)) return fail(c, line, "bad symbol name");
     } else {
-        if (!ident_ok(lx->tok)) return fail(c, line, "bad symbol name");
+        if (!rmi_name_ok(lx->tok)) return fail(c, line, "bad symbol name");
         snprintf(name, sizeof(name), "%s", lx->tok);
     }
     char sig[RMI_SIG_MAX];
@@ -304,6 +320,7 @@ static int parse_line(struct lexer *lx, struct parse_ctx *c) {
         if (r != RMI_OK) return r;
         if (is_func) {
             size_t o = strlen(sig);
+            struct lexer peek = *lx;
             if (lex_next(lx) && strcmp(lx->tok, "->") == 0) {
                 if (!lex_next(lx) || lx->quoted) return fail(c, line, "expected a return type after '->'");
                 int rt = rmi_value_type_from_name(lx->tok);
@@ -311,6 +328,8 @@ static int parse_line(struct lexer *lx, struct parse_ctx *c) {
                 int w = snprintf(sig + o, sizeof(sig) - o, " -> %s", rmi_type_name(rt));
                 if (w < 0 || (size_t)w >= sizeof(sig) - o) return fail(c, line, "signature too long");
                 type = rt;
+            } else {
+                *lx = peek;
             }
         }
     }
@@ -325,16 +344,19 @@ static int parse_line(struct lexer *lx, struct parse_ctx *c) {
             if (!is_var || has_init) return fail(c, line, "unexpected '='");
             if (!lex_next(lx)) return fail(c, line, "expected a value after '='");
             has_init = true;
-            char text[512];
-            if (lx->quoted) snprintf(text, sizeof(text), "\"%s\"", lx->tok);
-            else snprintf(text, sizeof(text), "%s", lx->tok);
-            int r = rmi_value_parse(text, (rmi_type_t)type, &init);
+            int r;
+            if (lx->quoted && (type == RMI_STR || type == RMI_BYTES))
+                r = rmi_value_parse_text(lx->tok, strlen(lx->tok), (rmi_type_t)type, &init);
+            else if (lx->quoted)
+                r = RMI_ERR_INVAL;
+            else r = rmi_value_parse(lx->tok, (rmi_type_t)type, &init);
             if (r != RMI_OK) return fail(c, line, "value does not fit type %s", rmi_type_name(type));
         } else if (strncmp(lx->tok, "access=", 7) == 0) {
             access = rmi_access_from_name(lx->tok + 7);
             if (access < 0) return fail(c, line, "unknown access role '%s'", lx->tok + 7);
         } else if (strcmp(lx->tok, "shared") == 0) {
             if (!is_var || type != RMI_BYTES) return fail(c, line, "'shared' needs a bytes variable");
+            if (!arr) return fail(c, line, "'shared' needs a size: bytes[n]");
             flags |= RMI_SYM_SHARED;
         } else if (strcmp(lx->tok, "async") == 0) {
             if (!is_func) return fail(c, line, "'async' applies to functions");
@@ -346,21 +368,35 @@ static int parse_line(struct lexer *lx, struct parse_ctx *c) {
             return fail(c, line, "unexpected '%s'", lx->tok);
         }
     }
-    if (is_var && (flags & RMI_SYM_SHARED) && has_init) return fail(c, line, "a shared buffer takes no initial value");
-    if (!c->sp) return RMI_OK;
+    int r = RMI_OK;
+    if (is_var && (flags & RMI_SYM_SHARED) && has_init) {
+        r = fail(c, line, "a shared buffer takes no initial value");
+        goto out;
+    }
+    if (!c->sp) goto out;
 
     struct rmi_space *sp = c->sp;
     int kind = is_var ? RMI_SYM_VAR : is_func ? RMI_SYM_FUNC : RMI_SYM_EVENT;
     if (!access) access = sp->default_access;
-    if (rmi_sym_find_kind(sp, name, kind)) return fail(c, line, "symbol '%s' declared twice", name);
+    if (rmi_sym_find_kind(sp, name, kind)) {
+        r = fail(c, line, "symbol '%s' declared twice", name);
+        goto out;
+    }
     struct rmi_symbol *sym = rmi_sym_add(sp, name, kind, type, access, sp->owner);
-    if (!sym) return fail(c, line, "symbol table full");
+    if (!sym) {
+        r = fail(c, line, "symbol table full");
+        goto out;
+    }
     sym->flags |= (uint8_t)flags;
     if (kind == RMI_SYM_EVENT) snprintf(sym->sig, sizeof(sym->sig), "%s", sig);
     if (kind == RMI_SYM_FUNC) snprintf(sym->sig, sizeof(sym->sig), "%s", sig);
     if (kind == RMI_SYM_VAR) {
         if (flags & RMI_SYM_SHARED) {
-            if (rmi_shm_create(sym, arr) != RMI_OK) return fail(c, line, "cannot allocate the shared buffer");
+            if (rmi_shm_create(sym, arr) != RMI_OK) {
+                rmi_sym_remove(sp, sym);
+                r = fail(c, line, "cannot allocate the shared buffer");
+                goto out;
+            }
         } else {
             rmi_value_t conv;
             if (rmi_coerce(has_init ? &init : NULL, type, &conv) == RMI_OK) sym->val = conv;
@@ -369,8 +405,9 @@ static int parse_line(struct lexer *lx, struct parse_ctx *c) {
     if (kind == RMI_SYM_FUNC && sp->lang != RMI_LANG_NONE && sp->impl[0]) {
         sym->host = (sp->lang == RMI_LANG_LUA || sp->lang == RMI_LANG_PYTHON) ? RMI_HOST_SCRIPT : RMI_HOST_BINARY;
     }
+out:
     rmi_value_free(&init);
-    return RMI_OK;
+    return r;
 }
 
 static int parse_text(struct rmi_space *sp, const char *text, const char *base_dir, int depth, char *err, size_t err_cap) {
@@ -383,7 +420,9 @@ static int parse_text(struct rmi_space *sp, const char *text, const char *base_d
     lx.p = text;
     lx.line = 1;
     while (lx.p && *lx.p) {
+        lx.bad = 0;
         int r = parse_line(&lx, &c);
+        if (lx.bad) r = fail(&c, lx.line, lx.bad == 1 ? "bad \\x escape in a string" : "string is too long");
         if (r != RMI_OK) {
             if (err) snprintf(err, err_cap, "%s", c.err);
             return r;
@@ -412,20 +451,22 @@ int rmi_format_build(struct rmi_space *sp, const char *text) {
     return r;
 }
 
-const char *rmi_check(const char *text) {
-    static char err[160];
+int rmi_check_text(const char *text, char *err, size_t cap) {
+    if (!err || cap == 0) return RMI_ERR_INVAL;
     err[0] = '\0';
-    if (!text) return "no text";
-    parse_text(NULL, text, NULL, 0, err, sizeof(err));
-    return err[0] ? err : NULL;
+    if (!text) {
+        snprintf(err, cap, "%s", "no text");
+        return RMI_ERR_INVAL;
+    }
+    return parse_text(NULL, text, NULL, 0, err, cap);
 }
 
 rmi_space_t rmi_parse(const char *name, const char *text, const char *base_dir) {
     return rmi_parse_depth(name, text, base_dir, 0);
 }
 
-rmi_space_t rmi_parse_depth(const char *name, const char *text, const char *base_dir, int depth) {
-    if (!text) {
+static rmi_space_t parse_space(const char *name, const char *path, const char *text, const char *base_dir, int depth) {
+    if (!text || (name && !rmi_name_ok(name))) {
         rmi_set_error(RMI_ERR_INVAL);
         return 0;
     }
@@ -443,16 +484,55 @@ rmi_space_t rmi_parse_depth(const char *name, const char *text, const char *base
     }
     if (base_dir) snprintf(sp->dir, sizeof(sp->dir), "%s", base_dir);
     else rootfs_normalize_path(".", sp->dir, sizeof(sp->dir));
-    r = parse_text(sp, text, sp->dir, depth, err, sizeof(err));
-    if (r == RMI_OK && name) snprintf(sp->name, sizeof(sp->name), "%s", name);
+    if (path) snprintf(sp->path, sizeof(sp->path), "%s", path);
+    sp->importing = 1;
+    sp->importer = (void *)current_task();
+    r = rmi_space_add(sp);
+    if (r == RMI_OK) r = parse_text(sp, text, sp->dir, depth, err, sizeof(err));
+    if (r == RMI_OK && name && strcmp(sp->name, name) != 0) {
+        if (sp->name[0]) LOG_WARNING("rmi: space '%s' overrides @space '%s'", name, sp->name);
+        snprintf(sp->name, sizeof(sp->name), "%s", name);
+    }
     if (r == RMI_OK && (!sp->lang || sp->lang == RMI_LANG_NONE) && sp->impl[0]) sp->lang = RMI_LANG_C;
-    if (r == RMI_OK) r = rmi_space_add(sp);
+    uint64_t f = spin_lock_irqsave(&rmi_lock);
+    sp->importing = 0;
+    sp->importer = NULL;
+    spin_unlock_irqrestore(&rmi_lock, f);
     if (r != RMI_OK) {
         rmi_space_release(sp);
         rmi_set_error(r);
         return 0;
     }
     return rmi_space_handle(sp);
+}
+
+rmi_space_t rmi_parse_depth(const char *name, const char *text, const char *base_dir, int depth) {
+    return parse_space(name, NULL, text, base_dir, depth);
+}
+
+rmi_space_t rmi_parse_file(const char *path, const char *text, const char *base_dir, int depth) {
+    uint32_t waited = 0;
+    for (;;) {
+        uint64_t f = spin_lock_irqsave(&rmi_lock);
+        struct rmi_space *have = rmi_space_find(RMI_FILE, NULL, path);
+        int importing = have && have->importing;
+        int mine = importing && have->importer == (void *)current_task();
+        rmi_space_t h = have && !importing ? rmi_space_handle(have) : 0;
+        spin_unlock_irqrestore(&rmi_lock, f);
+        if (h) return h;
+        if (mine) {
+            rmi_set_error(RMI_ERR_LOOP);
+            return 0;
+        }
+        if (!importing) break;
+        if (waited >= RMI_CALL_TIMEOUT_MS) {
+            rmi_set_error(RMI_ERR_BUSY);
+            return 0;
+        }
+        scheduler_sleep_ms(10);
+        waited += 10;
+    }
+    return parse_space(NULL, path, text, base_dir, depth);
 }
 
 static void quote_into(char *buf, size_t cap, const char *s) {
@@ -483,14 +563,19 @@ static void value_literal(const rmi_value_t *v, char *buf, size_t cap) {
         case RMI_INT: snprintf(buf, cap, "%lld", (long long)v->u.i); break;
         case RMI_FLOAT: snprintf(buf, cap, "%g", v->u.f); break;
         case RMI_STR: quote_into(buf, cap, v->u.s); break;
-        case RMI_BYTES: {
-            size_t o = (size_t)snprintf(buf, cap, "hex:");
-            uint32_t n = v->u.b.len < 64 ? v->u.b.len : 64;
-            for (uint32_t i = 0; i < n && o + 2 < cap; i++) o += (size_t)snprintf(buf + o, cap - o, "%02x", v->u.b.data[i]);
-            break;
-        }
         default: snprintf(buf, cap, "nil"); break;
     }
+}
+
+static size_t put(char *buf, size_t cap, size_t o, const char *fmt, ...) __attribute__((format(printf, 4, 5)));
+
+static size_t put(char *buf, size_t cap, size_t o, const char *fmt, ...) {
+    if (o >= cap) return o;
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf + o, cap - o, fmt, ap);
+    va_end(ap);
+    return n < 0 ? o : o + (size_t)n;
 }
 
 int rmi_describe(rmi_space_t h, char *buf, size_t cap) {
@@ -502,54 +587,61 @@ int rmi_describe(rmi_space_t h, char *buf, size_t cap) {
     char acc[64];
     rmi_access_name(sp->default_access, acc, sizeof(acc));
     uint64_t f = rmi_space_lock(sp);
-    for (int pass = 0; pass < 2 && o < cap; pass++) {
-        if (pass == 0) {
-            o += (size_t)snprintf(buf + o, cap - o, "# %s space '%s'%s%s\n",
-                                  sp->kind == RMI_NAMED ? "named" : sp->kind == RMI_GLOBAL ? "global" : "file", sp->name,
-                                  sp->impl[0] ? " implemented by " : "", sp->impl);
-            if (o < cap) o += (size_t)snprintf(buf + o, cap - o, "@space %s\n", sp->name);
-            if (o < cap) o += (size_t)snprintf(buf + o, cap - o, "@lang %s\n", rmi_lang_name(sp->lang));
-            if (o < cap && sp->impl[0]) {
-                if (sp->lang == RMI_LANG_LUA || sp->lang == RMI_LANG_PYTHON)
-                    o += (size_t)snprintf(buf + o, cap - o, "@script \"%s\"\n", sp->impl);
-                else o += (size_t)snprintf(buf + o, cap - o, "@binary \"%s\"\n", sp->impl);
-            }
-            for (int i = 0; i < RMI_MAX_IMPORTS && i < sp->nimports && o < cap; i++)
-                o += (size_t)snprintf(buf + o, cap - o, "@import \"%s\"\n", sp->imports[i]);
-            if (o < cap) o += (size_t)snprintf(buf + o, cap - o, "@access %s\n", acc);
-            continue;
-        }
-        for (int i = 0; i < sp->nsyms && o < cap; i++) {
-            const struct rmi_symbol *sym = &sp->syms[i];
-            rmi_access_name(sym->access, acc, sizeof(acc));
-            if (sym->kind == RMI_SYM_VAR) {
-                char lit[256];
-                if (sym->flags & RMI_SYM_SHARED) {
-                    o += (size_t)snprintf(buf + o, cap - o, "var %s:bytes[%u] shared access=%s\n", sym->name, sym->shm_size, acc);
-                } else if (sym->flags & RMI_SYM_DYNAMIC) {
-                    o += (size_t)snprintf(buf + o, cap - o, "var %s:%s dynamic access=%s\n", sym->name, rmi_type_name(sym->type), acc);
-                } else {
-                    value_literal(&sym->val, lit, sizeof(lit));
-                    o += (size_t)snprintf(buf + o, cap - o, "var %s:%s = %s access=%s\n", sym->name, rmi_type_name(sym->type), lit, acc);
-                }
-            } else if (sym->kind == RMI_SYM_FUNC) {
-                char args[RMI_SIG_MAX], ret[32];
-                ret[0] = '\0';
-                const char *arrow = strstr(sym->sig, " -> ");
-                if (arrow) {
-                    size_t n = (size_t)(arrow - sym->sig);
-                    if (n >= sizeof(args)) n = sizeof(args) - 1;
-                    memcpy(args, sym->sig, n);
-                    args[n] = '\0';
-                    snprintf(ret, sizeof(ret), "%s", arrow + 4);
-                } else {
-                    snprintf(args, sizeof(args), "%s", sym->sig);
-                }
-                o += (size_t)snprintf(buf + o, cap - o, "func %s(%s)%s%s access=%s%s\n", sym->name, args, ret[0] ? " -> " : "",
-                                      ret, acc, (sym->flags & RMI_SYM_ASYNC) ? " async" : "");
+    o = put(buf, cap, o, "# %s space '%s'%s%s\n", sp->kind == RMI_NAMED ? "named" : sp->kind == RMI_GLOBAL ? "global" : "file",
+            sp->name, sp->impl[0] ? " implemented by " : "", sp->impl);
+    o = put(buf, cap, o, "@space %s\n", sp->name);
+    o = put(buf, cap, o, "@lang %s\n", rmi_lang_name(sp->lang));
+    if (sp->impl[0]) {
+        if (sp->lang == RMI_LANG_LUA || sp->lang == RMI_LANG_PYTHON)
+            o = put(buf, cap, o, "@script \"%s\"\n", sp->impl);
+        else o = put(buf, cap, o, "@binary \"%s\"\n", sp->impl);
+    }
+    for (int i = 0; i < RMI_MAX_IMPORTS && i < sp->nimports; i++)
+        o = put(buf, cap, o, "@import \"%s\"\n", sp->imports[i]);
+    o = put(buf, cap, o, "@access %s\n", acc);
+    if (sp->desc[0]) {
+        char q[RMI_DESC_MAX * 4 + 2];
+        quote_into(q, sizeof(q), sp->desc);
+        o = put(buf, cap, o, "@desc %s\n", q);
+    }
+    for (int i = 0; i < sp->nsyms; i++) {
+        const struct rmi_symbol *sym = &sp->syms[i];
+        rmi_access_name(sym->access, acc, sizeof(acc));
+        if (sym->kind == RMI_SYM_VAR) {
+            if (sym->flags & RMI_SYM_SHARED) {
+                o = put(buf, cap, o, "var %s:bytes[%u] shared access=%s\n", sym->name, sym->shm_size, acc);
+            } else if (sym->flags & RMI_SYM_DYNAMIC) {
+                o = put(buf, cap, o, "var %s:%s dynamic access=%s\n", sym->name, rmi_type_name(sym->type), acc);
+            } else if (sym->type == RMI_BYTES) {
+                o = put(buf, cap, o, "var %s:bytes = hex:", sym->name);
+                uint32_t n = sym->val.u.b.len, k = 0;
+                for (; k < n && o + 2 < cap; k++)
+                    o = put(buf, cap, o, "%02x", sym->val.u.b.data[k]);
+                o = put(buf, cap, o, " access=%s", acc);
+                if (k < n) o = put(buf, cap, o, " # %u of %u bytes", k, n);
+                o = put(buf, cap, o, "\n");
             } else {
-                o += (size_t)snprintf(buf + o, cap - o, "event %s(%s) access=%s\n", sym->name, *sym->sig ? sym->sig : "", acc);
+                char lit[256];
+                value_literal(&sym->val, lit, sizeof(lit));
+                o = put(buf, cap, o, "var %s:%s = %s access=%s\n", sym->name, rmi_type_name(sym->type), lit, acc);
             }
+        } else if (sym->kind == RMI_SYM_FUNC) {
+            char args[RMI_SIG_MAX], ret[32];
+            ret[0] = '\0';
+            const char *arrow = strstr(sym->sig, " -> ");
+            if (arrow) {
+                size_t n = (size_t)(arrow - sym->sig);
+                if (n >= sizeof(args)) n = sizeof(args) - 1;
+                memcpy(args, sym->sig, n);
+                args[n] = '\0';
+                snprintf(ret, sizeof(ret), "%s", arrow + 4);
+            } else {
+                snprintf(args, sizeof(args), "%s", sym->sig);
+            }
+            o = put(buf, cap, o, "func %s(%s)%s%s access=%s%s\n", sym->name, args, ret[0] ? " -> " : "", ret, acc,
+                    (sym->flags & RMI_SYM_ASYNC) ? " async" : "");
+        } else {
+            o = put(buf, cap, o, "event %s(%s) access=%s\n", sym->name, *sym->sig ? sym->sig : "", acc);
         }
     }
     rmi_space_unlock(sp, f);

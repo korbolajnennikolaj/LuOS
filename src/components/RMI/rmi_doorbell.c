@@ -62,7 +62,7 @@ static int handle(struct process *p, struct rmi_msg *m, uint8_t *buf) {
 
         case RMI_OP_LIST: {
             rmi_space_t ids[RMI_MAX_SPACES];
-            int count = rmi_list((rmi_space_kind_t)m->aux[0], ids, RMI_MAX_SPACES);
+            int count = rmi_list_as((rmi_space_kind_t)m->aux[0], ids, RMI_MAX_SPACES, who);
             uint32_t bytes = (uint32_t)count * (uint32_t)sizeof(rmi_space_t);
             if (bytes > cap) bytes = cap;
             if (bytes) memcpy(buf, ids, bytes);
@@ -106,6 +106,17 @@ static int handle(struct process *p, struct rmi_msg *m, uint8_t *buf) {
 
         case RMI_OP_INFO_SPACE: {
             struct rmi_space_info info;
+            struct rmi_space *vsp = rmi_space_ref(m->space);
+            if (!vsp) {
+                r = RMI_ERR_NOENT;
+                break;
+            }
+            if (!rmi_space_visible(vsp, who)) {
+                rmi_space_unref(vsp);
+                r = RMI_ERR_PERM;
+                break;
+            }
+            rmi_space_unref(vsp);
             r = rmi_info(m->space, &info);
             if (r == RMI_OK) {
                 if (cap < sizeof(info)) r = RMI_ERR_TOOBIG;
@@ -118,6 +129,17 @@ static int handle(struct process *p, struct rmi_msg *m, uint8_t *buf) {
         }
 
         case RMI_OP_SYMBOLS: {
+            struct rmi_space *vsp = rmi_space_ref(m->space);
+            if (!vsp) {
+                r = RMI_ERR_NOENT;
+                break;
+            }
+            if (!rmi_space_visible(vsp, who)) {
+                rmi_space_unref(vsp);
+                r = RMI_ERR_PERM;
+                break;
+            }
+            rmi_space_unref(vsp);
             int total = rmi_symbols(m->space, NULL, 0);
             if (total < 0) {
                 r = total;
@@ -200,7 +222,12 @@ static int handle(struct process *p, struct rmi_msg *m, uint8_t *buf) {
                 r = RMI_ERR_NOENT;
                 break;
             }
-            int64_t id = rmi_future_start(sp, m->name, who, vals, n, NULL, NULL, NULL, 0, p);
+            uint64_t fl = rmi_space_lock(sp);
+            struct rmi_symbol *sym = rmi_sym_find_kind(sp, m->name, RMI_SYM_FUNC);
+            if (!sym) r = RMI_ERR_NOENT;
+            else if (rmi_access_check(sym, who, false) != RMI_OK) r = RMI_ERR_ACCESS;
+            rmi_space_unlock(sp, fl);
+            int64_t id = r == RMI_OK ? rmi_future_start(sp, m->name, who, vals, n, NULL, NULL, NULL, 0, p) : -1;
             rmi_space_unref(sp);
             if (id < 0) r = (int)id;
             else m->aux[0] = (uint64_t)id;
@@ -222,6 +249,10 @@ static int handle(struct process *p, struct rmi_msg *m, uint8_t *buf) {
             break;
         }
 
+        case RMI_OP_FUTURE_CANCEL:
+            r = rmi_future_cancel_id((int64_t)m->aux[0], who);
+            break;
+
         case RMI_OP_EXPORT: {
             struct rmi_space *sp = rmi_space_ref(m->space);
             if (!sp) {
@@ -232,13 +263,13 @@ static int handle(struct process *p, struct rmi_msg *m, uint8_t *buf) {
             int allowed = 0;
             uint64_t fl = rmi_space_lock(sp);
             struct rmi_servant *cur = sp->srv;
-            if (cur && cur->alive && cur->proc == p) allowed = 1;
-            if (sp->owner == who) allowed = 1;
+            int mine = cur && cur->alive && cur->proc == p;
+            int taken = cur && cur->alive && cur->proc != p;
+            int owner = sp->owner == who;
             rmi_space_unlock(sp, fl);
-            if (allowed && !(cur && cur->alive && cur->proc == p)) {
-                struct rmi_servant *bound = rmi_servant_attach(sp, p);
-                if (!bound) allowed = 0;
-            }
+            allowed = owner || mine;
+            if (allowed && !mine && taken) allowed = 0;
+            if (allowed && !mine && !rmi_servant_attach(sp, p)) allowed = 0;
             if (!allowed) {
                 LOG_WARNING("rmi: export '%s' into '%s' denied (kind %d, srv %p, caller %d)", m->name, sp->name,
                             sp->kind, (void *)cur, (int)(who >> 32));
@@ -255,7 +286,7 @@ static int handle(struct process *p, struct rmi_msg *m, uint8_t *buf) {
         }
 
         case RMI_OP_ATTACH: {
-            struct rmi_space *sp = rmi_space_by_name(m->name);
+            struct rmi_space *sp = rmi_space_by_name(m->name, p);
             if (!sp) {
                 r = RMI_ERR_NOENT;
                 break;
@@ -265,24 +296,20 @@ static int handle(struct process *p, struct rmi_msg *m, uint8_t *buf) {
                 r = RMI_ERR_PERM;
                 break;
             }
-            int allowed = (who == RMI_PRINCIPAL_KERNEL) || (who == sp->owner);
-            if (!allowed) {
-                uint64_t fl = rmi_space_lock(sp);
-                struct rmi_servant *cur = sp->srv;
-                allowed = cur && cur->alive && cur->proc == p;
-                rmi_space_unlock(sp, fl);
-            }
-            if (!allowed && p->exe[0] && sp->impl[0] && strcmp(p->exe, sp->impl) == 0)
-                allowed = 1;
-            if (!allowed && p->exe[0] && strcmp(p->exe, RMI_SCRIPT_SERVANT) == 0 && rmi_script_lang(sp->lang))
-                allowed = 1;
+            rmi_space_t h = rmi_space_handle(sp);
+            for (int w = 0; w < 200 && rmi_servant_spawning(sp); w++) scheduler_sleep_ms(10);
+            uint64_t fl = rmi_space_lock(sp);
+            struct rmi_servant *cur = sp->srv;
+            int mine = cur && cur->alive && cur->proc == p;
+            int taken = cur && cur->alive && cur->proc != p;
+            rmi_space_unlock(sp, fl);
+            int allowed = (who == RMI_PRINCIPAL_KERNEL) || (who == sp->owner) || mine;
+            if (!allowed && taken) allowed = 0;
             if (!allowed) {
                 rmi_space_unref(sp);
                 r = RMI_ERR_PERM;
                 break;
             }
-            rmi_space_t h = rmi_space_handle(sp);
-            for (int w = 0; w < 200 && rmi_servant_spawning(sp); w++) scheduler_sleep_ms(10);
             struct rmi_servant *srv = rmi_servant_attach(sp, p);
             rmi_space_unref(sp);
             if (!srv) r = RMI_ERR_ACCESS;
@@ -291,29 +318,28 @@ static int handle(struct process *p, struct rmi_msg *m, uint8_t *buf) {
         }
 
         case RMI_OP_SCRIPT_ATTACH: {
-            struct rmi_space *sp = rmi_space_by_name(m->name);
+            struct rmi_space *sp = rmi_space_by_name(m->name, p);
             if (!sp) {
                 r = RMI_ERR_NOENT;
                 break;
             }
-            if (strcmp(p->exe, RMI_SCRIPT_SERVANT) != 0 || sp->kind == RMI_NAMED || !rmi_script_lang(sp->lang)) {
+            if (sp->kind == RMI_NAMED || !rmi_script_lang(sp->lang)) {
                 rmi_space_unref(sp);
                 r = RMI_ERR_PERM;
                 break;
             }
-            if (!rmi_servant_spawning(sp)) {
-                uint64_t fl = rmi_space_lock(sp);
-                struct rmi_servant *cur = sp->srv;
-                bool taken = cur && cur->alive && cur->attached && cur->proc != p;
-                rmi_space_unlock(sp, fl);
-                if (taken) {
-                    rmi_space_unref(sp);
-                    r = RMI_ERR_ACCESS;
-                    break;
-                }
+            for (int w = 0; w < 200 && rmi_servant_spawning(sp); w++) scheduler_sleep_ms(10);
+            uint64_t fl = rmi_space_lock(sp);
+            struct rmi_servant *cur = sp->srv;
+            bool mine = cur && cur->alive && cur->proc == p;
+            bool taken = cur && cur->alive && cur->attached && cur->proc != p;
+            rmi_space_unlock(sp, fl);
+            if (taken || (!mine && who != RMI_PRINCIPAL_KERNEL && who != sp->owner)) {
+                rmi_space_unref(sp);
+                r = RMI_ERR_ACCESS;
+                break;
             }
             rmi_space_t h = rmi_space_handle(sp);
-            for (int w = 0; w < 200 && rmi_servant_spawning(sp); w++) scheduler_sleep_ms(10);
             r = rmi_script_attach(sp, p);
             if (r == RMI_OK) m->space = h;
             rmi_space_unref(sp);
@@ -332,8 +358,8 @@ static int handle(struct process *p, struct rmi_msg *m, uint8_t *buf) {
                 rmi_space_unref(sp);
                 break;
             }
-            rmi_space_unref(sp);
             rmi_servant_detach(srv);
+            rmi_space_unref(sp);
             break;
         }
 
@@ -358,8 +384,8 @@ static int handle(struct process *p, struct rmi_msg *m, uint8_t *buf) {
                 rmi_space_unref(sp);
                 break;
             }
-            rmi_space_unref(sp);
             r = rmi_servant_reply(srv, (uint32_t)m->aux[1], (int)m->aux[0], buf, len);
+            rmi_space_unref(sp);
             break;
         }
 
@@ -377,7 +403,7 @@ static int handle(struct process *p, struct rmi_msg *m, uint8_t *buf) {
             uint64_t f = spin_lock_irqsave(&rmi_lock);
             uint64_t g = rmi_space_lock(sp);
             struct rmi_symbol *ev = rmi_sym_find_kind(sp, m->name, RMI_SYM_EVENT);
-            if (!ev && sp->kind == RMI_GLOBAL)
+            if (!ev && rmi_may_add(sp, who))
                 ev = rmi_sym_add(sp, m->name, RMI_SYM_EVENT, RMI_NIL, rmi_access_default_for(sp), who);
             int id = ev ? rmi_event_subscribe(sp, ev, who, NULL, NULL, NULL, 0, p) : RMI_ERR_NOENT;
             rmi_space_unlock(sp, g);
@@ -415,13 +441,25 @@ static int handle(struct process *p, struct rmi_msg *m, uint8_t *buf) {
             break;
         }
 
-        case RMI_OP_DESCRIBE:
+        case RMI_OP_DESCRIBE: {
+            struct rmi_space *vsp = rmi_space_ref(m->space);
+            if (!vsp) {
+                r = RMI_ERR_NOENT;
+                break;
+            }
+            if (!rmi_space_visible(vsp, who)) {
+                rmi_space_unref(vsp);
+                r = RMI_ERR_PERM;
+                break;
+            }
+            rmi_space_unref(vsp);
             r = rmi_describe(m->space, (char *)buf, cap);
             if (r >= 0) {
                 m->buf_len = (uint32_t)r + 1;
                 r = RMI_OK;
             }
             break;
+        }
 
         case RMI_OP_PARSE: {
             if (!len) {
@@ -446,8 +484,9 @@ static int handle(struct process *p, struct rmi_msg *m, uint8_t *buf) {
         }
 
         case RMI_OP_CHECK: {
-            const char *err = len ? rmi_check((const char *)buf) : "no text";
-            m->buf_len = put_text(buf, cap, err ? err : "");
+            char err[160];
+            rmi_check_text(len ? (const char *)buf : NULL, err, sizeof(err));
+            m->buf_len = put_text(buf, cap, err);
             break;
         }
 
@@ -496,7 +535,7 @@ static int handle(struct process *p, struct rmi_msg *m, uint8_t *buf) {
             uint64_t addr = m->aux[0];
             uint64_t len = m->aux[1];
             if (!addr || addr >= USER_LIMIT || !len || (addr & (PAGE_SIZE - 1)) || (len & (PAGE_SIZE - 1)) ||
-                addr + len > USER_LIMIT) {
+                len > USER_LIMIT - addr) {
                 r = RMI_ERR_INVAL;
                 break;
             }
@@ -506,6 +545,7 @@ static int handle(struct process *p, struct rmi_msg *m, uint8_t *buf) {
         }
 
         case RMI_OP_EXIT:
+            kfree(buf);
             proc_exit_group((int)(m->aux[0] & 0xFF));
             break;
 
@@ -525,26 +565,46 @@ static int handle(struct process *p, struct rmi_msg *m, uint8_t *buf) {
     return r;
 }
 
+static bool op_returns_data(uint32_t op) {
+    switch (op) {
+        case RMI_OP_INFO:
+        case RMI_OP_LIST:
+        case RMI_OP_INFO_SPACE:
+        case RMI_OP_SYMBOLS:
+        case RMI_OP_GET:
+        case RMI_OP_CALL:
+        case RMI_OP_FUTURE_WAIT:
+        case RMI_OP_RECV:
+        case RMI_OP_POLL_EVENT:
+        case RMI_OP_DESCRIBE:
+        case RMI_OP_CHECK:
+            return true;
+        default:
+            return false;
+    }
+}
+
 long rmi_doorbell(struct registers *r) {
     struct process *p = proc_current();
-    if (!p) return -LX_EPERM;
+    if (!p || p->abi != PROC_ABI_RMI) return RMI_ERR_PERM;
 
     struct rmi_msg m;
-    if (copy_from_user(&m, r->rdi, sizeof(m))) return -LX_EFAULT;
-    if (m.ver != RMI_MSG_VERSION) return -LX_EINVAL;
-    if (m.op >= RMI_OP__MAX) return -LX_ENOSYS;
-    if (m.buf_len > RMI_MSG_BUF_MAX) return -LX_E2BIG;
+    if (copy_from_user(&m, r->rdi, sizeof(m))) return RMI_ERR_INVAL;
+    if (m.ver != RMI_MSG_VERSION) return RMI_ERR_INVAL;
+    if (m.op >= RMI_OP__MAX) return RMI_ERR_NOSYS;
+    if (m.buf_len > RMI_MSG_BUF_MAX) return RMI_ERR_TOOBIG;
     m.name[sizeof(m.name) - 1] = '\0';
     m.path[sizeof(m.path) - 1] = '\0';
 
     uint32_t cap = m.buf_cap < RMI_MSG_BUF_MAX ? m.buf_cap : RMI_MSG_BUF_MAX;
     uint32_t len = m.buf_len < cap ? m.buf_len : cap;
-    uint8_t *buf = kmalloc((size_t)cap + 1);
-    if (!buf) return -LX_ENOMEM;
+    uint32_t need = op_returns_data(m.op) ? cap : len;
+    uint8_t *buf = kmalloc((size_t)need + 1);
+    if (!buf) return RMI_ERR_NOMEM;
     buf[len] = '\0';
     if (len && (!m.buf || copy_from_user(buf, m.buf, len))) {
         kfree(buf);
-        return -LX_EFAULT;
+        return RMI_ERR_INVAL;
     }
 
     m.status = handle(p, &m, buf);
@@ -552,9 +612,9 @@ long rmi_doorbell(struct registers *r) {
     if (m.buf_len > cap) m.buf_len = cap;
     if (m.buf && m.buf_len && copy_to_user(m.buf, buf, m.buf_len)) {
         kfree(buf);
-        return -LX_EFAULT;
+        return RMI_ERR_INVAL;
     }
     kfree(buf);
-    if (copy_to_user(r->rdi, &m, sizeof(m))) return -LX_EFAULT;
+    if (copy_to_user(r->rdi, &m, sizeof(m))) return RMI_ERR_INVAL;
     return m.status;
 }

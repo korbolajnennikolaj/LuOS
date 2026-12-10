@@ -310,7 +310,10 @@ static int selftest(void) {
         "ok(rmi.export(g, 'double', function(x) return x * 2 end, 'x:int -> int'), 'export')\n"
         "assert(g:call('double', 21) == 42, 'lua call')\n"
         "print('  lua double(21)    = ' .. g:call('double', 21))\n"
-        "local f = ok(rmi.call_async(k, 'version', {}, function(status, v) end), 'async')\n"
+        "local f = ok(rmi.call_async(k, 'version', {}, function(status, v)\n"
+        "  local kk = rmi.import(rmi.NAMED, 'kernel')\n"
+        "  if kk then kk:call('version') end\n"
+        "end), 'async')\n"
         "local st, v = rmi.wait(f, 2000)\n"
         "assert(st == 0, 'async wait status ' .. tostring(st))\n"
         "assert(type(v) == 'string', 'async wait value')\n"
@@ -356,11 +359,12 @@ int shell_rmi_command(const char *cmd) {
     }
     if ((strcmp(op, "exec") == 0 || strcmp(op, "run") == 0) && argc >= 3) {
         struct process *p = NULL;
-        int pid = proc_spawn_abi(av[2], argc - 2, (const char *const *)(av + 2), 0, NULL, PROC_ABI_RMI, &p);
-        if (pid < 0) {
-            printf("  rmi exec '%s' failed: %d\n", av[2], pid);
+        int r = proc_spawn_abi(av[2], argc - 2, (const char *const *)(av + 2), 0, NULL, PROC_ABI_RMI, &p);
+        if (r < 0) {
+            printf("  rmi exec '%s' failed: %d\n", av[2], r);
             return 1;
         }
+        int pid = p->pid;
         int status = 0;
         proc_wait(p, &status);
         proc_put(p);
@@ -385,8 +389,9 @@ int shell_rmi_command(const char *cmd) {
         int r = rmi_read_file(av[2], &text, &len);
         if (r != RMI_OK) printf("  cannot read '%s': %s\n", av[2], rmi_strerror(r));
         else {
-            const char *problem = rmi_check(text);
-            printf("  %s: %s\n", av[2], problem ? problem : "ok");
+            char problem[160];
+            rmi_check_text(text, problem, sizeof(problem));
+            printf("  %s: %s\n", av[2], problem[0] ? problem : "ok");
             kfree(text);
         }
         return 1;
@@ -412,9 +417,9 @@ int shell_rmi_command(const char *cmd) {
                    (unsigned long long)info.owner);
             print_symbols(h);
         } else if (strcmp(op, "describe") == 0) {
-            char *buf = kmalloc(8192);
+            char *buf = kmalloc(RMI_MSG_BUF_MAX);
             if (!buf) return 1;
-            int n = rmi_describe(h, buf, 8192);
+            int n = rmi_describe(h, buf, RMI_MSG_BUF_MAX);
             if (n < 0) printf("  describe failed: %s\n", rmi_strerror(n));
             else printf("%s", buf);
             kfree(buf);

@@ -48,7 +48,8 @@ void gc_collect(void) {
     /* Conservatively scan the stack between the current SP and the top
      * recorded when the runtime was started (mp_stack_top_ptr). */
     void *dummy;
-    gc_collect_root((void **)&dummy, ((mp_uint_t)mp_stack_top_ptr - (mp_uint_t)&dummy) / sizeof(mp_uint_t));
+    if ((char *)mp_stack_top_ptr > (char *)&dummy)
+        gc_collect_root((void **)&dummy, ((mp_uint_t)mp_stack_top_ptr - (mp_uint_t)&dummy) / sizeof(mp_uint_t));
     gc_collect_end();
 }
 
@@ -71,8 +72,13 @@ mp_lexer_t *mp_lexer_new_from_file(qstr filename) {
 /* ---------------------------------------------------------------- */
 
 static void mp_luos_bind_stack(void *here) {
-    mp_stack_top_ptr = (char *)here;
-    mp_stack_set_top(here);
+    /* A nested entry (a callback into the running interpreter) leaves the
+     * top where it is: the collection still has to see the frames of the
+     * outer entry, and the top stays valid when the nested entry has
+     * returned.  A new runtime starts with a cleared state, so the top is
+     * written back on every entry. */
+    if (!mp_stack_top_ptr || (char *)here > mp_stack_top_ptr) mp_stack_top_ptr = (char *)here;
+    mp_stack_set_top(mp_stack_top_ptr);
     mp_stack_set_limit(MP_LUOS_STACK_LIMIT);
 }
 
@@ -103,6 +109,7 @@ int mp_luos_init(void) {
 void mp_luos_deinit(void) {
     char *heap = mp_heap;
     if (!heap) return;
+    script_py_reset();
     mp_heap = NULL;
     mp_deinit();
     free(heap);

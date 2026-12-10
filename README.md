@@ -15,7 +15,7 @@ A hobby x86-64 kernel built from scratch, booted via [Limine](https://limine-boo
 | GPU | GPU stack on the linuxkpi subsystem, which runs GPU drivers through Mesa and the Linux DRM code; kernel-space GL/Vulkan batches, KMS multi-monitor management with resolution / refresh-rate / brightness controls and built-in kernel-space cube demos. External cards are not initialized by default — `gpu-init PATH` starts them |
 | Filesystems | FAT12/16/32 and exFAT (read/write, `mkfs`), ramfs, ext2/ext3 (read/write, `mkfs`), ext4, NTFS, ISO9660 with Rock Ridge and Joliet, tar/cpio initrd (read-only), per-volume locking for parallel I/O and a shared sector cache — see [Filesystems](#filesystems) |
 | Userspace | RMI servants in ring 3: static ELF images with the RMI ABI, processes and threads, demand-paged and shared mmap, memfd, futex, TLS, AVX state, pipes, files on every mounted volume and in the built-in filesystem. Arbitrary Linux programs are **not** executed: the Linux system call ABI is reserved for the Mesa host and the GPU stack — see [userspace/tests](userspace/tests) |
-| Scripting | Lua and MicroPython in ring 3 — both interpreters are linked into the kernel image as the `/rmi-script-servant` ELF and started from memory, so they work with or without a mounted filesystem; `.lua` and `.py` scripts can be run directly from disk or a USB drive; full `gl` (OpenGL) and `vk` (Vulkan) libraries with constants, immediate mode, matrices, shaders, textures and buffers, writing graphics scripts on Mesa (llvmpipe CPU rendering works out of the box) |
+| Scripting | Lua and MicroPython in ring 3 — both interpreters are linked into the kernel image as the `/rmi-script-servant` ELF and started from memory, so they work with or without a mounted filesystem; `.lua` and `.py` scripts can be run directly from disk or a USB drive; the kernel Mesa batch layer with constants, immediate mode, matrices, shaders, textures and buffers; the ring-3 `gl`/`vk` script bindings are not part of 0.11.15 |
 | Scheduler | Preemptive SMP scheduler: per-core run queues, 16-level multi-level feedback queue (dynamic priority, level-dependent quantum), aging against starvation, wake-up placement, work stealing and load balancing, per-task FPU/SSE state, stack overflow canary |
 | Services | Service manager with priorities, dependencies, health checks and restarts (root fs, keyboard updater, mouse updater, USB hotplug, audio, shell) |
 | Logging | Kernel logger with a 256 KiB ring buffer, `[timestamp] [level] [caller] message` format, per-output levels for buffer/UART (COM1)/screen, interrupt-driven COM1 output through a 128 KiB TX queue (IRQ4, synchronous fallback), `dmesg` and `log-dump` to a `.txt` file, last messages shown on the panic screen |
@@ -149,13 +149,10 @@ Driver probes never freeze the shell: `gpu-init`, `gpu-reinit`, `gpu-bind`, `gpu
 
 ### Scripting the GPU
 
-Both interpreters expose the same graphics library on top of the kernel Mesa batches — `gl` (classic
-OpenGL: immediate mode with `begin`/`vertex`/`color`, fixed-function matrices and lighting, shaders,
-textures, VBOs) and `vk` (Vulkan instance/device/queue setup with property queries). Every GL/VK
-constant is reachable by name (`gl.TRIANGLES`, `vk.QUEUE_GRAPHICS_BIT`, or `gl.const("GL_BLEND")`
-for the full 5000+ enum table). Frames render into an off-screen FBO, come back with
-`gl.readPixels`, and can be shown on screen with `gl.present` — on the CPU renderer (llvmpipe)
-without any GPU stack running.
+The kernel exposes the Mesa batch layer through the `gpu` space (`client_open`, `call_gl`,
+`call_vk`, batches and readback). The ring-3 script runtime of 0.11.15 does not expose the `gl` and
+`vk` script libraries: the bindings and the `gfx_test` scripts are not available in this release.
+The example below documents the API the kernel side provides and the bindings that are planned.
 
 ```lua
 gl.start()
@@ -172,9 +169,7 @@ gl.present()
 gl.close()
 ```
 
-The same calls exist in MicroPython (`import gl`, `gl.start()` ...). Self-tests exercising CPU Mesa
-rendering ship in the built-in filesystem: `run /gfx_test.lua`, `run /gfx_vk_test.lua`,
-`run /gfx_test.py`, `run /gfx_vk_test.py`.
+The same calls are planned for MicroPython (`import gl`, `gl.start()` ...).
 
 ```
 gpu-init PATH              # start the GPU stack (PATH = firmware dir or .zip)
@@ -207,12 +202,10 @@ src/
 ├── components/   # ACPI, PCI, memory management, interrupts, logger, panic
 ├── drivers/      # Storage, USB, Audio, Video, Input, Timer, Serial drivers
 ├── fs/           # FAT12/16/32, exFAT, ext4, NTFS, ISO9660, ramfs, tar/cpio archive implementations
-├── kernel/       # core kernel, console, games
-│   ├── programs/ # service manager and system services
-│   ├── scheduler/# task scheduler
-│   └── smp/      # multiprocessing
-└── lua/          # embedded Lua interpreter + LuOS bindings
-micropython/      # embedded MicroPython (bare-metal port)
+└── kernel/       # core kernel, console, games
+    ├── programs/ # service manager and system services
+    ├── scheduler/# task scheduler
+    └── smp/      # multiprocessing
 lib/              # freestanding libc replacement (stdio, string, math, etc.)
 include/          # freestanding headers (stdint, stddef, etc.)
 userspace/        # test programs and the built-in filesystem builder (sysroot)
@@ -227,7 +220,7 @@ scripts/          # linker script and build helpers
 | Core kernel idea | Implement the main userspace with an RMI connector |
 | OHCI hardware testing | Buy a real OHCI device and test the driver against real hardware, not just emulation |
 
-## RMI — Runtime Machine Interface (0.11.14)
+## RMI — Runtime Machine Interface (0.11.15)
 
 `src/components/RMI` holds RMI, LuOS' bridge between executables of different kinds — Lua and MicroPython
 scripts, C/C++ and Rust servants running in ring 3, and the kernel itself — and the only way user programs
@@ -247,7 +240,7 @@ read/write).
   script path, and every interpreter call — including the `lua`, `python` and `run` commands of the
   shell — is an RMI request answered by that process.
 
-Named spaces in 0.11.14: `kernel`, `memory`, `power`, `time`, `console`, `display`, `fs`, `storage`, `pci`,
+Named spaces in 0.11.15: `kernel`, `memory`, `power`, `time`, `console`, `display`, `fs`, `storage`, `pci`,
 `usb`, `audio`, `gpu`, `keyboard`, `mouse`, `process`, `logger`, `scheduler`, `service`. Every space is
 read-only by default; functions that change state carry `public_rw`, and raw kernel-only operations stay
 `private`. File descriptors, process handles and audio routes are owned by the calling process and checked
@@ -263,8 +256,9 @@ Every language consumes `.rmi` through its root library: `userspace/script/lua/l
 `userspace/script/micropython/modrmi.c` (MicroPython), `userspace/rmi/libc` (C/C++, ring 3, a freestanding libc
 with `math`, `ctype`, `stdio`, `stdlib`, `string`, `time` and `unistd`) and `userspace/rmi/rust` (Rust,
 `no_std` + `alloc` with `console`, `fs`, `io`, `process`, `time`, `input`, `gpu`, `audio`, `usb`, `storage`,
-`pci`, `logger`, `scheduler` and `service` modules). Shared memory buffers, asynchronous calls and event
-subscriptions are part of every binding.
+`pci`, `logger`, `scheduler` and `service` modules). Event subscriptions are part of every binding;
+shared memory buffers and asynchronous calls are available in Lua and in the C library, while the
+MicroPython module has the typed space modules but not the generic `buffer`/`call_async` API.
 
 ### Script libraries for the kernel spaces
 
@@ -275,7 +269,7 @@ global `rmi` table) and in MicroPython (`import rmi`). The modules are generated
 `rmi.bytes(...)` in Lua and `bytes` in MicroPython). Variables of a space are zero-argument functions
 (`rmi.mouse.x()`), a function without a result returns `true` / `True`, and an RMI error is
 `nil, "message (code)"` in Lua and a `RuntimeError` in MicroPython. The C column names the symbol to pass to
-`rmi_call(rmi_attach("<space>"), "<symbol>", ...)`; "—" means that library has no typed helper for the space
+`rmi_call(rmi_import(RMI_NAMED, "<space>"), "<symbol>", ...)`; "—" means that library has no typed helper for the space
 (the generic call is always available). Events of a space (`power` `shutdown`, `keyboard` `key`, `usb`
 `device_added`, ...) are subscribed with the generic `rmi.subscribe(space, "event", fn)`.
 
@@ -300,6 +294,9 @@ global `rmi` table) and in MicroPython (`import rmi`). The modules are generated
 | service | `service::{count, list, state, start, stop, restart}` | the same names | `count()`, `list()`, `state(name)`, `start(name)`, `stop(name)`, `restart(name)` |
 | kernel | — | `version`, `cpu_vendor`, `time`, `print`, `log`, `sleep`, `yield` | `version()`, `uptime_ms()`, `cpu_vendor()`, `time()`, `print(...)`, `log(...)`, `sleep(ms)`, `yield()`, `name()` |
 | any space | root library (`call`) | `rmi_call` | `rmi.call(space, "symbol", args...)` |
+
+`storage.read`, `storage.write`, `power.shutdown` and `power.reboot` are private to the kernel: the
+typed modules and the Rust crate name them, but a ring-3 caller receives `access denied`.
 
 A short smoke script for these modules ships with the `tests` initfs profile (`userspace/gfx/`):
 `run /rmi_smoke.lua` and `run /rmi_smoke.py`. It only reads state (own process, process list, uptime, working

@@ -11,7 +11,7 @@
 extern "C" {
 #endif
 
-#define RMI_VERSION_STRING "RMI 1.0 (LuOS 0.11.14)"
+#define RMI_VERSION_STRING "RMI 1.0 (LuOS 0.11.15)"
 #define RMI_PROTO_VERSION 1u
 
 #define RMI_NAME_MAX 64
@@ -174,6 +174,8 @@ int rmi_export(rmi_space_t sp, const char *fn, rmi_fn_t impl, void *ctx, const c
 int64_t rmi_call_async(rmi_space_t sp, const char *fn, const rmi_value_t *args, int nargs, rmi_event_fn_t done,
                        void *ctx);
 int rmi_future_wait(int64_t future, uint32_t timeout_ms);
+int rmi_future_wait_ret(int64_t future, uint32_t timeout_ms, rmi_value_t *ret, int nret_cap, int *nret);
+int rmi_future_cancel(int64_t future);
 
 int rmi_subscribe(rmi_space_t sp, const char *event, rmi_event_fn_t cb, void *ctx);
 int rmi_unsubscribe(rmi_space_t sp, const char *event, int sub_id);
@@ -184,6 +186,7 @@ int rmi_describe(rmi_space_t sp, char *buf, size_t cap);
 rmi_space_t rmi_parse(const char *name, const char *text, const char *base_dir);
 rmi_space_t rmi_parse_depth(const char *name, const char *text, const char *base_dir, int depth);
 const char *rmi_check(const char *text);
+void rmi_arena_reset(void);
 
 rmi_space_t rmi_attach(const char *name);
 int rmi_serve(rmi_space_t sp, uint32_t timeout_ms);

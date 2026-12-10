@@ -196,7 +196,7 @@ RMI_LIBC = userspace/rmi/libc/librmi.a
 RMI_HELLO = examples/rmi/rootfs/hello
 RMI_SERVANT = examples/rmi/rootfs/rmi-script-servant
 
-$(RMI_LIBC):
+$(RMI_LIBC): FORCE
 	@$(MAKE) -C userspace/rmi/libc
 
 $(RMI_HELLO): userspace/rmi/examples/hello.c $(RMI_LIBC)
@@ -209,7 +209,7 @@ $(RMI_HELLO): userspace/rmi/examples/hello.c $(RMI_LIBC)
 $(RMI_SERVANT): $(SCRIPT_RUNTIME)
 	@cp $< $@
 
-$(SCRIPT_RUNTIME):
+$(SCRIPT_RUNTIME): FORCE
 	@$(MAKE) -C $(SCRIPT_DIR)
 
 $(INITFS_DEFAULT): userspace/sysroot/mkinitfs.py userspace/sysroot/vbios.py userspace/sysroot/firmware.list userspace/mesa/mesa_host.c $(VBIOS_FILES) $(RMI_HELLO) $(RMI_SERVANT)

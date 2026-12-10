@@ -4,6 +4,7 @@
 #include "components/RMI/rmi_spaces.h"
 #include "components/Memory/heap.h"
 #include "components/logger.h"
+#include "kernel/scheduler/spinlock.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -41,6 +42,7 @@ static const char *arg_str(const rmi_value_t *a, int n, int i, const char *def) 
 }
 
 static struct dump_ctx *g_dump;
+static spinlock_t dump_lock = SPINLOCK_INIT;
 
 static void dump_append(const char *message, size_t length) {
     if (!g_dump || !message || !length) return;
@@ -80,9 +82,11 @@ static int lfn_dump(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, in
     if (!buf) return RMI_ERR_NOMEM;
     buf[0] = '\0';
     struct dump_ctx dc = { buf, 60000, 0 };
+    uint64_t f = spin_lock_irqsave(&dump_lock);
     g_dump = &dc;
     logger_dump_last_to_text(count, dump_append);
     g_dump = NULL;
+    spin_unlock_irqrestore(&dump_lock, f);
     int r = ret_str(ret, cap, buf);
     kfree(buf);
     return r;

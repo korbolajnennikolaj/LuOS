@@ -73,6 +73,7 @@ struct task {
     struct task *sleep_next;
 
     void *proc;
+    void *rmi_caller;
     uint64_t cr3;
     uint64_t fs_base;
     uint64_t gs_base;

@@ -73,7 +73,8 @@ int main(int argc, char **argv) {
     char *dave_args[] = {"child", "dave", "5", "0", NULL};
     char *alice_env[] = {"DEMO=spawn_env", "LANG=rmi", NULL};
     const char *me = argc > 0 && argv[0] && argv[0][0] ? argv[0] : "/mp_demo";
-    int alice, bob, carol, dave, status, polls, r, i, n;
+    int alice, bob, carol, dave, polls, r, i, n;
+    int status = 0;
 
     if (argc >= 2 && strcmp(argv[1], "child") == 0) return child(argc, argv);
 
@@ -177,13 +178,13 @@ int main(int argc, char **argv) {
         int erin, n = 0;
 
         /* the same executable, named relative to the root directory */
-        if (me[0] != '/' && getcwd(here, sizeof(here)) && here[0] == '/' && here[1]) {
-            strcpy(rel, here + 1);
-            n = strlen(rel);
-            rel[n++] = '/';
-        }
-        strcpy(rel + n, base);
-        if (chdir("/") != 0) {
+        if (me[0] != '/' && getcwd(here, sizeof(here)) && here[0] == '/' && here[1])
+            n = snprintf(rel, sizeof(rel), "%s/%s", here + 1, base);
+        else
+            n = snprintf(rel, sizeof(rel), "%s", base);
+        if (n < 0 || (size_t)n >= sizeof(rel)) {
+            printf("[chdir]    \"%s\" does not fit into %u bytes\n", base, (unsigned)sizeof(rel));
+        } else if (chdir("/") != 0) {
             printf("[chdir]    chdir(\"/\"): error (errno %d)\n", errno);
         } else {
             erin = rmi_process_spawn(rel, erin_args);

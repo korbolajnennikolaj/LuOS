@@ -52,6 +52,7 @@ enum rmi_op {
     RMI_OP_YIELD = 33,
     RMI_OP_SCRIPT_ATTACH = 34,
     RMI_OP_SCRIPT_SERVE = 35,
+    RMI_OP_FUTURE_CANCEL = 36,
     RMI_OP__MAX
 };
 

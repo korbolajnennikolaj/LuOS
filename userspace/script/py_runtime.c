@@ -37,7 +37,10 @@ static int run_once(const char *code) {
     int owned = !py_session;
     if (owned && mp_luos_init() != 0) return -1;
     int r = mp_luos_exec_str(code);
-    if (owned) mp_luos_deinit();
+    if (owned) {
+        script_export_clear_all();
+        mp_luos_deinit();
+    }
     return r;
 }
 

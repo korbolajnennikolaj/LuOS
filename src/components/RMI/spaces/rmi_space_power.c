@@ -34,10 +34,10 @@ static int pfn_shutdown(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret
     reason.type = RMI_STR;
     reason.u.s = reason_arg(a, n, "rmi");
     rmi_space_t sp = self();
-    if (sp) rmi_publish(sp, "shutdown", &reason, 1);
+    if (sp) rmi_publish_kernel(sp, "shutdown", &reason, 1);
     LOG_INFO("rmi: power.shutdown (%s)", reason.u.s);
     if (!acpi_shutdown()) return RMI_ERR_IO;
-    return RMI_ERR_IO;
+    return RMI_OK;
 }
 
 static int pfn_reboot(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, int cap) {
@@ -49,10 +49,10 @@ static int pfn_reboot(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, 
     reason.type = RMI_STR;
     reason.u.s = reason_arg(a, n, "rmi");
     rmi_space_t sp = self();
-    if (sp) rmi_publish(sp, "reboot", &reason, 1);
+    if (sp) rmi_publish_kernel(sp, "reboot", &reason, 1);
     LOG_INFO("rmi: power.reboot (%s)", reason.u.s);
     acpi_reboot();
-    return RMI_ERR_IO;
+    return RMI_OK;
 }
 
 static int pget_can_shutdown(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, int cap) {
@@ -85,8 +85,8 @@ static const struct rmi_sym_def power_syms[] = {
     RMI_VAR_GETTER("s5_slp_typ", RMI_INT, RMI_ACCESS_PRIVATE, pget_s5, NULL),
     RMI_EVENT_DEF("shutdown", "(reason:str)"),
     RMI_EVENT_DEF("reboot", "(reason:str)"),
-    RMI_FUNC_DEF("shutdown", RMI_ACCESS_PUBLIC_RW, pfn_shutdown, NULL, "(reason:str)"),
-    RMI_FUNC_DEF("reboot", RMI_ACCESS_PUBLIC_RW, pfn_reboot, NULL, "(reason:str)"),
+    RMI_FUNC_DEF("shutdown", RMI_ACCESS_PRIVATE, pfn_shutdown, NULL, "(reason:str)"),
+    RMI_FUNC_DEF("reboot", RMI_ACCESS_PRIVATE, pfn_reboot, NULL, "(reason:str)"),
     RMI_SYM_LAST,
 };
 

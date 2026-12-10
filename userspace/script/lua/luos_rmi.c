@@ -595,12 +595,17 @@ static int buffer_read(lua_State *L) {
     char *tmp = (char *)malloc((size_t)(n ? n : 1));
     if (!tmp) return fail(L, RMI_ERR_NOMEM);
     /* shm_rw() reports the number of bytes moved, negative on error */
-    int r = shm_rw(ud->fd, tmp, (uint32_t)n, (uint64_t)off, 0);
-    if (r < 0) {
-        free(tmp);
-        return fail(L, r);
+    lua_Integer done = 0;
+    while (done < n) {
+        int r = shm_rw(ud->fd, tmp + done, (uint32_t)(n - done), (uint64_t)(off + done), 0);
+        if (r < 0) {
+            free(tmp);
+            return fail(L, r);
+        }
+        if (r == 0) break;
+        done += r;
     }
-    lua_pushlstring(L, tmp, (size_t)r);
+    lua_pushlstring(L, tmp, (size_t)done);
     free(tmp);
     return 1;
 }
@@ -753,6 +758,8 @@ static int l_export(lua_State *L) {
     const char *sig = luaL_optstring(L, sidx, NULL);
     lua_pushvalue(L, fidx);
     int ref = luaL_ref(L, LUA_REGISTRYINDEX);
+    int old = script_export_find(h, fn);
+    if (old > 0) luaL_unref(L, LUA_REGISTRYINDEX, old);
     int r = script_export_add(h, fn, ref);
     if (r == RMI_OK) {
         struct rmi_msg m;
@@ -779,7 +786,7 @@ static int l_export(lua_State *L) {
 
 /* Pending async completions: the kernel owns the future, this process
  * owns the Lua callback.  script_pump() waits on them with no timeout. */
-#define MAX_FUTURES 32
+#define MAX_FUTURES 64
 struct lua_future {
     int64_t id;
     int ref;
@@ -787,14 +794,15 @@ struct lua_future {
 static struct lua_future futures[MAX_FUTURES];
 static uint8_t rmi_io_buf[RMI_MSG_BUF_MAX];
 
-static void future_add(int64_t id, int ref) {
+static int future_add(int64_t id, int ref) {
     for (int i = 0; i < MAX_FUTURES; i++) {
         if (!futures[i].ref && futures[i].id == 0) {
             futures[i].id = id;
             futures[i].ref = ref;
-            return;
+            return RMI_OK;
         }
     }
+    return RMI_ERR_NOSPACE;
 }
 
 static void deliver_future(int64_t id, int status, const rmi_value_t *rets, int nret);
@@ -877,7 +885,11 @@ static int l_call_async(lua_State *L) {
         if (ref > 0) luaL_unref(L, LUA_REGISTRYINDEX, ref);
         return fail(L, (int)id);
     }
-    if (ref > 0) future_add(id, ref);
+    if (ref > 0 && future_add(id, ref) != RMI_OK) {
+        rmi_future_cancel(id);
+        luaL_unref(L, LUA_REGISTRYINDEX, ref);
+        return fail(L, RMI_ERR_NOSPACE);
+    }
     lua_pushinteger(L, (lua_Integer)id);
     return 1;
 }
@@ -905,10 +917,10 @@ static int l_wait(lua_State *L) {
     int nret = 0;
     memset(ret, 0, sizeof(ret));
     int r = future_wait(id, timeout, ret, RMI_MAX_RET, &nret);
-    /* the completion callback of this future has happened on return */
-    deliver_future(id, r, ret, nret);
     lua_pushinteger(L, r);
     for (int i = 0; i < nret; i++) push_value(L, &ret[i]);
+    /* the completion callback of this future has happened on return */
+    if (r != RMI_ERR_TIMEOUT) deliver_future(id, r, ret, nret);
     free_values(ret, nret);
     pump(L);
     return 1 + nret;
@@ -929,6 +941,8 @@ struct lua_sub {
     int used;
     int id;
     int ref;
+    rmi_space_t sp;
+    char event[RMI_NAME_MAX];
 };
 static struct lua_sub subs[MAX_SUBS];
 
@@ -958,6 +972,8 @@ static int l_subscribe(lua_State *L) {
     s->used = 1;
     s->id = 0;
     s->ref = ref;
+    s->sp = h;
+    snprintf(s->event, sizeof(s->event), "%s", event);
     int id = rmi_subscribe(h, event, on_event, s);
     if (id < 0) {
         luaL_unref(L, LUA_REGISTRYINDEX, ref);
@@ -977,7 +993,9 @@ static int l_unsubscribe(lua_State *L) {
     if (r != RMI_OK) return fail(L, r);
     for (int i = 0; i < MAX_SUBS; i++) {
         if (!subs[i].used) continue;
+        if (subs[i].sp != h) continue;
         if (id > 0 && subs[i].id != id) continue;
+        if (event && *event && strcmp(subs[i].event, event) != 0) continue;
         luaL_unref(L, LUA_REGISTRYINDEX, subs[i].ref);
         subs[i].used = 0;
         subs[i].id = 0;
@@ -1194,7 +1212,10 @@ static void string_to_bytes(lua_State *L) {
 
 /* Opens the file at stack index 1 with `flags`; the descriptor is left on the
  * top of the stack. Returns the number of pushed values. */
+#define FS_CHUNK 60000
+
 static int rmi_fs_open(lua_State *L, int flags) {
+    lua_pushvalue(L, 1);
     lua_pushinteger(L, flags);
     lua_pushinteger(L, 0644);
     return space_call(L, "fs", "open", 3);
@@ -1227,12 +1248,14 @@ static int l_fs_read_file(lua_State *L) {
     int pending = 0;        /* chunks waiting above it */
     for (;;) {
         lua_pushinteger(L, fd);
-        lua_pushinteger(L, 65536);
+        lua_pushinteger(L, FS_CHUNK);
         n = space_call(L, "fs", "read", 2);
         if (call_failed(L, n)) {
             rmi_fs_close(L, (int)fd);
             return 2;
         }
+        lua_remove(L, -n - 1);
+        lua_remove(L, -n - 1);
         size_t len = 0;
         const char *p = n > 0 ? raw_bytes(L, -1, &len) : NULL;
         if (!p || len == 0) {
@@ -1272,7 +1295,7 @@ static int l_fs_write_file(lua_State *L) {
     lua_settop(L, 2);
     size_t off = 0;
     while (off < len) {
-        size_t chunk = len - off > 65536 ? 65536 : len - off;
+        size_t chunk = len - off > FS_CHUNK ? FS_CHUNK : len - off;
         lua_pushinteger(L, fd);
         lua_pushlstring(L, data + off, chunk);
         string_to_bytes(L);
@@ -1282,7 +1305,7 @@ static int l_fs_write_file(lua_State *L) {
             return 2;
         }
         lua_Integer wrote = n > 0 ? lua_tointeger(L, -1) : 0;
-        lua_pop(L, n);
+        lua_pop(L, n + 2);
         if (wrote <= 0) break;
         off += (size_t)wrote;
     }
@@ -1506,6 +1529,12 @@ void luos_rmi_release_state(lua_State *L) {
  * keeps its subscriptions, but the records here no longer point into the
  * closed interpreter, so a late event is ignored. */
 void luos_rmi_reset(void) {
+    for (int i = 0; i < MAX_SUBS; i++) {
+        if (subs[i].used && subs[i].id > 0) rmi_unsubscribe(subs[i].sp, subs[i].event, subs[i].id);
+    }
+    for (int i = 0; i < MAX_FUTURES; i++) {
+        if (futures[i].ref && futures[i].id > 0) rmi_future_cancel(futures[i].id);
+    }
     memset(subs, 0, sizeof(subs));
     memset(futures, 0, sizeof(futures));
 }

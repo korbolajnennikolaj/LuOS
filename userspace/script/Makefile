@@ -36,10 +36,14 @@ MPY_OBJ := micropython/build/firmware.o
 
 all: rmi-script-servant
 
-$(RMI_LIB):
+$(RMI_LIB): FORCE
 	@$(MAKE) -C $(TOP)/userspace/rmi/libc
 
-$(MPY_OBJ):
+# The port builds with the dependency files of its own make: it has to be
+# asked for every time, or a change to its sources or to mpconfigport.h
+# would keep the old firmware.o in the runtime.
+.PHONY: mpy-firmware
+mpy-firmware:
 	@$(MAKE) -C micropython
 
 build:
@@ -59,11 +63,13 @@ build/lua/%.o: lua/%.c | build
 
 LIBGCC := $(shell $(CC) -print-libgcc-file-name)
 
-rmi-script-servant: $(RUNTIME_OBJS) $(LUA_OBJS) $(MPY_OBJ) $(RMI_LIB) build/setjmp.o
+rmi-script-servant: $(RUNTIME_OBJS) $(LUA_OBJS) mpy-firmware $(RMI_LIB) build/setjmp.o
 	$(CC) $(LDFLAGS) -o $@ $(RUNTIME_OBJS) $(LUA_OBJS) build/setjmp.o $(MPY_OBJ) $(RMI_LIB) $(LIBGCC)
 
 clean:
 	rm -rf build
 	@$(MAKE) -C micropython clean 2>/dev/null || true
 
-.PHONY: all clean
+.PHONY: all clean FORCE
+
+FORCE:

@@ -156,26 +156,42 @@ void rmi_space_unref(struct rmi_space *sp) {
     if (last) rmi_space_free(sp);
 }
 
-static struct rmi_space *rmi_space_find(int kind, const char *name, const char *path) {
+struct rmi_space *rmi_space_find(int kind, const char *name, const char *path) {
     for (int i = 0; i < RMI_MAX_SPACES; i++) {
         struct rmi_space *sp = spaces[i];
         if (!sp || (kind && sp->kind != kind)) continue;
         if (path && path[0]) {
             if (sp->kind == RMI_FILE && strcmp(sp->path, path) == 0) return sp;
-        } else if (name && strcmp(sp->name, name) == 0) {
+        } else if (name && !sp->importing && strcmp(sp->name, name) == 0) {
             return sp;
         }
     }
     return NULL;
 }
 
-struct rmi_space *rmi_space_by_name(const char *name) {
+struct rmi_space *rmi_space_by_name(const char *name, struct process *proc) {
     if (!name) return NULL;
     uint64_t f = spin_lock_irqsave(&rmi_lock);
-    struct rmi_space *sp = rmi_space_find(0, name, NULL);
+    struct rmi_space *sp = NULL;
+    for (int i = 0; i < RMI_MAX_SPACES; i++) {
+        struct rmi_space *s = spaces[i];
+        if (!s || s->importing || s->kind == RMI_NAMED || strcmp(s->name, name) != 0) continue;
+        if (s->spawning || (proc && s->srv && s->srv->proc == proc)) {
+            sp = s;
+            break;
+        }
+        if (!sp) sp = s;
+    }
     if (sp) sp->refs++;
     spin_unlock_irqrestore(&rmi_lock, f);
     return sp;
+}
+
+bool rmi_space_visible(struct rmi_space *sp, rmi_principal_t who) {
+    if (!sp) return false;
+    if (who == RMI_PRINCIPAL_KERNEL || who == sp->owner) return true;
+    if (rmi_is_servant(sp, who)) return true;
+    return (sp->default_access & RMI_PUBLIC_READ) != 0;
 }
 
 int rmi_host_space_users(struct rmi_host *h) {
@@ -265,7 +281,7 @@ int rmi_sym_remove(struct rmi_space *sp, struct rmi_symbol *sym) {
     return RMI_OK;
 }
 
-static bool name_ok(const char *s) {
+bool rmi_name_ok(const char *s) {
     if (!s || !*s) return false;
     for (const char *p = s; *p; p++) {
         char c = *p;
@@ -273,6 +289,10 @@ static bool name_ok(const char *s) {
         if (!ok) return false;
     }
     return true;
+}
+
+bool rmi_may_add(struct rmi_space *sp, rmi_principal_t who) {
+    return who == RMI_PRINCIPAL_KERNEL || who == sp->owner || rmi_is_servant(sp, who);
 }
 
 int rmi_coerce(const rmi_value_t *src, int type, rmi_value_t *out) {
@@ -431,12 +451,23 @@ static rmi_space_t import_file(const char *path, rmi_principal_t who, int depth)
 
     uint64_t f = spin_lock_irqsave(&rmi_lock);
     struct rmi_space *have = rmi_space_find(RMI_FILE, NULL, norm);
-    if (have) {
-        rmi_space_t h = rmi_space_handle(have);
-        spin_unlock_irqrestore(&rmi_lock, f);
-        return h;
-    }
+    int importing = have && have->importing;
+    int mine = importing && have->importer == (void *)current_task();
+    rmi_space_t h = have && !importing ? rmi_space_handle(have) : 0;
     spin_unlock_irqrestore(&rmi_lock, f);
+    if (h) return h;
+    if (mine) return rmi_no_space(RMI_ERR_LOOP);
+    for (int w = 0; importing && w < (int)(RMI_CALL_TIMEOUT_MS / 10); w++) {
+        scheduler_sleep_ms(10);
+        f = spin_lock_irqsave(&rmi_lock);
+        have = rmi_space_find(RMI_FILE, NULL, norm);
+        importing = have && have->importing;
+        h = have && !importing ? rmi_space_handle(have) : 0;
+        spin_unlock_irqrestore(&rmi_lock, f);
+        if (h) return h;
+    }
+    if (importing) return rmi_no_space(RMI_ERR_BUSY);
+    (void)who;
 
     char *text = NULL;
     size_t len = 0;
@@ -444,18 +475,8 @@ static rmi_space_t import_file(const char *path, rmi_principal_t who, int depth)
     if (r < 0) return rmi_no_space(r);
     char dir[RMI_PATH_MAX];
     rmi_dir_of(norm, dir, sizeof(dir));
-    rmi_space_t h = depth >= RMI_IMPORT_DEPTH_MAX ? (rmi_set_error(RMI_ERR_LOOP), (rmi_space_t)0)
-                                                : rmi_parse_depth(NULL, text, dir, depth + 1);
+    h = depth >= RMI_IMPORT_DEPTH_MAX ? rmi_no_space(RMI_ERR_LOOP) : rmi_parse_file(norm, text, dir, depth + 1);
     kfree(text);
-    if (!h) return 0;
-    struct rmi_space *sp = rmi_space_ref(h);
-    if (sp) {
-        uint64_t g = rmi_space_lock(sp);
-        snprintf(sp->path, sizeof(sp->path), "%s", norm);
-        rmi_space_unlock(sp, g);
-        rmi_space_unref(sp);
-    }
-    (void)who;
     return h;
 }
 
@@ -475,7 +496,7 @@ rmi_space_t rmi_import_depth(rmi_space_kind_t kind, const char *name_or_path, in
         return h;
     }
     if (kind == RMI_GLOBAL) {
-        if (!name_ok(name_or_path)) return rmi_no_space(RMI_ERR_INVAL);
+        if (!rmi_name_ok(name_or_path)) return rmi_no_space(RMI_ERR_INVAL);
         uint64_t f = spin_lock_irqsave(&rmi_lock);
         struct rmi_space *sp = rmi_space_find(RMI_GLOBAL, name_or_path, NULL);
         if (sp) {
@@ -528,34 +549,33 @@ int rmi_unload(rmi_space_t h) {
     struct rmi_space *sp = rmi_space_ref(h);
     if (!sp) return rmi_set_error(RMI_ERR_NOENT);
     rmi_principal_t who = rmi_principal_current();
-    if (sp->kind == RMI_NAMED) {
-        int r = RMI_OK;
-        if (sp->owner != who && who != RMI_PRINCIPAL_KERNEL) r = RMI_ERR_PERM;
-        else if (sp->srv || sp->rt) unload_space(sp);
-        rmi_space_unref(sp);
-        return rmi_set_error(r);
-    }
     if (sp->owner != who && who != RMI_PRINCIPAL_KERNEL) {
         rmi_space_unref(sp);
         return rmi_set_error(RMI_ERR_PERM);
     }
     if (sp->srv || sp->rt) unload_space(sp);
     LOG_INFO("rmi: space '%s' unloaded", sp->name);
+    if (sp->kind != RMI_NAMED) rmi_space_release(sp);
     rmi_space_unref(sp);
     return RMI_OK;
 }
 
-int rmi_list(rmi_space_kind_t kind, rmi_space_t *out, int max) {
+int rmi_list_as(rmi_space_kind_t kind, rmi_space_t *out, int max, rmi_principal_t who) {
     int n = 0;
     uint64_t f = spin_lock_irqsave(&rmi_lock);
     for (int i = 0; i < RMI_MAX_SPACES && n < max; i++) {
         struct rmi_space *sp = spaces[i];
         if (!sp || (kind && sp->kind != (int)kind)) continue;
+        if (!rmi_space_visible(sp, who)) continue;
         if (out) out[n] = rmi_space_handle(sp);
         n++;
     }
     spin_unlock_irqrestore(&rmi_lock, f);
     return n;
+}
+
+int rmi_list(rmi_space_kind_t kind, rmi_space_t *out, int max) {
+    return rmi_list_as(kind, out, max, RMI_PRINCIPAL_KERNEL);
 }
 
 int rmi_info(rmi_space_t h, struct rmi_space_info *info) {
@@ -689,7 +709,7 @@ int rmi_get(rmi_space_t h, const char *name, rmi_value_t *out) {
             int rr = rmi_shm_read_ufile(sf, (void *)v.u.b.data, ssz, 0);
             ufile_put(sf);
             if (rr < 0) rmi_value_free(&v);
-            *out = v;
+            else *out = v;
             rmi_space_unref(sp);
             return rmi_set_error(rr < 0 ? rr : RMI_OK);
         }
@@ -727,17 +747,36 @@ int rmi_set(rmi_space_t h, const char *name, const rmi_value_t *v) {
         return rmi_set_error(r);
     }
     if (sym->flags & RMI_SYM_SHARED) {
+        rmi_value_t conv;
+        rmi_value_clear(&conv);
+        const rmi_value_t *src = v;
+        if (v->type == RMI_STR) {
+            r = rmi_coerce(v, RMI_BYTES, &conv);
+            if (r != RMI_OK) {
+                rmi_space_unlock(sp, f);
+                rmi_space_unref(sp);
+                return rmi_set_error(r);
+            }
+            src = &conv;
+        }
         struct ufile *sf = sym->shm ? ufile_get(sym->shm) : NULL;
         uint32_t ssz = sym->shm_size;
         rmi_space_unlock(sp, f);
-        if (v->type != RMI_BYTES || !sf) {
+        if (src->type != RMI_BYTES || !sf) {
             if (sf) ufile_put(sf);
+            rmi_value_free(&conv);
             rmi_space_unref(sp);
-            return rmi_set_error(v->type != RMI_BYTES ? RMI_ERR_INVAL : RMI_ERR_NOENT);
+            return rmi_set_error(src->type != RMI_BYTES ? RMI_ERR_INVAL : RMI_ERR_NOENT);
         }
-        uint32_t n = v->u.b.len < ssz ? v->u.b.len : ssz;
-        r = rmi_shm_write_ufile(sf, v->u.b.data, n, 0);
+        if (src->u.b.len > ssz) {
+            ufile_put(sf);
+            rmi_value_free(&conv);
+            rmi_space_unref(sp);
+            return rmi_set_error(RMI_ERR_TOOBIG);
+        }
+        r = rmi_shm_write_ufile(sf, src->u.b.data, src->u.b.len, 0);
         ufile_put(sf);
+        rmi_value_free(&conv);
         rmi_space_unref(sp);
         return rmi_set_error(r < 0 ? r : RMI_OK);
     }
@@ -761,12 +800,12 @@ int rmi_set(rmi_space_t h, const char *name, const rmi_value_t *v) {
 }
 
 int rmi_var(rmi_space_t h, const char *name, rmi_type_t type, const rmi_value_t *init, int access) {
-    if (!name_ok(name) || type < RMI_NIL || type > RMI_BYTES) return rmi_set_error(RMI_ERR_INVAL);
+    if (!rmi_name_ok(name) || type < RMI_NIL || type > RMI_BYTES) return rmi_set_error(RMI_ERR_INVAL);
     if (access & ~RMI_ACCESS_MASK) return rmi_set_error(RMI_ERR_INVAL);
     struct rmi_space *sp = rmi_space_ref(h);
     if (!sp) return rmi_set_error(RMI_ERR_NOENT);
     rmi_principal_t who = rmi_principal_current();
-    bool may_add = sp->kind == RMI_GLOBAL || who == RMI_PRINCIPAL_KERNEL || who == sp->owner || rmi_is_servant(sp, who);
+    bool may_add = rmi_may_add(sp, who);
     if (!may_add) {
         rmi_space_unref(sp);
         return rmi_set_error(RMI_ERR_PERM);
@@ -793,11 +832,11 @@ int rmi_var(rmi_space_t h, const char *name, rmi_type_t type, const rmi_value_t 
 }
 
 int rmi_buffer(rmi_space_t h, const char *name, uint32_t size) {
-    if (!name_ok(name) || size == 0 || size > RMI_MAX_BYTES) return rmi_set_error(RMI_ERR_INVAL);
+    if (!rmi_name_ok(name) || size == 0 || size > RMI_MAX_BYTES) return rmi_set_error(RMI_ERR_INVAL);
     struct rmi_space *sp = rmi_space_ref(h);
     if (!sp) return rmi_set_error(RMI_ERR_NOENT);
     rmi_principal_t who = rmi_principal_current();
-    bool may_add = sp->kind == RMI_GLOBAL || who == RMI_PRINCIPAL_KERNEL || who == sp->owner || rmi_is_servant(sp, who);
+    bool may_add = rmi_may_add(sp, who);
     if (!may_add) {
         rmi_space_unref(sp);
         return rmi_set_error(RMI_ERR_PERM);
@@ -858,7 +897,7 @@ int rmi_access_set(rmi_space_t h, const char *name, int access) {
 }
 
 int rmi_export(rmi_space_t h, const char *fn, rmi_fn_t impl, void *ctx, const char *sig) {
-    if (!name_ok(fn)) return rmi_set_error(RMI_ERR_INVAL);
+    if (!rmi_name_ok(fn)) return rmi_set_error(RMI_ERR_INVAL);
     struct rmi_space *sp = rmi_space_ref(h);
     if (!sp) return rmi_set_error(RMI_ERR_NOENT);
     rmi_principal_t who = rmi_principal_current();
@@ -898,7 +937,7 @@ int rmi_export(rmi_space_t h, const char *fn, rmi_fn_t impl, void *ctx, const ch
 }
 
 int rmi_export_script(rmi_space_t h, const char *fn, struct rmi_host *rt, int cb, const char *sig) {
-    if (!name_ok(fn) || !rt) return rmi_set_error(RMI_ERR_INVAL);
+    if (!rmi_name_ok(fn) || !rt) return rmi_set_error(RMI_ERR_INVAL);
     struct rmi_space *sp = rmi_space_ref(h);
     if (!sp) return rmi_set_error(RMI_ERR_NOENT);
     rmi_principal_t who = rt->principal;
@@ -935,7 +974,7 @@ int rmi_export_script(rmi_space_t h, const char *fn, struct rmi_host *rt, int cb
 }
 
 static int export_binary(rmi_space_t h, const char *fn, rmi_principal_t who, const char *sig, int check) {
-    if (!name_ok(fn)) return rmi_set_error(RMI_ERR_INVAL);
+    if (!rmi_name_ok(fn)) return rmi_set_error(RMI_ERR_INVAL);
     struct rmi_space *sp = rmi_space_ref(h);
     if (!sp) return rmi_set_error(RMI_ERR_NOENT);
     uint64_t f = rmi_space_lock(sp);
@@ -950,6 +989,7 @@ static int export_binary(rmi_space_t h, const char *fn, rmi_principal_t who, con
     } else if (check && rmi_access_check(sym, who, true) != RMI_OK) {
         r = RMI_ERR_ACCESS;
     }
+    if (r == RMI_OK && !check && !rmi_is_servant(sp, who)) r = RMI_ERR_PERM;
     if (r == RMI_OK) {
         sym->host = RMI_HOST_BINARY;
         sym->fn = NULL;
@@ -982,20 +1022,23 @@ int rmi_ensure_loaded(struct rmi_space *sp) {
     int needed = sp->lang != RMI_LANG_NONE && sp->impl[0] && !sp->loaded;
     int mine = sp->loading && sp->loader == (void *)current_task();
     int already = sp->loading && !mine;
-    if (!already) {
+    if (!already && needed) {
         sp->loading = 1;
         sp->loader = (void *)current_task();
     }
     rmi_space_unlock(sp, f);
     if (mine) return RMI_OK;
-    if (!needed) {
-        if (already && !rmi_space_is_loaded(sp)) {
-            for (int i = 0; i < (int)(RMI_CALL_TIMEOUT_MS / 10) && !rmi_space_is_loaded(sp); i++)
-                scheduler_sleep_ms(10);
-            return rmi_space_is_loaded(sp) ? RMI_OK : RMI_ERR_NOTLOADED;
+    if (already) {
+        for (int i = 0; i < (int)(RMI_CALL_TIMEOUT_MS / 10); i++) {
+            f = rmi_space_lock(sp);
+            int loading = sp->loading;
+            rmi_space_unlock(sp, f);
+            if (!loading) break;
+            scheduler_sleep_ms(10);
         }
-        return rmi_space_is_loaded(sp) || !sp->impl[0] ? RMI_OK : RMI_ERR_NOTLOADED;
+        return rmi_space_is_loaded(sp) ? RMI_OK : RMI_ERR_NOTLOADED;
     }
+    if (!needed) return rmi_space_is_loaded(sp) || !sp->impl[0] ? RMI_OK : RMI_ERR_NOTLOADED;
     int r;
     if (sp->lang == RMI_LANG_LUA || sp->lang == RMI_LANG_PYTHON) r = rmi_script_servant_start(sp);
     else r = rmi_servant_start(sp);
@@ -1130,6 +1173,12 @@ void rmi_init(void) {
     struct rmi_space *g = rmi_space_new(RMI_GLOBAL, "global", RMI_PRINCIPAL_KERNEL);
     if (g) {
         if (rmi_space_add(g) != RMI_OK) rmi_space_release(g);
+    }
+    static const char *const script_spaces[] = { "luos.script.lua", "luos.script.python" };
+    for (size_t i = 0; i < sizeof(script_spaces) / sizeof(script_spaces[0]); i++) {
+        struct rmi_space *s = rmi_space_new(RMI_GLOBAL, script_spaces[i], RMI_PRINCIPAL_KERNEL);
+        if (!s) continue;
+        if (rmi_space_add(s) != RMI_OK) rmi_space_release(s);
     }
     rmi_space_usb_init();
     rmi_space_audio_init();

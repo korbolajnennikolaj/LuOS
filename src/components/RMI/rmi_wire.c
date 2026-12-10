@@ -5,6 +5,8 @@
 #include "rmi_proto.h"
 #include "components/Memory/heap.h"
 
+#include <errno.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -19,6 +21,12 @@ static int hex_val(char c) {
 static const char *trim(const char *s) {
     while (*s == ' ' || *s == '\t') s++;
     return s;
+}
+
+static bool number_ends(const char *s, const char *end) {
+    (void)s;
+    while (*end == ' ' || *end == '\t') end++;
+    return *end == '\0';
 }
 
 static int unescape(const char *s, size_t n, char *out, size_t cap) {
@@ -65,12 +73,13 @@ int rmi_value_dup(const rmi_value_t *src, rmi_value_t *dst) {
     if (!src || !dst) return RMI_ERR_INVAL;
     *dst = *src;
     if (src->type == RMI_STR && src->u.s) {
-        size_t n = strnlen(src->u.s, RMI_MAX_BYTES) + 1;
-        char *p = kmalloc(n);
+        size_t n = src->u.b.len ? src->u.b.len : strnlen(src->u.s, RMI_MAX_BYTES);
+        char *p = kmalloc(n + 1);
         if (!p) return RMI_ERR_NOMEM;
         memcpy(p, src->u.s, n);
+        p[n] = '\0';
         dst->u.s = p;
-        dst->u.b.len = (uint32_t)(n - 1);
+        dst->u.b.len = (uint32_t)n;
     } else if (src->type == RMI_BYTES && src->u.b.len) {
         uint8_t *p = kmalloc(src->u.b.len);
         if (!p) return RMI_ERR_NOMEM;
@@ -92,13 +101,15 @@ void rmi_value_free(rmi_value_t *v) {
 int rmi_value_set_str(rmi_value_t *v, const char *s) {
     if (!v) return RMI_ERR_INVAL;
     rmi_value_free(v);
-    size_t n = s ? strnlen(s, RMI_MAX_BYTES) + 1 : 1;
-    char *p = kmalloc(n);
+    size_t n = s ? strnlen(s, RMI_MAX_BYTES + 1) : 0;
+    if (n > RMI_MAX_BYTES) return RMI_ERR_TOOBIG;
+    char *p = kmalloc(n + 1);
     if (!p) return RMI_ERR_NOMEM;
-    if (s) memcpy(p, s, n);
-    else p[0] = '\0';
+    if (n) memcpy(p, s, n);
+    p[n] = '\0';
     v->type = RMI_STR;
     v->u.s = p;
+    v->u.b.len = (uint32_t)n;
     return RMI_OK;
 }
 
@@ -158,15 +169,19 @@ int rmi_value_parse(const char *text, rmi_type_t type, rmi_value_t *out) {
     }
     if (type == RMI_INT) {
         char *end;
+        errno = 0;
         long long v = strtoll(s, &end, 0);
-        if (end == s) return RMI_ERR_INVAL;
+        if (end == s || !number_ends(s, end)) return RMI_ERR_INVAL;
+        if (errno == ERANGE) return RMI_ERR_TOOBIG;
         out->u.i = (int64_t)v;
         return RMI_OK;
     }
     if (type == RMI_FLOAT) {
         char *end;
+        errno = 0;
         double v = strtod(s, &end);
-        if (end == s) return RMI_ERR_INVAL;
+        if (end == s || !number_ends(s, end)) return RMI_ERR_INVAL;
+        if (errno == ERANGE) return RMI_ERR_TOOBIG;
         out->u.f = v;
         return RMI_OK;
     }
@@ -214,6 +229,7 @@ int rmi_value_parse(const char *text, rmi_type_t type, rmi_value_t *out) {
     if (type == RMI_STR) {
         buf[len] = '\0';
         out->u.s = buf;
+        out->u.b.len = (uint32_t)len;
     } else {
         out->u.b.len = (uint32_t)len;
         if (len) {
@@ -222,6 +238,25 @@ int rmi_value_parse(const char *text, rmi_type_t type, rmi_value_t *out) {
             kfree(buf);
             out->u.b.data = NULL;
         }
+    }
+    return RMI_OK;
+}
+
+int rmi_value_parse_text(const char *s, size_t n, rmi_type_t type, rmi_value_t *out) {
+    if (!out || (!s && n) || (type != RMI_STR && type != RMI_BYTES)) return RMI_ERR_INVAL;
+    memset(out, 0, sizeof(*out));
+    out->type = (uint8_t)type;
+    char *buf = kmalloc(n + 1);
+    if (!buf) return RMI_ERR_NOMEM;
+    if (n) memcpy(buf, s, n);
+    buf[n] = '\0';
+    if (type == RMI_STR) {
+        out->u.s = buf;
+        out->u.b.len = (uint32_t)n;
+    } else {
+        out->u.b.len = (uint32_t)n;
+        if (n) out->u.b.data = (const uint8_t *)buf;
+        else kfree(buf);
     }
     return RMI_OK;
 }
@@ -252,10 +287,11 @@ static int format_value(const rmi_value_t *v, char *buf, size_t cap) {
             return (int)o;
         }
         case RMI_BYTES: {
-            size_t o = (size_t)snprintf(buf, cap, "bytes(%u)", v->u.b.len);
+            size_t o = (size_t)snprintf(buf, cap, "bytes(%u, ", v->u.b.len);
             uint32_t show = v->u.b.len < 32 ? v->u.b.len : 32;
             for (uint32_t i = 0; i < show && o + 3 < cap; i++) o += (size_t)snprintf(buf + o, cap - o, "%02x", v->u.b.data[i]);
             if (show < v->u.b.len && o + 4 < cap) { strcpy(buf + o, "..."); o += 3; }
+            if (o + 2 < cap) { buf[o++] = ')'; buf[o] = '\0'; }
             return (int)o;
         }
         default: return snprintf(buf, cap, "?");
@@ -302,7 +338,10 @@ static int value_size(const rmi_value_t *v) {
         case RMI_BOOL: return 2;
         case RMI_INT: return 9;
         case RMI_FLOAT: return 9;
-        case RMI_STR: return 5 + (int)strnlen(v->u.s, RMI_MAX_BYTES);
+        case RMI_STR: {
+            uint32_t n = v->u.b.len ? v->u.b.len : (uint32_t)strnlen(v->u.s, RMI_MAX_BYTES);
+            return 5 + (int)n;
+        }
         case RMI_BYTES: return 5 + (int)v->u.b.len;
         default: return RMI_ERR_PROTO;
     }
@@ -325,7 +364,7 @@ static uint8_t *put_value(uint8_t *p, const rmi_value_t *v) {
         case RMI_INT: memcpy(p, &v->u.i, 8); p += 8; break;
         case RMI_FLOAT: memcpy(p, &v->u.f, 8); p += 8; break;
         case RMI_STR: {
-            uint32_t n = (uint32_t)strnlen(v->u.s, RMI_MAX_BYTES);
+            uint32_t n = v->u.b.len ? v->u.b.len : (uint32_t)strnlen(v->u.s, RMI_MAX_BYTES);
             memcpy(p, &n, 4);
             p += 4;
             memcpy(p, v->u.s, n);

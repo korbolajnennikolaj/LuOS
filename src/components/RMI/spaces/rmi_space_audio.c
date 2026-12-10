@@ -260,7 +260,7 @@ static void audio_listener(int added, struct audio_device *dev) {
     v[1].u.i = dev->type;
     v[2].type = RMI_STR;
     v[2].u.s = dev->name;
-    rmi_publish(sp, added ? "device_added" : "device_removed", v, 3);
+    rmi_publish_kernel(sp, added ? "device_added" : "device_removed", v, 3);
 }
 
 void rmi_space_audio_init(void) {

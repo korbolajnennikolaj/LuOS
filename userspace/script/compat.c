@@ -91,36 +91,6 @@ char *tmpnam(char *s) {
     return s;
 }
 
-struct tm *gmtime_r(const time_t *t, struct tm *out) {
-    struct tm *r = gmtime(t);
-    if (!r || !out) return NULL;
-    *out = *r;
-    return out;
-}
-
-struct tm *localtime_r(const time_t *t, struct tm *out) {
-    struct tm *r = localtime(t);
-    if (!r || !out) return NULL;
-    *out = *r;
-    return out;
-}
-
-time_t mktime(struct tm *tm) {
-    if (!tm) return (time_t)-1;
-    long y = tm->tm_year + 1900;
-    long m = tm->tm_mon + 1;
-    if (m <= 2) {
-        y -= 1;
-        m += 12;
-    }
-    long era = (y >= 0 ? y : y - 399) / 400;
-    unsigned yoe = (unsigned)(y - era * 400);
-    unsigned doy = (153u * (m > 2 ? (unsigned)m - 3 : (unsigned)m + 9) + 2u) / 5u + (unsigned)tm->tm_mday - 1u;
-    unsigned doe = yoe * 365u + yoe / 4u - yoe / 100u + doy;
-    long days = era * 146097L + (long)doe - 719468L;
-    return (time_t)(days * 86400L + tm->tm_hour * 3600L + tm->tm_min * 60L + tm->tm_sec);
-}
-
 char *setlocale(int category, const char *locale) {
     (void)category;
     (void)locale;

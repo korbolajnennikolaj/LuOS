@@ -15,6 +15,7 @@
 #define RMI_MAX_SUBS 128
 #define RMI_MAX_FUTURES 64
 #define RMI_MAX_HOSTS 16
+#define RMI_DESC_MAX 256
 
 #define RMI_CALL_TIMEOUT_MS 10000u
 #define RMI_ATTACH_TIMEOUT_MS 4000u
@@ -79,6 +80,7 @@ struct rmi_servant {
     volatile int stopping;
     volatile uint32_t seq;
     volatile int pending;
+    uint64_t token;
     struct rmi_request *head;
     struct rmi_request *tail;
 };
@@ -91,6 +93,7 @@ struct rmi_space {
     char path[RMI_PATH_MAX];
     char dir[RMI_PATH_MAX];
     char impl[RMI_PATH_MAX];
+    char desc[RMI_DESC_MAX];
     char imports[8][RMI_PATH_MAX];
     int nimports;
     int kind;
@@ -105,6 +108,10 @@ struct rmi_space {
     int loaded;
     int loading;
     void *loader;
+    int importing;
+    void *importer;
+    int spawning;
+    void *spawner;
     volatile int refs;
     int dead;
 };
@@ -123,7 +130,12 @@ struct rmi_subscription {
     struct rmi_ring_item *q_head;
     struct rmi_ring_item *q_tail;
     volatile int q_pending;
+    uint32_t q_bytes;
+    uint32_t q_count;
 };
+
+#define RMI_QUEUE_MAX_ITEMS 64
+#define RMI_QUEUE_MAX_BYTES (256u * 1024u)
 
 struct rmi_ring_item {
     char name[RMI_NAME_MAX];
@@ -153,6 +165,8 @@ struct rmi_future {
     int cb;
     struct process *proc;
     int delivered;
+    int abandoned;
+    int cancelled;
 };
 
 struct rmi_queued {
@@ -221,7 +235,10 @@ void rmi_space_release(struct rmi_space *sp);
 void rmi_space_empty(struct rmi_space *sp);
 struct rmi_space *rmi_space_ref(rmi_space_t h);
 void rmi_space_unref(struct rmi_space *sp);
-struct rmi_space *rmi_space_by_name(const char *name);
+struct rmi_space *rmi_space_by_name(const char *name, struct process *proc);
+struct rmi_space *rmi_space_find(int kind, const char *name, const char *path);
+bool rmi_space_visible(struct rmi_space *sp, rmi_principal_t who);
+int rmi_list_as(rmi_space_kind_t kind, rmi_space_t *out, int max, rmi_principal_t who);
 int rmi_host_space_users(struct rmi_host *h);
 void rmi_spaces_detach_host(struct rmi_host *h);
 
@@ -231,6 +248,9 @@ struct rmi_symbol *rmi_sym_add(struct rmi_space *sp, const char *name, int kind,
                                rmi_principal_t owner);
 int rmi_sym_remove(struct rmi_space *sp, struct rmi_symbol *sym);
 int rmi_coerce(const rmi_value_t *src, int type, rmi_value_t *out);
+int rmi_value_parse_text(const char *s, size_t n, rmi_type_t type, rmi_value_t *out);
+bool rmi_may_add(struct rmi_space *sp, rmi_principal_t who);
+bool rmi_name_ok(const char *s);
 
 rmi_principal_t rmi_principal_current(void);
 int rmi_access_check(const struct rmi_symbol *sym, rmi_principal_t who, bool write);
@@ -241,6 +261,7 @@ int rmi_dispatch_call(struct rmi_space *sp, const char *fname, rmi_principal_t c
                       int nargs, rmi_value_t *ret, int cap, int *nret);
 int rmi_ensure_loaded(struct rmi_space *sp);
 int rmi_servant_spawning(struct rmi_space *sp);
+rmi_space_t rmi_parse_file(const char *path, const char *text, const char *base_dir, int depth);
 
 int rmi_export_script(rmi_space_t h, const char *fn, struct rmi_host *rt, int cb, const char *sig);
 int rmi_export_binary(rmi_space_t h, const char *fn, rmi_principal_t who, const char *sig);
@@ -297,6 +318,7 @@ int rmi_event_poll(int id, rmi_principal_t who, uint32_t timeout_ms, char *name,
 int64_t rmi_future_start(struct rmi_space *sp, const char *fn, rmi_principal_t caller, const rmi_value_t *args, int nargs,
                          rmi_event_fn_t done, void *ctx, struct rmi_host *rt, int cb, struct process *proc);
 int rmi_future_wait_id(int64_t id, rmi_principal_t who, uint32_t timeout_ms, rmi_value_t *ret, int cap, int *nret);
+int rmi_future_cancel_id(int64_t id, rmi_principal_t who);
 void rmi_future_drop_process(struct process *p);
 void rmi_future_get(struct rmi_future *fut);
 void rmi_future_put(struct rmi_future *fut);
@@ -332,6 +354,7 @@ void *rmi_shm_kernel_ptr(struct rmi_symbol *sym, uint32_t index);
 int rmi_shm_map_fd(struct rmi_symbol *sym, struct process *proc);
 
 int rmi_format_build(struct rmi_space *sp, const char *text);
+int rmi_check_text(const char *text, char *err, size_t cap);
 const char *rmi_access_name(int access, char *buf, size_t cap);
 int rmi_access_from_name(const char *name);
 const char *rmi_lang_name(int lang);

@@ -36,15 +36,21 @@ static int64_t arg_int(const rmi_value_t *a, int n, int i, int64_t def) {
     return def;
 }
 
-static int split_bytes(const rmi_value_t *a, int n, int i, const char *out[], int max) {
+static int split_bytes(const rmi_value_t *a, int n, int i, char **buf, const char *out[], int max) {
+    *buf = NULL;
     if (!a || i < 0 || i >= n || a[i].type != RMI_BYTES || !a[i].u.b.data) return 0;
-    const char *data = (const char *)a[i].u.b.data;
-    uint32_t len = a[i].u.b.len, at = 0;
+    uint32_t len = a[i].u.b.len;
+    char *copy = kmalloc((size_t)len + 1);
+    if (!copy) return RMI_ERR_NOMEM;
+    memcpy(copy, a[i].u.b.data, len);
+    copy[len] = '\0';
+    *buf = copy;
+    uint32_t at = 0;
     int count = 0;
     while (at < len && count < max) {
         uint32_t start = at;
-        while (at < len && data[at] != '\0') at++;
-        if (at > start) out[count++] = data + start;
+        while (at < len && copy[at] != '\0') at++;
+        if (at > start) out[count++] = copy + start;
         at++;
     }
     return count;
@@ -61,7 +67,7 @@ static int pget_pid(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, in
     (void)ctx;
     (void)a;
     (void)n;
-    struct process *p = proc_current();
+    struct process *p = rmi_caller();
     return ret_int(ret, cap, p ? p->pid : 0);
 }
 
@@ -72,10 +78,15 @@ static int pfn_list(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, in
     char buf[8192];
     size_t o = 0;
     buf[0] = '\0';
+    struct process *self = rmi_caller();
     int count = proc_count();
     for (int i = 0; i < count && o + 256 < sizeof(buf); i++) {
         struct process *p = proc_at_ref(i);
         if (!p) continue;
+        if (self && p->pid != self->pid && p->ppid != self->pid) {
+            proc_put(p);
+            continue;
+        }
         int w = snprintf(buf + o, sizeof(buf) - o, "pid=%d ppid=%d threads=%d abi=%s exe=%s\n", p->pid, p->ppid,
                          p->threads, p->abi == PROC_ABI_LINUX ? "linux" : "rmi", p->exe);
         proc_put(p);
@@ -87,7 +98,7 @@ static int pfn_list(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, in
 static int pfn_info(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, int cap) {
     (void)ctx;
     int pid = (int)arg_int(a, n, 0, -1);
-    struct process *self = proc_current();
+    struct process *self = rmi_caller();
     struct process *p = proc_find_pid_ref(pid);
     if (!p) return RMI_ERR_NOENT;
     if (self && pid != self->pid && p->ppid != self->pid) {
@@ -230,12 +241,15 @@ static int pfn_spawn(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, i
     (void)ctx;
     const char *path = arg_str(a, n, 0, NULL);
     if (!path) return RMI_ERR_INVAL;
+    char *args = NULL;
     const char *argv[PROC_MAX_ARGS];
-    int argc = 1 + split_bytes(a, n, 1, argv + 1, PROC_MAX_ARGS - 2);
+    int argc = split_bytes(a, n, 1, &args, argv + 1, PROC_MAX_ARGS - 2);
+    if (argc < 0) return argc;
     argv[0] = path;
-    argv[argc] = NULL;
+    argv[argc + 1] = NULL;
     struct process *p = NULL;
-    int r = proc_spawn_abi(path, argc, argv, 0, NULL, PROC_ABI_RMI, &p);
+    int r = proc_spawn_as(rmi_caller(), path, argc + 1, argv, 0, NULL, PROC_ABI_RMI, &p);
+    kfree(args);
     if (r < 0) return r == -LX_ENOENT ? RMI_ERR_NOENT : r == -LX_ENOMEM ? RMI_ERR_NOMEM : RMI_ERR_IO;
     ps_child_add(p);
     return ret_int(ret, cap, p->pid);
@@ -245,14 +259,21 @@ static int pfn_spawn_env(void *ctx, const rmi_value_t *a, int n, rmi_value_t *re
     (void)ctx;
     const char *path = arg_str(a, n, 0, NULL);
     if (!path) return RMI_ERR_INVAL;
+    char *args = NULL, *env = NULL;
     const char *argv[PROC_MAX_ARGS], *envp[PROC_MAX_ARGS + 1];
-    int argc = 1 + split_bytes(a, n, 1, argv + 1, PROC_MAX_ARGS - 2);
+    int argc = split_bytes(a, n, 1, &args, argv + 1, PROC_MAX_ARGS - 2);
+    int envc = argc < 0 ? 0 : split_bytes(a, n, 2, &env, envp, PROC_MAX_ARGS);
+    if (argc < 0 || envc < 0) {
+        kfree(args);
+        return RMI_ERR_NOMEM;
+    }
     argv[0] = path;
-    argv[argc] = NULL;
-    int envc = split_bytes(a, n, 2, envp, PROC_MAX_ARGS);
+    argv[argc + 1] = NULL;
     envp[envc] = NULL;
     struct process *p = NULL;
-    int r = proc_spawn_abi(path, argc, argv, envc, envp, PROC_ABI_RMI, &p);
+    int r = proc_spawn_as(rmi_caller(), path, argc + 1, argv, envc, envp, PROC_ABI_RMI, &p);
+    kfree(args);
+    kfree(env);
     if (r < 0) return r == -LX_ENOENT ? RMI_ERR_NOENT : r == -LX_ENOMEM ? RMI_ERR_NOMEM : RMI_ERR_IO;
     ps_child_add(p);
     return ret_int(ret, cap, p->pid);
@@ -260,7 +281,7 @@ static int pfn_spawn_env(void *ctx, const rmi_value_t *a, int n, rmi_value_t *re
 
 static int pfn_kill(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, int cap) {
     (void)ctx;
-    struct process *self = proc_current();
+    struct process *self = rmi_caller();
     int self_pid = self ? self->pid : 0;
     int pid = (int)arg_int(a, n, 0, -1);
     struct process *p = proc_find_pid_ref(pid);
@@ -276,7 +297,7 @@ static int pfn_kill(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, in
 
 static int pfn_wait(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, int cap) {
     (void)ctx;
-    struct process *self = proc_current();
+    struct process *self = rmi_caller();
     int self_pid = self ? self->pid : 0;
     int pid = (int)arg_int(a, n, 0, -1);
     if (pid == self_pid) return RMI_ERR_INVAL;
@@ -295,7 +316,7 @@ static int pfn_wait(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, in
 
 static int pfn_wait_try(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, int cap) {
     (void)ctx;
-    struct process *self = proc_current();
+    struct process *self = rmi_caller();
     int self_pid = self ? self->pid : 0;
     int pid = (int)arg_int(a, n, 0, -1);
     if (pid == self_pid) return RMI_ERR_INVAL;
@@ -325,7 +346,8 @@ static int pfn_exit(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, in
     (void)cap;
     int code = (int)arg_int(a, n, 0, 0);
     struct process *self = proc_current();
-    if (self) ps_owner_release(self->pid);
+    if (!self) return RMI_ERR_PERM;
+    ps_owner_release(self->pid);
     proc_exit_group(code & 0xFF);
     return 0;
 }
@@ -334,7 +356,7 @@ static int pfn_self(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, in
     (void)ctx;
     (void)a;
     (void)n;
-    struct process *p = proc_current();
+    struct process *p = rmi_caller();
     if (!p) return RMI_ERR_PERM;
     char line[640];
     snprintf(line, sizeof(line), "pid=%d ppid=%d threads=%d abi=%s name=%s exe=%s cwd=%s", p->pid, p->ppid, p->threads,

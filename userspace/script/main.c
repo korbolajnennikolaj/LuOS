@@ -59,7 +59,7 @@ int main(int argc, char **argv) {
                 if (status != RMI_OK)
                     printf("rmi-script: cannot load '%s' (%s)\n", script_impl_path, rmi_strerror(status));
             }
-            if (script_reply(script_self_space, (uint32_t)m.aux[0], status, NULL, 0) != RMI_OK) return 7;
+            script_reply(script_self_space, (uint32_t)m.aux[0], status, NULL, 0);
             break;
         }
         /* Anything else before the load is answered cannot be served yet. */

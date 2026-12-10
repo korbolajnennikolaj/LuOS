@@ -6,6 +6,8 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <limits.h>
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -242,6 +244,7 @@ int vsnprintf(char *buf, size_t cap, const char *fmt, va_list ap) {
         } else if (c) {
             sink_char(&s, c);
         }
+        if (!c) break;
     }
     if (s.buf && s.cap) s.buf[s.used < s.cap ? s.used : s.cap - 1] = '\0';
     return (int)s.used;
@@ -290,8 +293,19 @@ static int console_write(const char *s, size_t n) {
 
 int vprintf(const char *fmt, va_list ap) {
     char buf[1024];
-    int n = vsnprintf(buf, sizeof(buf), fmt, ap);
-    console_write(buf, (size_t)(n < (int)sizeof(buf) ? n : (int)sizeof(buf) - 1));
+    va_list copy;
+    va_copy(copy, ap);
+    int n = vsnprintf(buf, sizeof(buf), fmt, copy);
+    va_end(copy);
+    if (n < (int)sizeof(buf)) {
+        console_write(buf, (size_t)n);
+        return n;
+    }
+    char *big = malloc((size_t)n + 1);
+    if (!big) return -1;
+    vsnprintf(big, (size_t)n + 1, fmt, ap);
+    console_write(big, (size_t)n);
+    free(big);
     return n;
 }
 
@@ -316,9 +330,9 @@ int puts(const char *s) {
 }
 
 int putchar(int c) {
-    char ch = (char)c;
-    console_write(&ch, 1);
-    return (unsigned char)ch;
+    char ch[2] = {(char)c, '\0'};
+    console_write(ch, 1);
+    return (unsigned char)ch[0];
 }
 
 int fflush(FILE *stream) {
@@ -578,11 +592,22 @@ void _exit(int code) {
     rmi_exit(code);
 }
 
-long strtol(const char *s, char **end, int base) {
+static int digit_of(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'Z') return c - 'A' + 10;
+    return 99;
+}
+
+/* The common part of strtol() and strtoul(): the magnitude, the sign and
+ * whether it did not fit into unsigned long. */
+static unsigned long strto_ul(const char *s, char **end, int base, int *neg, int *range) {
+    const char *start = s;
+    *neg = 0;
+    *range = 0;
     while (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r') s++;
-    int neg = 0;
-    if (*s == '-' || *s == '+') neg = *s++ == '-';
-    if ((base == 0 || base == 16) && s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+    if (*s == '-' || *s == '+') *neg = *s++ == '-';
+    if ((base == 0 || base == 16) && s[0] == '0' && (s[1] == 'x' || s[1] == 'X') && digit_of(s[2]) < 16) {
         s += 2;
         base = 16;
     } else if (base == 0 && s[0] == '0') {
@@ -592,22 +617,36 @@ long strtol(const char *s, char **end, int base) {
     }
     unsigned long v = 0;
     int any = 0;
-    for (; *s; s++) {
-        int d;
-        if (*s >= '0' && *s <= '9') d = *s - '0';
-        else if (*s >= 'a' && *s <= 'z') d = *s - 'a' + 10;
-        else if (*s >= 'A' && *s <= 'Z') d = *s - 'A' + 10;
-        else break;
+    for (; base >= 2 && base <= 36 && *s; s++) {
+        int d = digit_of(*s);
         if (d >= base) break;
+        if (v > (~0UL - (unsigned long)d) / (unsigned long)base) *range = 1;
         v = v * (unsigned long)base + (unsigned long)d;
         any = 1;
     }
-    if (end) *end = (char *)(any ? s : (const char *)s);
-    return neg ? -(long)v : (long)v;
+    if (end) *end = (char *)(any ? s : start);
+    return v;
+}
+
+long strtol(const char *s, char **end, int base) {
+    int neg = 0, range = 0;
+    unsigned long v = strto_ul(s, end, base, &neg, &range);
+    unsigned long limit = neg ? (unsigned long)LONG_MAX + 1UL : (unsigned long)LONG_MAX;
+    if (range || v > limit) {
+        errno = ERANGE;
+        return neg ? LONG_MIN : LONG_MAX;
+    }
+    return neg ? (long)(0UL - v) : (long)v;
 }
 
 unsigned long strtoul(const char *s, char **end, int base) {
-    return (unsigned long)strtol(s, end, base);
+    int neg = 0, range = 0;
+    unsigned long v = strto_ul(s, end, base, &neg, &range);
+    if (range) {
+        errno = ERANGE;
+        return ~0UL;
+    }
+    return neg ? 0UL - v : v;
 }
 
 int atoi(const char *s) {
@@ -639,6 +678,21 @@ void perror(const char *s) {
     else printf("errno %d\n", errno);
 }
 
+static int fs_errno(int r) {
+    switch (r) {
+        case RMI_ERR_INVAL: return EINVAL;
+        case RMI_ERR_NOMEM: return ENOMEM;
+        case RMI_ERR_NOENT: return ENOENT;
+        case RMI_ERR_EXIST: return EEXIST;
+        case RMI_ERR_ACCESS: return EACCES;
+        case RMI_ERR_PERM: return EPERM;
+        case RMI_ERR_BUSY: return EBUSY;
+        case RMI_ERR_TOOBIG: return ENOSPC;
+        case RMI_ERR_NOSYS: return ENOSYS;
+        default: return EIO;
+    }
+}
+
 static long fs_call(const char *fn, const rmi_value_t *a, int n, int64_t *out) {
     rmi_space_t sp = space_named(&sp_fs, "fs");
     if (!sp) return -1;
@@ -647,7 +701,7 @@ static long fs_call(const char *fn, const rmi_value_t *a, int n, int64_t *out) {
     int nret = 0;
     int r = rmi_call(sp, fn, a, n, ret, 1, &nret);
     if (r != RMI_OK) {
-        errno = EIO;
+        errno = fs_errno(r);
         return -1;
     }
     if (out) *out = nret > 0 ? ret[0].u.i : 0;
@@ -701,7 +755,7 @@ long read(int fd, void *buf, size_t n) {
     int nret = 0;
     int r = rmi_call(sp, "read", a, 2, ret, 1, &nret);
     if (r != RMI_OK) {
-        errno = EIO;
+        errno = fs_errno(r);
         return -1;
     }
     long got = 0;
@@ -713,26 +767,34 @@ long read(int fd, void *buf, size_t n) {
     return got;
 }
 
+#define FS_CHUNK 60000
+
 long write(int fd, const void *buf, size_t n) {
     rmi_space_t sp = space_named(&sp_fs, "fs");
     if (!sp) return -1;
-    rmi_value_t a[2], ret[1];
-    memset(a, 0, sizeof(a));
-    memset(ret, 0, sizeof(ret));
-    a[0].type = RMI_INT;
-    a[0].u.i = fd;
-    a[1].type = RMI_BYTES;
-    a[1].u.b.data = (const uint8_t *)buf;
-    a[1].u.b.len = (uint32_t)n;
-    int nret = 0;
-    int r = rmi_call(sp, "write", a, 2, ret, 1, &nret);
-    if (r != RMI_OK) {
-        errno = EIO;
-        return -1;
+    long total = 0;
+    while ((size_t)total < n) {
+        size_t chunk = n - (size_t)total > FS_CHUNK ? FS_CHUNK : n - (size_t)total;
+        rmi_value_t a[2], ret[1];
+        memset(a, 0, sizeof(a));
+        memset(ret, 0, sizeof(ret));
+        a[0].type = RMI_INT;
+        a[0].u.i = fd;
+        a[1].type = RMI_BYTES;
+        a[1].u.b.data = (const uint8_t *)buf + total;
+        a[1].u.b.len = (uint32_t)chunk;
+        int nret = 0;
+        int r = rmi_call(sp, "write", a, 2, ret, 1, &nret);
+        if (r != RMI_OK) {
+            errno = fs_errno(r);
+            return total ? total : -1;
+        }
+        long done = nret > 0 ? (long)ret[0].u.i : 0;
+        if (nret > 0) rmi_value_free(&ret[0]);
+        if (done <= 0) break;
+        total += done;
     }
-    long done = nret > 0 ? (long)ret[0].u.i : 0;
-    if (nret > 0) rmi_value_free(&ret[0]);
-    return done;
+    return total;
 }
 
 long lseek(int fd, long off, int whence) {
@@ -1041,35 +1103,43 @@ int setvbuf(FILE *f, char *buf, int mode, size_t size) {
 
 double strtod(const char *s, char **end) {
     if (!s) return 0.0;
+    const char *start = s;
     while (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r') s++;
     int neg = 0;
     if (*s == '-' || *s == '+') neg = *s++ == '-';
     uint64_t mant = 0;
-    int digits = 0;
+    int kept = 0;
+    int before_point = 0;
     for (; *s >= '0' && *s <= '9'; s++) {
+        before_point++;
+        if (mant > (UINT64_MAX - 9) / 10) continue;
         mant = mant * 10 + (uint64_t)(*s - '0');
-        digits++;
+        kept++;
     }
-    int frac_digits = 0;
     if (*s == '.') {
         s++;
         for (; *s >= '0' && *s <= '9'; s++) {
+            if (mant > (UINT64_MAX - 9) / 10) continue;
             mant = mant * 10 + (uint64_t)(*s - '0');
-            digits++;
-            frac_digits++;
+            kept++;
         }
     }
     int exp = 0;
-    int exp_neg = 0;
     if (*s == 'e' || *s == 'E') {
+        const char *exp_at = s;
         s++;
+        int exp_neg = 0;
         if (*s == '-' || *s == '+') exp_neg = *s++ == '-';
-        for (; *s >= '0' && *s <= '9'; s++) exp = exp * 10 + (*s - '0');
-        if (exp_neg) exp = -exp;
+        const char *digits_at = s;
+        for (; *s >= '0' && *s <= '9'; s++) {
+            if (exp < 100000) exp = exp * 10 + (*s - '0');
+        }
+        if (s == digits_at) s = exp_at;
+        else if (exp_neg) exp = -exp;
     }
-    if (end) *end = (char *)(digits ? s : (const char *)s);
+    if (end) *end = (char *)(kept ? s : start);
     double v = (double)mant;
-    int e = exp - frac_digits;
+    int e = exp + before_point - kept;
     while (e > 0) {
         v *= 10.0;
         e--;
@@ -1078,6 +1148,7 @@ double strtod(const char *s, char **end) {
         v /= 10.0;
         e++;
     }
+    if (v == HUGE_VAL || (mant && v == 0.0)) errno = ERANGE;
     return neg ? -v : v;
 }
 
@@ -1280,8 +1351,8 @@ static int days_from_civil(int y, unsigned m, unsigned d) {
 
 static struct tm tm_buf;
 
-struct tm *gmtime(const time_t *t) {
-    if (!t) return NULL;
+struct tm *gmtime_r(const time_t *t, struct tm *out) {
+    if (!t || !out) return NULL;
     int64_t days = *t / 86400;
     int64_t secs = *t % 86400;
     if (secs < 0) {
@@ -1291,21 +1362,40 @@ struct tm *gmtime(const time_t *t) {
     int y;
     unsigned m, d;
     civil_from_days(days, &y, &m, &d);
-    tm_buf.tm_year = y - 1900;
-    tm_buf.tm_mon = (int)m - 1;
-    tm_buf.tm_mday = (int)d;
-    tm_buf.tm_hour = (int)(secs / 3600);
-    tm_buf.tm_min = (int)((secs % 3600) / 60);
-    tm_buf.tm_sec = (int)(secs % 60);
-    tm_buf.tm_wday = (int)((days % 7 + 11) % 7);
-    int yday = days - days_from_civil(y, 1, 1);
-    tm_buf.tm_yday = yday;
-    tm_buf.tm_isdst = 0;
-    return &tm_buf;
+    out->tm_year = y - 1900;
+    out->tm_mon = (int)m - 1;
+    out->tm_mday = (int)d;
+    out->tm_hour = (int)(secs / 3600);
+    out->tm_min = (int)((secs % 3600) / 60);
+    out->tm_sec = (int)(secs % 60);
+    out->tm_wday = (int)((days % 7 + 11) % 7);
+    out->tm_yday = (int)(days - days_from_civil(y, 1, 1));
+    out->tm_isdst = 0;
+    return out;
+}
+
+struct tm *gmtime(const time_t *t) {
+    return gmtime_r(t, &tm_buf);
+}
+
+struct tm *localtime_r(const time_t *t, struct tm *out) {
+    return gmtime_r(t, out);
 }
 
 struct tm *localtime(const time_t *t) {
-    return gmtime(t);
+    return gmtime_r(t, &tm_buf);
+}
+
+time_t mktime(struct tm *tm) {
+    if (!tm) return -1;
+    time_t t = (time_t)days_from_civil(tm->tm_year + 1900, (unsigned)tm->tm_mon + 1, (unsigned)tm->tm_mday) * 86400 +
+               tm->tm_hour * 3600 + tm->tm_min * 60 + tm->tm_sec;
+    struct tm norm;
+    if (gmtime_r(&t, &norm)) {
+        tm->tm_wday = norm.tm_wday;
+        tm->tm_yday = norm.tm_yday;
+    }
+    return t;
 }
 
 static const char *wkday[] = { "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday" };

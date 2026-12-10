@@ -116,7 +116,7 @@ static void publish_device(const char *event, struct usb_device *d, uint8_t port
     v[2].u.i = port;
     v[3].type = RMI_STR;
     v[3].u.s = d && d->product_str[0] ? d->product_str : (d ? d->vendor_str : "");
-    rmi_publish(sp, event, v, 4);
+    rmi_publish_kernel(sp, event, v, 4);
 }
 
 static void usb_event_handler(const usb_event_t *evt, void *ctx) {
@@ -134,7 +134,7 @@ static void usb_event_handler(const usb_event_t *evt, void *ctx) {
         v[0].u.i = evt->port;
         v[1].type = RMI_INT;
         v[1].u.i = evt->completion_code;
-        rmi_publish(sp, "port_change", v, 2);
+        rmi_publish_kernel(sp, "port_change", v, 2);
     }
 }
 
