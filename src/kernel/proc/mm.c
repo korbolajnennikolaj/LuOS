@@ -95,6 +95,7 @@ static void mm_release_range(struct mm *mm, uint64_t start, uint64_t end, bool f
                 mm->resident_pages -= (uint64_t)n;
             }
         }
+        if (next <= va) break;
         va = next;
     }
 }
@@ -138,6 +139,7 @@ static int vma_split(struct mm *mm, uint64_t addr) {
 
     struct vma right = *v;
     uint64_t delta = addr - v->start;
+    uint64_t old_end = v->end;
     right.start = addr;
     if (right.kind == VMA_FILE || right.kind == VMA_SHARED) {
         right.file_off += delta;
@@ -149,7 +151,10 @@ static int vma_split(struct mm *mm, uint64_t addr) {
     v->end = addr;
     if (v->kind == VMA_FILE && v->file_bytes > delta) v->file_bytes = delta;
     int r = vma_insert_at(mm, i + 1, &right);
-    if (r && right.file) ufile_put(right.file);
+    if (r) {
+        mm->vmas[i].end = old_end;
+        if (right.file) ufile_put(right.file);
+    }
     return r;
 }
 

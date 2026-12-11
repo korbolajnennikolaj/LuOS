@@ -38,6 +38,8 @@ static uint64_t cpu_gdt[GDT_MAX_CPUS][GDT_ENTRIES] __attribute__((aligned(16)));
 static struct tss64 cpu_tss[GDT_MAX_CPUS] __attribute__((aligned(16)));
 static struct gdtr cpu_gdtr[GDT_MAX_CPUS];
 static uint8_t cpu_df_stack[GDT_MAX_CPUS][IST_STACK_SIZE] __attribute__((aligned(16)));
+static uint8_t cpu_nmi_stack[GDT_MAX_CPUS][IST_STACK_SIZE] __attribute__((aligned(16)));
+static uint8_t cpu_mc_stack[GDT_MAX_CPUS][IST_STACK_SIZE] __attribute__((aligned(16)));
 static struct cpu_local cpu_locals[GDT_MAX_CPUS] __attribute__((aligned(64)));
 
 extern void syscall_entry(void);
@@ -106,6 +108,8 @@ void gdt_init_cpu(int cpu) {
     struct tss64 *t = &cpu_tss[cpu];
     for (unsigned i = 0; i < sizeof(*t); i++) ((uint8_t *)t)[i] = 0;
     t->ist[0] = (uint64_t)&cpu_df_stack[cpu][IST_STACK_SIZE];
+    t->ist[1] = (uint64_t)&cpu_nmi_stack[cpu][IST_STACK_SIZE];
+    t->ist[2] = (uint64_t)&cpu_mc_stack[cpu][IST_STACK_SIZE];
     t->iomap_base = sizeof(*t);
 
     uint64_t base = (uint64_t)t;

@@ -160,6 +160,11 @@ static void isr_dispatch(struct registers *regs)
 {
     uint64_t vec = regs->int_no;
 
+    if (vec == 2) {
+        static volatile uint64_t nmi_count;
+        __atomic_fetch_add(&nmi_count, 1, __ATOMIC_RELAXED);
+        return;
+    }
     if (vec == 14 && vmm_vmemmap_fault(read_cr2())) return;
     if (vec == 14 && user_fault(regs, read_cr2())) return;
     if (vec < 32 && (regs->cs & 3) == 3) {
@@ -203,6 +208,10 @@ static void isr_dispatch(struct registers *regs)
             case 13:
                 code = PANIC_CODE_GENERAL;
                 msg = "General Protection Fault (#GP)";
+                break;
+            case 18:
+                code = PANIC_CODE_GENERAL;
+                msg = "Machine Check (#MC)";
                 break;
             case 14:
                 code = PANIC_CODE_PAGE_FAULT;

@@ -947,11 +947,16 @@ int rmi_export_script(rmi_space_t h, const char *fn, struct rmi_host *rt, int cb
     struct rmi_symbol *sym = rmi_sym_find_kind(sp, fn, RMI_SYM_FUNC);
     int r = RMI_OK;
     if (!sym) {
-        sym = rmi_sym_add(sp, fn, RMI_SYM_FUNC, RMI_NIL, 0, who);
-        if (!sym) r = RMI_ERR_NOSPACE;
-        else sym->flags |= RMI_SYM_UNDECLARED;
+        if (sp->kind == RMI_NAMED && sp->owner != who) r = RMI_ERR_PERM;
+        else {
+            sym = rmi_sym_add(sp, fn, RMI_SYM_FUNC, RMI_NIL, 0, who);
+            if (!sym) r = RMI_ERR_NOSPACE;
+            else sym->flags |= RMI_SYM_UNDECLARED;
+        }
     } else if (sym->kind != RMI_SYM_FUNC) {
         r = RMI_ERR_INVAL;
+    } else if (sym->host == RMI_HOST_KERNEL && who != RMI_PRINCIPAL_KERNEL) {
+        r = RMI_ERR_PERM;
     } else if (sp->rt != rt && rmi_access_check(sym, who, true) != RMI_OK) {
         r = RMI_ERR_ACCESS;
     }
@@ -981,11 +986,16 @@ static int export_binary(rmi_space_t h, const char *fn, rmi_principal_t who, con
     struct rmi_symbol *sym = rmi_sym_find_kind(sp, fn, RMI_SYM_FUNC);
     int r = RMI_OK;
     if (!sym) {
-        sym = rmi_sym_add(sp, fn, RMI_SYM_FUNC, RMI_NIL, 0, who);
-        if (!sym) r = RMI_ERR_NOSPACE;
-        else sym->flags |= RMI_SYM_UNDECLARED;
+        if (sp->kind == RMI_NAMED && sp->owner != who) r = RMI_ERR_PERM;
+        else {
+            sym = rmi_sym_add(sp, fn, RMI_SYM_FUNC, RMI_NIL, 0, who);
+            if (!sym) r = RMI_ERR_NOSPACE;
+            else sym->flags |= RMI_SYM_UNDECLARED;
+        }
     } else if (sym->kind != RMI_SYM_FUNC) {
         r = RMI_ERR_INVAL;
+    } else if (sym->host == RMI_HOST_KERNEL && who != RMI_PRINCIPAL_KERNEL) {
+        r = RMI_ERR_PERM;
     } else if (check && rmi_access_check(sym, who, true) != RMI_OK) {
         r = RMI_ERR_ACCESS;
     }

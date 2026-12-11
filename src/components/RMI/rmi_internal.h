@@ -148,6 +148,7 @@ struct rmi_ring_item {
 struct rmi_future {
     int used;
     volatile int refs;
+    int ready;
     int64_t id;
     volatile int done;
     rmi_principal_t caller;

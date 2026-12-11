@@ -188,7 +188,7 @@ struct stack_builder {
 };
 
 static uint64_t sb_push_bytes(struct stack_builder *sb, const void *data, uint64_t n) {
-    if (sb->used + n > sb->size) return 0;
+    if (n > sb->size - sb->used) return 0;
     sb->used += n;
     memcpy(sb->buf + sb->size - sb->used, data, n);
     return sb->top_user - sb->used;
@@ -266,6 +266,20 @@ int elf_exec_file(struct process *p, struct ufile *f, const char *display, int a
         r = -LX_E2BIG;
         goto out;
     }
+    for (int i = 0; i < argc; i++) {
+        if (!argp[i]) {
+            kfree(sb.buf);
+            r = -LX_E2BIG;
+            goto out;
+        }
+    }
+    for (int i = 0; i < envc; i++) {
+        if (!envpp[i]) {
+            kfree(sb.buf);
+            r = -LX_E2BIG;
+            goto out;
+        }
+    }
 
     struct cpuid_result c1 = cpuid(1, 0);
     uint64_t auxv[][2] = {
@@ -313,7 +327,12 @@ int elf_exec_file(struct process *p, struct ufile *f, const char *display, int a
         vec[k++] = auxv[i][0];
         vec[k++] = auxv[i][1];
     }
-    sb_push_bytes(&sb, vec, words * 8);
+    if (!sb_push_bytes(&sb, vec, words * 8)) {
+        kfree(vec);
+        kfree(sb.buf);
+        r = -LX_E2BIG;
+        goto out;
+    }
     kfree(vec);
 
     r = copy_to_user(sb.top_user - sb.used, sb.buf + sb.size - sb.used, sb.used);

@@ -71,23 +71,24 @@ void rmi_value_clear(rmi_value_t *v) {
 
 int rmi_value_dup(const rmi_value_t *src, rmi_value_t *dst) {
     if (!src || !dst) return RMI_ERR_INVAL;
-    *dst = *src;
+    rmi_value_t tmp = *src;
     if (src->type == RMI_STR && src->u.s) {
         size_t n = src->u.b.len ? src->u.b.len : strnlen(src->u.s, RMI_MAX_BYTES);
         char *p = kmalloc(n + 1);
         if (!p) return RMI_ERR_NOMEM;
         memcpy(p, src->u.s, n);
         p[n] = '\0';
-        dst->u.s = p;
-        dst->u.b.len = (uint32_t)n;
+        tmp.u.s = p;
+        tmp.u.b.len = (uint32_t)n;
     } else if (src->type == RMI_BYTES && src->u.b.len) {
         uint8_t *p = kmalloc(src->u.b.len);
         if (!p) return RMI_ERR_NOMEM;
         memcpy(p, src->u.b.data, src->u.b.len);
-        dst->u.b.data = p;
+        tmp.u.b.data = p;
     } else if (src->type == RMI_BYTES) {
-        dst->u.b.data = NULL;
+        tmp.u.b.data = NULL;
     }
+    *dst = tmp;
     return RMI_OK;
 }
 

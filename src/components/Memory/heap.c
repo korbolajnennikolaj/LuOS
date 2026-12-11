@@ -497,7 +497,7 @@ uint64_t heap_get_grow_count(void) { return heap_grow_count; }
 
 static void* kmalloc_impl(size_t size)
 {
-    if (size == 0) return NULL;
+    if (size == 0 || size > SIZE_MAX - ALIGN_MASK) return NULL;
 
     size = ALIGN_UP(size);
 
@@ -518,13 +518,19 @@ static void* kmalloc_impl(size_t size)
 
 static void* kmalloc_aligned_impl(size_t size, size_t align)
 {
-    if (size == 0) return NULL;
+    if (size == 0 || align > SIZE_MAX / 2) return NULL;
     if (align <= ALIGN) return kmalloc_impl(size);
     if (align & (align - 1)) return NULL;
 
+    if (size > SIZE_MAX - ALIGN_MASK) return NULL;
     size = ALIGN_UP(size);
 
-    size_t need = size + 2 * align + 2 * BLOCK_SIZE + 2 * MIN_SPLIT;
+    size_t extra = 2 * align;
+    if (extra > SIZE_MAX - (2 * BLOCK_SIZE + 2 * MIN_SPLIT)) return NULL;
+    extra += 2 * BLOCK_SIZE + 2 * MIN_SPLIT;
+    if (size > SIZE_MAX - extra) return NULL;
+
+    size_t need = size + extra;
     block_t *b = size_find_best(need);
     if (!b && heap_grow_locked(need)) b = size_find_best(need);
     if (!b) return NULL;
@@ -599,7 +605,7 @@ static int block_check(block_t *b, const void *ptr, void *caller)
         return -1;
     }
     uintptr_t end = (uintptr_t)b + BLOCK_SIZE + b->size;
-    if (end < heap_end && ((block_t *)end)->magic != BLOCK_MAGIC) {
+    if (end > (uintptr_t)b && end < heap_end && ((block_t *)end)->magic != BLOCK_MAGIC) {
         uint64_t *n = (uint64_t *)end;
         LOG_ERROR("heap: write past the end of %p (%llu bytes) detected when %p freed or resized it; next header "
                   "%016llx %016llx %016llx %016llx | %016llx %016llx", ptr, (unsigned long long)b->size, caller,
@@ -656,6 +662,7 @@ void* krealloc(void* ptr, size_t size)
 {
     if (!ptr) return kmalloc(size);
     if (size == 0) { kfree(ptr); return NULL; }
+    if (size > SIZE_MAX - ALIGN_MASK) return NULL;
 
     size = ALIGN_UP(size);
 
@@ -663,6 +670,11 @@ void* krealloc(void* ptr, size_t size)
 
     block_t *b = DATA_BLOCK(ptr);
     if (block_check(b, ptr, __builtin_return_address(0))) {
+        spin_unlock_irqrestore(&heap_lock, flags);
+        return NULL;
+    }
+    if (b->is_free) {
+        LOG_WARNING("krealloc of freed block %p ignored", ptr);
         spin_unlock_irqrestore(&heap_lock, flags);
         return NULL;
     }
@@ -697,7 +709,9 @@ void* krealloc(void* ptr, size_t size)
         }
     }
 
-    void *new_ptr = kmalloc_impl(size);
+    size_t align = (uintptr_t)ptr ? (size_t)1UL << __builtin_ctzll((uintptr_t)ptr) : 1;
+    if (align > 4096) align = 4096;
+    void *new_ptr = kmalloc_aligned_impl(size, align);
     if (!new_ptr) {
         spin_unlock_irqrestore(&heap_lock, flags);
         LOG_WARNING("krealloc(%p, %llu) failed", ptr, (unsigned long long)size);

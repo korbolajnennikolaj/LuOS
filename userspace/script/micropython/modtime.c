@@ -19,6 +19,7 @@
 #include "py/mphal.h"
 
 #include "mp_kernel.h"
+#include "mphalport.h"
 
 // time.sleep(seconds) — seconds may be a float
 static mp_obj_t mod_time_sleep(mp_obj_t seconds_obj) {
@@ -55,7 +56,7 @@ static mp_obj_t mod_time_ticks_ms(void) {
 static MP_DEFINE_CONST_FUN_OBJ_0(mod_time_ticks_ms_obj, mod_time_ticks_ms);
 
 static mp_obj_t mod_time_ticks_us(void) {
-    return mp_obj_new_int_from_uint(mp_kernel_uptime_ms() * 1000);
+    return mp_obj_new_int_from_uint(mp_hal_ticks_us());
 }
 static MP_DEFINE_CONST_FUN_OBJ_0(mod_time_ticks_us_obj, mod_time_ticks_us);
 

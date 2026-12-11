@@ -53,5 +53,6 @@ typedef struct panic_info {
 } panic_info;
 
 void panic(struct panic_info* info);
+void panic_init(void);
 
 #endif

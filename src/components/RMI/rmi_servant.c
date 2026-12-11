@@ -77,22 +77,29 @@ void rmi_servant_stop(struct rmi_space *sp) {
         return;
     }
     int alive = srv->alive;
+    int pid = alive && srv->proc ? srv->proc->pid : 0;
     srv->stopping = 1;
     srv->attached = 0;
     fail_all_locked(srv, RMI_ERR_NOTLOADED);
     sp->loaded = 0;
     rmi_space_unlock(sp, f);
-    if (alive) {
+    if (alive && pid) {
+        struct process *p = proc_find_pid_ref(pid);
+        if (!p) return;
         int others = 0;
         uint64_t g = spin_lock_irqsave(&rmi_lock);
         for (int i = 0; i < RMI_MAX_SERVANTS; i++)
-            if (servants[i] && servants[i] != srv && servants[i]->proc == srv->proc && servants[i]->alive) others++;
+            if (servants[i] && servants[i] != srv && servants[i]->alive && servants[i]->proc == p) others++;
         spin_unlock_irqrestore(&rmi_lock, g);
         if (others) {
+            f = rmi_space_lock(sp);
             srv->alive = 0;
+            rmi_space_unlock(sp, f);
+            proc_put(p);
             return;
         }
-        proc_kill(srv->proc, 0);
+        proc_kill(p, 0);
+        proc_put(p);
         for (int i = 0; i < 400 && srv->alive; i++) scheduler_sleep_ms(5);
         if (srv->alive) LOG_WARNING("rmi: '%s': servant '%s' did not exit on stop", sp->name, sp->impl);
     }
@@ -188,10 +195,22 @@ static int servant_spawn(struct rmi_space *sp, const char *exe) {
     }
     int done = __atomic_load_n(&p->done, __ATOMIC_ACQUIRE) ? 1 : 0;
     f = rmi_space_lock(sp);
+    if (__atomic_load_n(&p->done, __ATOMIC_ACQUIRE)) done = 1;
+    if (done) {
+        srv->proc = NULL;
+        srv->alive = 0;
+        srv->attached = 0;
+        srv->stopping = 0;
+        sp->spawning = 0;
+        sp->spawner = NULL;
+        rmi_space_unlock(sp, f);
+        proc_put(p);
+        return RMI_ERR_IO;
+    }
     srv->proc = p;
-    if (!done) srv->spawned = 1;
+    srv->spawned = 1;
     if (!srv->attached) {
-        srv->alive = done ? 0 : 1;
+        srv->alive = 1;
         srv->attached = 0;
     }
     srv->stopping = 0;
@@ -294,6 +313,7 @@ void rmi_proc_exit_hook(struct process *p) {
         srv->alive = 0;
         srv->attached = 0;
         srv->stopping = 0;
+        srv->proc = NULL;
         fail_all_locked(srv, RMI_ERR_CALLBACK);
         srv->sp->loaded = 0;
         if (srv->spawned) {
@@ -407,6 +427,9 @@ int rmi_servant_call_timeout(struct rmi_space *sp, const char *fn, rmi_principal
         if (!ready) return RMI_ERR_NOTLOADED;
     }
     if (!fn || !fn[0]) return RMI_ERR_NOENT;
+
+    struct task *me = current_task();
+    if (me && me->proc && srv->proc == (struct process *)me->proc) return RMI_ERR_LOOP;
 
     int size = rmi_wire_size(args, nargs);
     if (size < 0) return size;

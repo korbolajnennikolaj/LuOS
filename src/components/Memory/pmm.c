@@ -144,6 +144,7 @@ void pmm_init(void) {
             _pmm_free_region(e->base, e->length);
     }
 
+    _pmm_reserve_region(0, PAGE_SIZE);
     _pmm_reserve_region(_virt_to_phys((uint64_t)pmm_bitmap), pmm_bitmap_size);
 
     if (kernel_address_request.response) {

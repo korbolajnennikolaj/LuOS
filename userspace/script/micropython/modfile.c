@@ -187,6 +187,12 @@ mp_obj_t mp_builtin_open(size_t n_args, const mp_obj_t *args, mp_map_t *kwargs) 
     if (create) flags |= O_CREAT;
     if (truncate) flags |= O_TRUNC;
     if (append) flags |= O_APPEND;
+    for (const char *p = mode; *p; p++) {
+        if (*p == '+') {
+            flags = O_RDWR | (create ? O_CREAT : 0) | (truncate ? O_TRUNC : 0) | (append ? O_APPEND : 0);
+            break;
+        }
+    }
 
     int fd = open(path, flags, 0644);
     if (fd < 0) mp_raise_OSError(errno_to_mp(errno));

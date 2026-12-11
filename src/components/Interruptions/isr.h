@@ -18,6 +18,7 @@ extern void *const isr_stub_table[256];
 
 #define IRQ_VECTOR_TLB_SHOOTDOWN 0x42
 #define IRQ_VECTOR_RESCHEDULE 0x43
+#define IRQ_VECTOR_HALT 0x44
 #define IRQ_VECTOR_DYN_BASE 0x70
 #define IRQ_VECTOR_DYN_LAST 0xEF
 

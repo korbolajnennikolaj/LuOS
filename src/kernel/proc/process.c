@@ -289,6 +289,13 @@ static int proc_spawn_impl(const char *path, const char *name, struct ufile *img
         c->envp[i] = kstrdup_n(envp[i]);
         if (c->envp[i]) c->envc++;
     }
+    if (c->argc != argc || c->envc != envc) {
+        spawn_ctx_free(c);
+        fd_close_all(p);
+        mm_destroy(&p->mm);
+        kfree(p);
+        return -LX_ENOMEM;
+    }
     c->img = img ? ufile_get(img) : NULL;
 
     p->threads = 1;
@@ -317,9 +324,10 @@ static int proc_spawn_impl(const char *path, const char *name, struct ufile *img
         return err;
     }
 
+    int pid = p->pid;
     if (out) *out = p;
     else proc_put(p);
-    return p->pid;
+    return pid;
 }
 
 int proc_spawn_as(struct process *parent, const char *path, int argc, const char *const *argv, int envc,
@@ -366,8 +374,11 @@ int proc_spawn(const char *path, int argc, const char *const *argv, int envc, co
 }
 
 int proc_wait(struct process *p, int *status) {
-    while (!__atomic_load_n(&p->done, __ATOMIC_ACQUIRE))
+    while (!__atomic_load_n(&p->done, __ATOMIC_ACQUIRE)) {
+        struct task *t = current_task();
+        if (t && t->kill_pending) return -LX_EINTR;
         scheduler_wait((void *)p, &p->done, 100);
+    }
     if (status) *status = p->exit_code;
     return p->pid;
 }

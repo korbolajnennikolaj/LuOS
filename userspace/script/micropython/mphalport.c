@@ -30,11 +30,12 @@ void mp_hal_stdout_tx_str(const char *str) {
 }
 
 void mp_hal_stdout_tx_strn_cooked(const char *str, size_t len) {
-    for (size_t i = 0; i < len; i++) {
-        if (str[i] == '\n') {
-            mp_hal_stdout_tx_strn("\r\n", 2);
-        } else {
-            mp_hal_stdout_tx_strn(&str[i], 1);
+    size_t start = 0;
+    for (size_t i = 0; i <= len; i++) {
+        if (i == len || str[i] == '\n') {
+            if (i > start) mp_hal_stdout_tx_strn(str + start, i - start);
+            if (i < len) mp_hal_stdout_tx_strn("\r\n", 2);
+            start = i + 1;
         }
     }
 }
@@ -85,5 +86,10 @@ void mp_hal_delay_ms(mp_uint_t ms) {
 }
 
 void mp_hal_delay_us(mp_uint_t us) {
-    if (us >= 2000) sleep_ms((uint64_t)(us / 1000));
+    if (us < 1000) {
+        uint64_t end = monotonic_ns() + (uint64_t)us * 1000ULL;
+        while ((int64_t)(monotonic_ns() - end) < 0) asm volatile("pause");
+        return;
+    }
+    sleep_ms(((uint64_t)us + 999) / 1000);
 }

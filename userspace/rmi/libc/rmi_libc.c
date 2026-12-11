@@ -100,9 +100,80 @@ static double pow10d(int n) {
     return v;
 }
 
+static void fmt_exp(struct sink *s, double v, int width, int prec, int left, int upper) {
+    if (prec < 0) prec = 6;
+    if (prec > 18) prec = 18;
+    int neg = v < 0.0;
+    if (neg) v = -v;
+    if (v != v) {
+        sink_text(s, upper ? "NAN" : "nan", 3);
+        return;
+    }
+    if (v > 1.0e308) {
+        if (neg) sink_char(s, '-');
+        sink_text(s, upper ? "INF" : "inf", 3);
+        return;
+    }
+
+    int e = 0;
+    if (v != 0.0) {
+        while (v >= 10.0) { v /= 10.0; e++; }
+        while (v < 1.0) { v *= 10.0; e--; }
+    }
+    uint64_t ip = (uint64_t)v;
+    double frac = v - (double)ip;
+    uint64_t fi = (uint64_t)(frac * pow10d(prec) + 0.5);
+    if (fi >= (uint64_t)pow10d(prec)) {
+        ip++;
+        fi = 0;
+        if (ip == 10) { ip = 1; e++; }
+    }
+
+    char body[64];
+    size_t o = 0;
+    if (neg) body[o++] = '-';
+    body[o++] = (char)('0' + ip);
+    if (prec > 0) {
+        body[o++] = '.';
+        char fpart[32];
+        size_t fl = utoa(fi, 10, 0, fpart);
+        for (int i = (int)fl; i < prec; i++) body[o++] = '0';
+        for (size_t i = 0; i < fl; i++) body[o++] = fpart[i];
+    }
+    body[o++] = upper ? 'E' : 'e';
+    int ea = e < 0 ? -e : e;
+    body[o++] = e < 0 ? '-' : '+';
+    if (ea >= 100) {
+        body[o++] = (char)('0' + ea / 100);
+        body[o++] = (char)('0' + (ea / 10) % 10);
+        body[o++] = (char)('0' + ea % 10);
+    } else {
+        body[o++] = (char)('0' + ea / 10);
+        body[o++] = (char)('0' + ea % 10);
+    }
+    body[o] = '\0';
+    if (!left) pad(s, width, 0, 0, o);
+    sink_text(s, body, o);
+    if (left) pad(s, width, 0, 0, o);
+}
+
 static void fmt_float(struct sink *s, double v, int width, int prec, int left) {
     if (prec < 0) prec = 6;
     if (prec > 18) prec = 18;
+    if (v != v) {
+        sink_text(s, "nan", 3);
+        return;
+    }
+    if (v > 1.0e308 || v < -1.0e308) {
+        if (v < 0) sink_char(s, '-');
+        sink_text(s, "inf", 3);
+        return;
+    }
+    if (v >= 1.0e19 || v <= -1.0e19) {
+        fmt_exp(s, v, width, prec, left, 0);
+        return;
+    }
+
     int neg = v < 0.0;
     if (neg) v = -v;
     uint64_t ip = (uint64_t)v;
@@ -118,15 +189,56 @@ static void fmt_float(struct sink *s, double v, int width, int prec, int left) {
     size_t il = utoa(ip, 10, 0, ipart);
     if (neg) body[o++] = '-';
     for (size_t i = 0; i < il; i++) body[o++] = ipart[i];
-    body[o++] = '.';
-    char fpart[32];
-    size_t fl = utoa(fi, 10, 0, fpart);
-    for (int i = (int)fl; i < prec; i++) body[o++] = '0';
-    for (size_t i = 0; i < fl; i++) body[o++] = fpart[i];
+    if (prec > 0) {
+        body[o++] = '.';
+        char fpart[32];
+        size_t fl = utoa(fi, 10, 0, fpart);
+        for (int i = (int)fl; i < prec; i++) body[o++] = '0';
+        for (size_t i = 0; i < fl; i++) body[o++] = fpart[i];
+    }
     body[o] = '\0';
     if (!left) pad(s, width, 0, 0, o);
     sink_text(s, body, o);
     if (left) pad(s, width, 0, 0, o);
+}
+
+static void fmt_general(struct sink *s, double v, int width, int prec, int left, int upper) {
+    if (prec < 0) prec = 6;
+    if (prec == 0) prec = 1;
+    if (v != v) {
+        sink_text(s, upper ? "NAN" : "nan", 3);
+        return;
+    }
+    if (v > 1.0e308 || v < -1.0e308) {
+        if (v < 0) sink_char(s, '-');
+        sink_text(s, upper ? "INF" : "inf", 3);
+        return;
+    }
+
+    int neg = v < 0.0;
+    double a = neg ? -v : v;
+    int e = 0;
+    if (a != 0.0) {
+        double t = a;
+        while (t >= 10.0) { t /= 10.0; e++; }
+        while (t < 1.0) { t *= 10.0; e--; }
+    }
+    if (e < -4 || e >= prec) {
+        fmt_exp(s, neg ? -a : a, width, prec - 1, left, upper);
+        return;
+    }
+
+    int fp = prec - 1 - e;
+    if (fp < 0) fp = 0;
+    char tmp[64];
+    struct sink ts = { tmp, sizeof(tmp), 0 };
+    fmt_float(&ts, neg ? -a : a, 0, fp, 0);
+    size_t len = ts.used;
+    while (len > 0 && tmp[len - 1] == '0') len--;
+    if (len > 0 && tmp[len - 1] == '.') len--;
+    if (!left) pad(s, width, 0, 0, len);
+    sink_text(s, tmp, len);
+    if (left) pad(s, width, 0, 0, len);
 }
 
 static void fmt_string(struct sink *s, const char *str, int width, int prec, int left) {
@@ -234,10 +346,18 @@ int vsnprintf(char *buf, size_t cap, const char *fmt, va_list ap) {
         } else if (c == 's') {
             const char *str = va_arg(ap, const char *);
             fmt_string(&s, str, width, prec, left);
-        } else if (c == 'f' || c == 'F' || c == 'g' || c == 'G') {
+        } else if (c == 'f' || c == 'F') {
             double v = va_arg(ap, double);
             if (space && v >= 0) sink_char(&s, ' ');
             fmt_float(&s, v, width, prec, left);
+        } else if (c == 'e' || c == 'E') {
+            double v = va_arg(ap, double);
+            if (space && v >= 0) sink_char(&s, ' ');
+            fmt_exp(&s, v, width, prec, left, c == 'E');
+        } else if (c == 'g' || c == 'G') {
+            double v = va_arg(ap, double);
+            if (space && v >= 0) sink_char(&s, ' ');
+            fmt_general(&s, v, width, prec, left, c == 'G');
         } else if (c == 'n') {
             int *out = va_arg(ap, int *);
             if (out) *out = (int)s.used;
@@ -495,6 +615,7 @@ static void heap_add(struct block *b) {
 }
 
 static int heap_grow(size_t need) {
+    if (need > (size_t)1 << 30) return 0;
     size_t bytes = need + sizeof(struct block) + 32;
     bytes = (bytes + heap_page - 1) & ~(heap_page - 1);
     if (bytes > (size_t)1 << 30) return 0;
@@ -522,7 +643,9 @@ static void heap_split(struct block *b, size_t need) {
 
 void *malloc(size_t n) {
     if (!n) n = 1;
+    if (n > (size_t)-16) return NULL;
     size_t need = (n + 15) & ~(size_t)15;
+    if (need < n) return NULL;
     for (struct block *b = heap_head; b; b = b->next) {
         if (!b->used && b->size >= need) {
             heap_split(b, need);
@@ -545,12 +668,14 @@ void free(void *p) {
     if (!p) return;
     struct block *b = (struct block *)((uint8_t *)p - sizeof(struct block));
     b->used = 0;
-    if (b->next && !b->next->used) {
+    if (b->next && !b->next->used &&
+        (uint8_t *)b + sizeof(struct block) + b->size == (uint8_t *)b->next) {
         b->size += sizeof(struct block) + b->next->size;
         b->next = b->next->next;
         if (b->next) b->next->prev = b;
     }
-    if (b->prev && !b->prev->used) {
+    if (b->prev && !b->prev->used &&
+        (uint8_t *)b->prev + sizeof(struct block) + b->prev->size == (uint8_t *)b) {
         b->prev->size += sizeof(struct block) + b->size;
         b->prev->next = b->next;
         if (b->next) b->next->prev = b->prev;
@@ -558,6 +683,7 @@ void free(void *p) {
 }
 
 void *calloc(size_t n, size_t size) {
+    if (n && size > (size_t)-1 / n) return NULL;
     size_t total = n * size;
     void *p = malloc(total);
     if (p) memset(p, 0, total);
@@ -657,19 +783,71 @@ int abs(int v) {
     return v < 0 ? -v : v;
 }
 
-void qsort(void *base, size_t n, size_t size, int (*cmp)(const void *, const void *)) {
-    unsigned char *b = (unsigned char *)base;
-    unsigned char *tmp = (unsigned char *)malloc(size);
-    if (!tmp) return;
-    for (size_t i = 1; i < n; i++) {
+static void sort_swap(unsigned char *a, unsigned char *b, size_t size) {
+    while (size--) {
+        unsigned char t = *a;
+        *a++ = *b;
+        *b++ = t;
+    }
+}
+
+static void sort_insert(unsigned char *b, size_t lo, size_t hi, size_t size,
+                        int (*cmp)(const void *, const void *), unsigned char *tmp) {
+    for (size_t i = lo + 1; i <= hi; i++) {
         size_t j = i;
-        while (j > 0 && cmp(b + (j - 1) * size, b + j * size) > 0) {
-            memcpy(tmp, b + (j - 1) * size, size);
-            memmove(b + (j - 1) * size, b + j * size, size);
-            memcpy(b + j * size, tmp, size);
+        while (j > lo && cmp(b + (j - 1) * size, b + j * size) > 0) {
+            if (tmp) {
+                memcpy(tmp, b + (j - 1) * size, size);
+                memmove(b + (j - 1) * size, b + j * size, size);
+                memcpy(b + j * size, tmp, size);
+            } else {
+                sort_swap(b + (j - 1) * size, b + j * size, size);
+            }
             j--;
         }
     }
+}
+
+static void sort_quick(unsigned char *b, size_t lo, size_t hi, size_t size,
+                       int (*cmp)(const void *, const void *), unsigned char *tmp) {
+    while (lo < hi) {
+        if (hi - lo < 8) {
+            sort_insert(b, lo, hi, size, cmp, tmp);
+            return;
+        }
+        size_t mid = lo + (hi - lo) / 2;
+        if (cmp(b + mid * size, b + lo * size) < 0) sort_swap(b + mid * size, b + lo * size, size);
+        if (cmp(b + hi * size, b + mid * size) < 0) sort_swap(b + hi * size, b + mid * size, size);
+        if (cmp(b + mid * size, b + lo * size) < 0) sort_swap(b + mid * size, b + lo * size, size);
+        memcpy(tmp, b + mid * size, size);
+        sort_swap(b + mid * size, b + hi * size, size);
+        size_t store = lo;
+        for (size_t j = lo; j < hi; j++) {
+            if (cmp(b + j * size, tmp) <= 0) {
+                sort_swap(b + store * size, b + j * size, size);
+                store++;
+            }
+        }
+        sort_swap(b + store * size, b + hi * size, size);
+        if (store - lo < hi - store) {
+            sort_quick(b, lo, store ? store - 1 : lo, size, cmp, tmp);
+            lo = store + 1;
+        } else {
+            sort_quick(b, store + 1, hi, size, cmp, tmp);
+            hi = store ? store - 1 : lo;
+        }
+    }
+}
+
+void qsort(void *base, size_t n, size_t size, int (*cmp)(const void *, const void *)) {
+    unsigned char *b = (unsigned char *)base;
+    if (n < 2 || !size) return;
+    unsigned char *tmp = (unsigned char *)malloc(size);
+    if (!tmp) {
+        sort_insert(b, 0, n - 1, size, cmp, (unsigned char *)0);
+        return;
+    }
+    sort_quick(b, 0, n - 1, size, cmp, tmp);
     free(tmp);
 }
 
@@ -1026,14 +1204,14 @@ size_t fwrite(const void *ptr, size_t size, size_t n, FILE *f) {
     return (size_t)done / size;
 }
 
-int fgets(char *s, int n, FILE *f) {
-    if (!f || !s || n <= 0) return 0;
+char *fgets(char *s, int n, FILE *f) {
+    if (!f || !s || n <= 0) return NULL;
     int i = 0;
     while (i + 1 < n) {
         char ch;
         long got = read(f->fd, &ch, 1);
         if (got <= 0) {
-            if (i == 0) return 0;
+            if (i == 0) return NULL;
             f->eof = 1;
             break;
         }
@@ -1041,7 +1219,7 @@ int fgets(char *s, int n, FILE *f) {
         if (ch == '\n') break;
     }
     s[i] = '\0';
-    return i;
+    return s;
 }
 
 int fputs(const char *s, FILE *f) {
@@ -1052,9 +1230,29 @@ int fputs(const char *s, FILE *f) {
 
 int vfprintf(FILE *f, const char *fmt, va_list ap) {
     char buf[1024];
-    int n = vsnprintf(buf, sizeof(buf), fmt, ap);
-    if (f) write(f->fd, buf, (size_t)(n < (int)sizeof(buf) ? n : (int)sizeof(buf) - 1));
-    return n;
+    va_list copy;
+    va_copy(copy, ap);
+    int n = vsnprintf(buf, sizeof(buf), fmt, copy);
+    va_end(copy);
+    if (n < 0) return n;
+    if (!f) return n;
+    char *out = buf;
+    if (n >= (int)sizeof(buf)) {
+        out = malloc((size_t)n + 1);
+        if (!out) return -1;
+        vsnprintf(out, (size_t)n + 1, fmt, ap);
+    }
+    int done = 0;
+    while (done < n) {
+        long w = write(f->fd, out + done, (size_t)(n - done));
+        if (w <= 0) {
+            f->err = 1;
+            break;
+        }
+        done += (int)w;
+    }
+    if (out != buf) free(out);
+    return done;
 }
 
 int fprintf(FILE *f, const char *fmt, ...) {

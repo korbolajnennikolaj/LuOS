@@ -894,20 +894,22 @@ void scheduler_block(void *channel) {
 
 static void wake_channel(void *channel, int all) {
     struct task *list[32];
-    int n = 0;
+    int n;
 
-    uint64_t flags = spin_lock_irqsave(&g_tasks_lock);
-    for (int i = 0; i < g_task_count && n < 32; i++) {
-        struct task *t = g_tasks[i];
-        if (t->state == TASK_BLOCKED && t->wait_channel == channel) {
-            t->wait_channel = 0;
-            list[n++] = t;
-            if (!all) break;
+    do {
+        n = 0;
+        uint64_t flags = spin_lock_irqsave(&g_tasks_lock);
+        for (int i = 0; i < g_task_count && n < 32; i++) {
+            struct task *t = g_tasks[i];
+            if (t->state == TASK_BLOCKED && t->wait_channel == channel) {
+                t->wait_channel = 0;
+                list[n++] = t;
+                if (!all) break;
+            }
         }
-    }
-    spin_unlock_irqrestore(&g_tasks_lock, flags);
-
-    for (int i = 0; i < n; i++) wake_task(list[i]);
+        spin_unlock_irqrestore(&g_tasks_lock, flags);
+        for (int i = 0; i < n; i++) wake_task(list[i]);
+    } while (all && n == 32);
 }
 
 void scheduler_wake(void *channel) {
@@ -1044,27 +1046,33 @@ void scheduler_dump_stacks(const char *const *prefixes) {
 
 int scheduler_wake_matching(int (*pred)(struct task *, void *), void *ctx) {
     struct task *list[64];
-    int n = 0;
+    int n;
+    int total = 0;
 
-    uint64_t flags = spin_lock_irqsave(&g_tasks_lock);
-    for (int i = 0; i < g_task_count && n < 64; i++) {
-        struct task *t = g_tasks[i];
-        if ((t->state == TASK_BLOCKED || t->state == TASK_SLEEPING) && pred(t, ctx)) {
-            t->wait_channel = 0;
-            t->timed_wait = 0;
-            t->wait_seq++;
-            list[n++] = t;
+    do {
+        n = 0;
+        uint64_t flags = spin_lock_irqsave(&g_tasks_lock);
+        for (int i = 0; i < g_task_count && n < 64; i++) {
+            struct task *t = g_tasks[i];
+            if ((t->state == TASK_BLOCKED || t->state == TASK_SLEEPING) && pred(t, ctx)) {
+                t->wait_channel = 0;
+                t->timed_wait = 0;
+                t->wait_seq++;
+                list[n++] = t;
+            }
         }
-    }
-    spin_unlock_irqrestore(&g_tasks_lock, flags);
+        spin_unlock_irqrestore(&g_tasks_lock, flags);
 
-    for (int i = 0; i < n; i++) {
-        uint64_t f = irq_save_local();
-        sleep_list_remove(list[i]);
-        irq_restore_local(f);
-        wake_task(list[i]);
-    }
-    return n;
+        for (int i = 0; i < n; i++) {
+            uint64_t f = irq_save_local();
+            sleep_list_remove(list[i]);
+            irq_restore_local(f);
+            wake_task(list[i]);
+        }
+        total += n;
+    } while (n == 64);
+
+    return total;
 }
 
 int scheduler_snapshot(struct sched_task_info *out, int max) {

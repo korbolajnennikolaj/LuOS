@@ -5,6 +5,7 @@
 
 #include "components/Interruptions/msi.h"
 #include "components/logger.h"
+#include "components/panic.h"
 #include "isr.h"
 
 static struct idt_entry idt[256] __attribute__((aligned(16)));
@@ -35,8 +36,11 @@ void init_idt(void) {
         idt_set_gate((uint8_t)i, isr_stub_table[i], 0x8E);
     }
     idt[8].ist = 1;
+    idt[2].ist = 2;
+    idt[18].ist = 3;
 
     asm volatile("lidt %0" : : "m"(idtp));
+    panic_init();
     LOG_DEBUG("IDT loaded at 0x%llx, limit %u", (unsigned long long)idtp.base, (unsigned)idtp.limit);
 }
 

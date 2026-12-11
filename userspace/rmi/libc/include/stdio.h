@@ -34,7 +34,7 @@ FILE *fopen(const char *path, const char *mode);
 int fclose(FILE *f);
 size_t fread(void *ptr, size_t size, size_t n, FILE *f);
 size_t fwrite(const void *ptr, size_t size, size_t n, FILE *f);
-int fgets(char *s, int n, FILE *f);
+char *fgets(char *s, int n, FILE *f);
 int fputs(const char *s, FILE *f);
 int fprintf(FILE *f, const char *fmt, ...);
 int vfprintf(FILE *f, const char *fmt, va_list ap);

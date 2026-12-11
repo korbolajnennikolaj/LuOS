@@ -6,8 +6,11 @@
 #include "components/drivers.h"
 #include "drivers/Video/gop_font.h"
 #include "drivers/Video/limine_video_driver.h"
+#include "components/Interruptions/isr.h"
 #include "components/Memory/mm.h"
+#include "drivers/Timer/apic_driver.h"
 #include "kernel/scheduler/scheduler.h"
+#include "kernel/smp/tlb.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -15,8 +18,27 @@
 #define PANIC_SCREEN_BASE_ROWS 44
 #define PANIC_SCREEN_LEGEND_ROWS 9
 
+static volatile int panic_owner;
 static char panic_log_tail[PANIC_MAX_LOG_PRINT_SIZE * LOGGER_LINE_SIZE + 1];
 static size_t panic_log_tail_length = 0;
+
+static void panic_halt_isr(struct registers *regs) {
+    (void)regs;
+    asm volatile("cli");
+    for (;;) asm volatile("hlt");
+}
+
+void panic_init(void) {
+    irq_register_handler(IRQ_VECTOR_HALT, panic_halt_isr);
+}
+
+static void panic_stop_other_cpus(void) {
+    uint8_t ids[256];
+    int n = tlb_cpu_lapic_ids(ids, 256);
+    uint8_t me = apic_get_lapic_id();
+    for (int i = 0; i < n; i++)
+        if (ids[i] != me) apic_send_ipi(ids[i], IRQ_VECTOR_HALT);
+}
 
 static void panic_collect_log(const char *message, size_t length) {
     for (size_t i = 0; i < length && panic_log_tail_length < sizeof(panic_log_tail) - 1; i++) {
@@ -289,7 +311,12 @@ static void print_reg_pair(
 }
 
 void panic(struct panic_info *info) {
+    if (__atomic_exchange_n(&panic_owner, 1, __ATOMIC_ACQ_REL)) {
+        asm volatile("cli");
+        for (;;) asm volatile("hlt");
+    }
     asm volatile("cli");
+    panic_stop_other_cpus();
 
     logger_enter_panic_mode();
 

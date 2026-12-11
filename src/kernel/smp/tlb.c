@@ -5,6 +5,7 @@
 
 #include "components/Interruptions/isr.h"
 #include "components/logger.h"
+#include "components/panic.h"
 #include "drivers/Timer/apic_driver.h"
 #include "kernel/scheduler/spinlock.h"
 
@@ -105,9 +106,11 @@ void tlb_shootdown(uint64_t start, uint64_t size) {
     uint64_t spins = 0;
     while (__atomic_load_n(&tlb_req_pending, __ATOMIC_ACQUIRE) > 0) {
         asm volatile("pause");
-        if (++spins == TLB_WAIT_SPINS) {
+        if (++spins >= TLB_WAIT_SPINS) {
             for (int id = 0; id < 256; id++)
                 if (tlb_need_flush[id]) LOG_WARNING("TLB shootdown: LAPIC %d did not answer", id);
+            struct panic_info info = { PANIC_CODE_GENERAL, "TLB shootdown timed out", NULL };
+            panic(&info);
         }
     }
 

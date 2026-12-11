@@ -74,6 +74,24 @@ void initfs_init(void) {
     names = (const char *)image + h->names_off;
     ents = (const struct initfs_entry *)(image + sizeof(*h));
     hdr = h;
+    for (uint32_t i = 0; i < h->count; i++) {
+        const struct initfs_entry *e = &ents[i];
+        if ((uint64_t)e->name_off + e->name_len > h->names_len) {
+            LOG_WARNING("built-in filesystem: bad entry %u name range, ignored", (unsigned)i);
+            hdr = NULL;
+            return;
+        }
+        if (e->end <= i || e->end > h->count) {
+            LOG_WARNING("built-in filesystem: bad entry %u end %u, ignored", (unsigned)i, (unsigned)e->end);
+            hdr = NULL;
+            return;
+        }
+        if (e->data_off > h->size || e->data_len > h->size - e->data_off) {
+            LOG_WARNING("built-in filesystem: bad entry %u data range, ignored", (unsigned)i);
+            hdr = NULL;
+            return;
+        }
+    }
     uint32_t entries;
     uint64_t img, files, cached;
     initfs_stats(&entries, &img, &files, &cached);
@@ -86,8 +104,10 @@ bool initfs_present(void) {
 }
 
 static int find_child(uint32_t dir, const char *name, size_t len) {
-    for (uint32_t i = dir + 1; i < ents[dir].end; i = ents[i].end)
+    for (uint32_t i = dir + 1; i < ents[dir].end && i < hdr->count; i = ents[i].end) {
+        if (ents[i].end <= i) break;
         if (ents[i].name_len == len && memcmp(names + ents[i].name_off, name, len) == 0) return (int)i;
+    }
     return -1;
 }
 

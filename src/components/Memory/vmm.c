@@ -268,8 +268,15 @@ static int vmm_map_page_impl(uint64_t pml4_phys, uint64_t virt, uint64_t phys, u
 
 int vmm_map_page(uint64_t pml4_phys, uint64_t virt, uint64_t phys, uint64_t flags) {
     uint64_t irq_flags = spin_lock_irqsave(&vmm_lock);
+    uint64_t *old_entry;
+    int old_level;
+    int old_present = vmm_lookup(pml4_phys, virt, &old_entry, &old_level);
     int r = vmm_map_page_impl(pml4_phys, virt, phys, flags);
     spin_unlock_irqrestore(&vmm_lock, irq_flags);
+    if (old_present) {
+        uint64_t size = old_level == 3 ? VMM_PAGE_1G : old_level == 2 ? VMM_PAGE_2M : PAGE_SIZE;
+        tlb_shootdown(virt & ~(size - 1), size);
+    }
     return r;
 }
 
@@ -339,6 +346,7 @@ int vmm_map_range(uint64_t pml4_phys, uint64_t virt_base, uint64_t phys_base, ui
     }
     spin_unlock_irqrestore(&vmm_lock, irq_flags);
 
+    tlb_shootdown(virt_base, pages * PAGE_SIZE);
     return 0;
 }
 
@@ -381,6 +389,7 @@ int vmm_map_range_type(uint64_t pml4_phys, uint64_t virt_base, uint64_t phys_bas
     uint64_t irq_flags = spin_lock_irqsave(&vmm_lock);
     int r = vmm_map_range_type_impl(pml4_phys, virt_base, phys_base, size, flags, type);
     spin_unlock_irqrestore(&vmm_lock, irq_flags);
+    tlb_shootdown(virt_base, size);
     return r;
 }
 
@@ -454,11 +463,17 @@ int vmm_unmap_collect(uint64_t pml4_phys, uint64_t start, uint64_t end, uint64_t
         uint64_t* pdp = vmm_table(e4);
         uint64_t* pdpe = &pdp[get_pdp_index(va)];
         if (!(*pdpe & VMM_FLAG_PRESENT)) { va = (va + VMM_PAGE_1G) & ~(VMM_PAGE_1G - 1); continue; }
-        if (*pdpe & VMM_FLAG_HUGE_1G) { *pdpe = 0; va = (va + VMM_PAGE_1G) & ~(VMM_PAGE_1G - 1); continue; }
+        if (*pdpe & VMM_FLAG_HUGE_1G) {
+            if (!vmm_split_huge(pdpe, 3, va)) break;
+            continue;
+        }
         uint64_t* pd = vmm_table(*pdpe);
         uint64_t* pde = &pd[get_pd_index(va)];
         if (!(*pde & VMM_FLAG_PRESENT)) { va = (va + VMM_PAGE_2M) & ~(VMM_PAGE_2M - 1); continue; }
-        if (*pde & VMM_FLAG_HUGE_2M) { *pde = 0; va = (va + VMM_PAGE_2M) & ~(VMM_PAGE_2M - 1); continue; }
+        if (*pde & VMM_FLAG_HUGE_2M) {
+            if (!vmm_split_huge(pde, 2, va)) break;
+            continue;
+        }
         uint64_t* pt = vmm_table(*pde);
         uint64_t* pte = &pt[get_pt_index(va)];
         if (*pte & VMM_FLAG_PRESENT) {
@@ -483,10 +498,28 @@ void vmm_update_flags(uint64_t pml4_phys, uint64_t start, uint64_t end, uint64_t
         if (!(e4 & VMM_FLAG_PRESENT)) { va = (va + (1ULL << 39)) & ~((1ULL << 39) - 1); continue; }
         uint64_t* pdp = vmm_table(e4);
         uint64_t pdpe = pdp[get_pdp_index(va)];
-        if (!(pdpe & VMM_FLAG_PRESENT) || (pdpe & VMM_FLAG_HUGE_1G)) { va = (va + VMM_PAGE_1G) & ~(VMM_PAGE_1G - 1); continue; }
+        if (!(pdpe & VMM_FLAG_PRESENT)) { va = (va + VMM_PAGE_1G) & ~(VMM_PAGE_1G - 1); continue; }
+        if (pdpe & VMM_FLAG_HUGE_1G) {
+            if ((va & (VMM_PAGE_1G - 1)) == 0 && end - va >= VMM_PAGE_1G) {
+                pdp[get_pdp_index(va)] = (pdpe & ~clear) | set;
+                va += VMM_PAGE_1G;
+                continue;
+            }
+            if (!vmm_split_huge(&pdp[get_pdp_index(va)], 3, va)) break;
+            continue;
+        }
         uint64_t* pd = vmm_table(pdpe);
         uint64_t pde = pd[get_pd_index(va)];
-        if (!(pde & VMM_FLAG_PRESENT) || (pde & VMM_FLAG_HUGE_2M)) { va = (va + VMM_PAGE_2M) & ~(VMM_PAGE_2M - 1); continue; }
+        if (!(pde & VMM_FLAG_PRESENT)) { va = (va + VMM_PAGE_2M) & ~(VMM_PAGE_2M - 1); continue; }
+        if (pde & VMM_FLAG_HUGE_2M) {
+            if ((va & (VMM_PAGE_2M - 1)) == 0 && end - va >= VMM_PAGE_2M) {
+                pd[get_pd_index(va)] = (pde & ~clear) | set;
+                va += VMM_PAGE_2M;
+                continue;
+            }
+            if (!vmm_split_huge(&pd[get_pd_index(va)], 2, va)) break;
+            continue;
+        }
         uint64_t* pt = vmm_table(pde);
         uint64_t* pte = &pt[get_pt_index(va)];
         if (*pte & VMM_FLAG_PRESENT) *pte = (*pte & ~clear) | set;
@@ -884,22 +917,32 @@ uint64_t vmm_alloc(uint64_t virt, uint64_t pages, uint64_t flags) {
 
     virt &= ~0xFFFULL;
 
+    uint64_t mapped = 0;
     uint64_t irq_flags = spin_lock_irqsave(&vmm_lock);
     for (uint64_t i = 0; i < pages; i++) {
         uint64_t phys = pmm_alloc_page();
-        if (!phys) { spin_unlock_irqrestore(&vmm_lock, irq_flags); return 0; }
+        if (!phys) goto fail;
 
         if (vmm_map_page_impl(current_pml4, virt + i * PAGE_SIZE, phys, flags) != 0) {
             pmm_free_page(phys);
-            spin_unlock_irqrestore(&vmm_lock, irq_flags);
-            return 0;
+            goto fail;
         }
 
         vmm_memset((void*)(virt + i * PAGE_SIZE), 0, PAGE_SIZE);
+        mapped++;
     }
     spin_unlock_irqrestore(&vmm_lock, irq_flags);
 
     return virt;
+
+fail:
+    for (uint64_t i = 0; i < mapped; i++) {
+        uint64_t pa = vmm_get_phys_impl(current_pml4, virt + i * PAGE_SIZE);
+        vmm_unmap_page_impl(current_pml4, virt + i * PAGE_SIZE);
+        if (pa) pmm_free_page(pa);
+    }
+    spin_unlock_irqrestore(&vmm_lock, irq_flags);
+    return 0;
 }
 
 void vmm_free(uint64_t virt, uint64_t pages) {

@@ -373,7 +373,10 @@ static void future_release(struct rmi_future *fut) {
     fut->abandoned = 1;
     fut->cancelled = 1;
     fut->proc = NULL;
-    if (fut->done && fut->refs == 0) future_free(fut);
+    if (fut->done && fut->refs <= 1) {
+        fut->refs = 0;
+        future_free(fut);
+    }
 }
 
 struct process *rmi_caller(void) {
@@ -383,6 +386,7 @@ struct process *rmi_caller(void) {
 
 static void rmi_async_worker(void *arg) {
     struct rmi_future *fut = arg;
+    while (!__atomic_load_n(&fut->ready, __ATOMIC_ACQUIRE)) scheduler_sleep_ms(1);
     uint64_t f = spin_lock_irqsave(&rmi_lock);
     int cancelled = fut->cancelled;
     struct process *proc = cancelled ? NULL : fut->proc;
@@ -470,7 +474,7 @@ int64_t rmi_future_start(struct rmi_space *sp, const char *fn, rmi_principal_t c
     memset(fut, 0, sizeof(*fut));
     fut->used = 1;
     fut->refs = 1;
-    fut->id = next_future_id++;
+    fut->id = 0;
     fut->caller = caller;
     fut->sp_handle = rmi_space_handle(sp);
     strncpy(fut->fn, fn, sizeof(fut->fn) - 1);
@@ -482,23 +486,32 @@ int64_t rmi_future_start(struct rmi_space *sp, const char *fn, rmi_principal_t c
     fut->proc = proc;
     fut->args = kmalloc((size_t)size);
     if (fut->args) fut->args_len = (uint32_t)rmi_wire_encode(fut->args, (uint32_t)size, args, nargs);
-    spin_unlock_irqrestore(&rmi_lock, f);
     if (!fut->args) {
         fut->used = 0;
+        spin_unlock_irqrestore(&rmi_lock, f);
         return RMI_ERR_NOMEM;
     }
+    spin_unlock_irqrestore(&rmi_lock, f);
     int lr = rmi_ensure_loaded(sp);
     if (lr != RMI_OK) {
+        f = spin_lock_irqsave(&rmi_lock);
         kfree(fut->args);
         fut->used = 0;
+        spin_unlock_irqrestore(&rmi_lock, f);
         return lr;
     }
     struct task *t = task_create_ex("rmi_async", rmi_async_worker, fut, PRIO_DEFAULT, TASK_ANY_CORE, 64 * 1024);
     if (!t) {
+        f = spin_lock_irqsave(&rmi_lock);
         kfree(fut->args);
         fut->used = 0;
+        spin_unlock_irqrestore(&rmi_lock, f);
         return RMI_ERR_NOMEM;
     }
+    f = spin_lock_irqsave(&rmi_lock);
+    fut->id = next_future_id++;
+    fut->ready = 1;
+    spin_unlock_irqrestore(&rmi_lock, f);
     return fut->id;
 }
 
@@ -522,7 +535,7 @@ int64_t rmi_call_async(rmi_space_t h, const char *fn, const rmi_value_t *args, i
 
 static struct rmi_future *future_by_id(int64_t id) {
     for (int i = 0; i < RMI_MAX_FUTURES; i++)
-        if (futures[i].used && futures[i].id == id) return &futures[i];
+        if (futures[i].used && futures[i].ready && futures[i].id == id) return &futures[i];
     return NULL;
 }
 
@@ -541,8 +554,11 @@ int rmi_future_wait_id(int64_t id, rmi_principal_t who, uint32_t timeout_ms, rmi
     while (!__atomic_load_n(&fut->done, __ATOMIC_ACQUIRE)) {
         struct task *t = current_task();
         if ((t && t->kill_pending) || (timeout_ms != RMI_WAIT_FOREVER && waited >= timeout_ms)) {
+            f = spin_lock_irqsave(&rmi_lock);
             fut->abandoned = 1;
-            rmi_future_put(fut);
+            fut->proc = NULL;
+            future_put(fut);
+            spin_unlock_irqrestore(&rmi_lock, f);
             return t && t->kill_pending ? RMI_ERR_INTR : RMI_ERR_TIMEOUT;
         }
         scheduler_wait((void *)&fut->done, &fut->done, 100);
@@ -552,10 +568,14 @@ int rmi_future_wait_id(int64_t id, rmi_principal_t who, uint32_t timeout_ms, rmi
     f = spin_lock_irqsave(&rmi_lock);
     int status = fut->status;
     int n = fut->nret < cap ? fut->nret : cap;
+    int copied = 0;
     int r = RMI_OK;
-    for (int i = 0; i < n && r == RMI_OK; i++) r = rmi_value_dup(&fut->ret[i], &ret[i]);
+    for (int i = 0; i < n && r == RMI_OK; i++) {
+        r = rmi_value_dup(&fut->ret[i], &ret[i]);
+        if (r == RMI_OK) copied++;
+    }
     if (r != RMI_OK) {
-        for (int i = 0; i < n; i++) rmi_value_free(&ret[i]);
+        for (int i = 0; i < copied; i++) rmi_value_free(&ret[i]);
         n = 0;
         status = r;
     }

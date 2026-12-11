@@ -15,7 +15,7 @@ A hobby x86-64 kernel built from scratch, booted via [Limine](https://limine-boo
 | GPU | GPU stack on the linuxkpi subsystem, which runs GPU drivers through Mesa and the Linux DRM code; kernel-space GL/Vulkan batches, KMS multi-monitor management with resolution / refresh-rate / brightness controls and built-in kernel-space cube demos. External cards are not initialized by default — `gpu-init PATH` starts them |
 | Filesystems | FAT12/16/32 and exFAT (read/write, `mkfs`), ramfs, ext2/ext3 (read/write, `mkfs`), ext4, NTFS, ISO9660 with Rock Ridge and Joliet, tar/cpio initrd (read-only), per-volume locking for parallel I/O and a shared sector cache — see [Filesystems](#filesystems) |
 | Userspace | RMI servants in ring 3: static ELF images with the RMI ABI, processes and threads, demand-paged and shared mmap, memfd, futex, TLS, AVX state, pipes, files on every mounted volume and in the built-in filesystem. Arbitrary Linux programs are **not** executed: the Linux system call ABI is reserved for the Mesa host and the GPU stack — see [userspace/tests](userspace/tests) |
-| Scripting | Lua and MicroPython in ring 3 — both interpreters are linked into the kernel image as the `/rmi-script-servant` ELF and started from memory, so they work with or without a mounted filesystem; `.lua` and `.py` scripts can be run directly from disk or a USB drive; the kernel Mesa batch layer with constants, immediate mode, matrices, shaders, textures and buffers; the ring-3 `gl`/`vk` script bindings are not part of 0.11.15 |
+| Scripting | Lua and MicroPython in ring 3 — both interpreters are linked into the kernel image as the `/rmi-script-servant` ELF and started from memory, so they work with or without a mounted filesystem; `.lua` and `.py` scripts can be run directly from disk or a USB drive; the kernel Mesa batch layer with constants, immediate mode, matrices, shaders, textures and buffers; the ring-3 `gl`/`vk` script bindings are not part of 0.11.16 |
 | Scheduler | Preemptive SMP scheduler: per-core run queues, 16-level multi-level feedback queue (dynamic priority, level-dependent quantum), aging against starvation, wake-up placement, work stealing and load balancing, per-task FPU/SSE state, stack overflow canary |
 | Services | Service manager with priorities, dependencies, health checks and restarts (root fs, keyboard updater, mouse updater, USB hotplug, audio, shell) |
 | Logging | Kernel logger with a 256 KiB ring buffer, `[timestamp] [level] [caller] message` format, per-output levels for buffer/UART (COM1)/screen, interrupt-driven COM1 output through a 128 KiB TX queue (IRQ4, synchronous fallback), `dmesg` and `log-dump` to a `.txt` file, last messages shown on the panic screen |
@@ -150,7 +150,7 @@ Driver probes never freeze the shell: `gpu-init`, `gpu-reinit`, `gpu-bind`, `gpu
 ### Scripting the GPU
 
 The kernel exposes the Mesa batch layer through the `gpu` space (`client_open`, `call_gl`,
-`call_vk`, batches and readback). The ring-3 script runtime of 0.11.15 does not expose the `gl` and
+`call_vk`, batches and readback). The ring-3 script runtime of 0.11.16 does not expose the `gl` and
 `vk` script libraries: the bindings and the `gfx_test` scripts are not available in this release.
 The example below documents the API the kernel side provides and the bindings that are planned.
 
@@ -220,7 +220,7 @@ scripts/          # linker script and build helpers
 | Core kernel idea | Implement the main userspace with an RMI connector |
 | OHCI hardware testing | Buy a real OHCI device and test the driver against real hardware, not just emulation |
 
-## RMI — Runtime Machine Interface (0.11.15)
+## RMI — Runtime Machine Interface (0.11.16)
 
 `src/components/RMI` holds RMI, LuOS' bridge between executables of different kinds — Lua and MicroPython
 scripts, C/C++ and Rust servants running in ring 3, and the kernel itself — and the only way user programs
@@ -240,7 +240,7 @@ read/write).
   script path, and every interpreter call — including the `lua`, `python` and `run` commands of the
   shell — is an RMI request answered by that process.
 
-Named spaces in 0.11.15: `kernel`, `memory`, `power`, `time`, `console`, `display`, `fs`, `storage`, `pci`,
+Named spaces in 0.11.16: `kernel`, `memory`, `power`, `time`, `console`, `display`, `fs`, `storage`, `pci`,
 `usb`, `audio`, `gpu`, `keyboard`, `mouse`, `process`, `logger`, `scheduler`, `service`. Every space is
 read-only by default; functions that change state carry `public_rw`, and raw kernel-only operations stay
 `private`. File descriptors, process handles and audio routes are owned by the calling process and checked

@@ -778,8 +778,20 @@ int rmi_serve(rmi_space_t sp, uint32_t timeout_ms) {
     if (!e) return door(RMI_OP_REPLY, sp, NULL, NULL, NULL, 0, 0, aux);
     rmi_arena_reset();
     rmi_value_t args[RMI_MAX_ARGS], ret[RMI_MAX_RET];
+    memset(args, 0, sizeof(args));
+    memset(ret, 0, sizeof(ret));
     int n = 0;
     if (rmi_wire_decode(io_buf, io_len, args, RMI_MAX_ARGS, &n) != RMI_OK) n = 0;
+    static uint8_t keep_buf[RMI_MSG_BUF_MAX];
+    size_t used = 0;
+    for (int i = 0; i < n; i++) {
+        if (args[i].type != RMI_STR && args[i].type != RMI_BYTES) continue;
+        uint32_t len = args[i].type == RMI_BYTES ? args[i].u.b.len : (uint32_t)cstrlen(args[i].u.s) + 1;
+        if (used + len > sizeof(keep_buf)) break;
+        memcpy(keep_buf + used, args[i].u.s, len);
+        args[i].u.b.data = keep_buf + used;
+        used += len;
+    }
     int status = e->fn(e->ctx, args, n, ret, RMI_MAX_RET);
     for (int i = 0; i < n; i++) rmi_value_free(&args[i]);
     static uint8_t reply_buf[RMI_MSG_BUF_MAX];

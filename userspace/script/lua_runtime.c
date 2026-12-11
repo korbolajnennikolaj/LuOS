@@ -47,6 +47,10 @@ static void close_state(lua_State *L) {
     lua_close(L);
 }
 
+static void close_isolated_state(lua_State *L) {
+    lua_close(L);
+}
+
 void script_lua_end(void) {
     if (!g_L) return;
     close_state(g_L);
@@ -101,10 +105,10 @@ int script_lua_loadfile(const char *path, char *err, size_t err_cap) {
         const char *msg = lua_tostring(L, -1);
         if (err && err_cap) snprintf(err, err_cap, "%s", msg ? msg : "runtime error");
         lua_pop(L, 1);
-        close_state(L);
+        close_isolated_state(L);
         return -1;
     }
-    close_state(L);
+    close_isolated_state(L);
     return 0;
 }
 
