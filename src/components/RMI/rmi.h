@@ -75,6 +75,7 @@ typedef enum rmi_host_kind {
 #define RMI_SYM_DYNAMIC 0x01
 #define RMI_SYM_ASYNC 0x02
 #define RMI_SYM_SHARED 0x04
+#define RMI_SYM_DIRECT_VIEW 0x10 /* owner opted into durable ring-3 mappings */
 #define RMI_SYM_UNDECLARED 0x08
 
 #define RMI_OK 0
@@ -96,6 +97,8 @@ typedef enum rmi_host_kind {
 #define RMI_ERR_INTR (-16)
 #define RMI_ERR_NOSYS (-17)
 #define RMI_ERR_LOOP (-18)
+#define RMI_ERR_AGAIN (-19)
+#define RMI_ERR_CLOSED (-20)
 
 typedef struct rmi_value {
     uint8_t type;

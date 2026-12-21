@@ -53,8 +53,19 @@ enum rmi_op {
     RMI_OP_SCRIPT_ATTACH = 34,
     RMI_OP_SCRIPT_SERVE = 35,
     RMI_OP_FUTURE_CANCEL = 36,
+    /* Opt-in raw byte stream operations. Result is returned in the syscall
+     * register; the request descriptor is read-only for these operations. */
+    RMI_OP_STREAM_CREATE = 37,
+    RMI_OP_STREAM_ACCEPT = 38,
+    RMI_OP_STREAM_WRITE = 39,
+    RMI_OP_STREAM_READ = 40,
+    RMI_OP_STREAM_CLOSE = 41,
+    RMI_OP_SHARED_VIEW = 48, /* metadata only; returns a full-width scalar */
     RMI_OP__MAX
 };
+
+enum rmi_shared_op { RMI_SHARED_CREATE = 0, RMI_SHARED_RO = 1, RMI_SHARED_RW = 2 };
+#define RMI_SHARED_PAGE 4096u
 
 struct rmi_msg {
     uint32_t op;
@@ -69,6 +80,11 @@ struct rmi_msg {
     uint32_t timeout_ms;
     uint64_t aux[4];
 };
+
+#define RMI_STREAM_CAPACITY (16u * 1024u)
+#define RMI_STREAM_READER 1u
+#define RMI_STREAM_WRITER 2u
+#define RMI_STREAM_ABORT_WRITER 3u
 
 #define RMI_WIRE_HDR 1u
 #define RMI_WIRE_LIST_HDR 2u

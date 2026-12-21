@@ -7,6 +7,7 @@
 #include "kernel/proc/vfs.h"
 
 #include <stdio.h>
+#include <string.h>
 
 static uint32_t page_count(uint32_t size) {
     return (size + PAGE_SIZE - 1) / PAGE_SIZE;
@@ -77,7 +78,10 @@ void *rmi_shm_kernel_ptr(struct rmi_symbol *sym, uint32_t index) {
 
 int rmi_shm_map_fd(struct rmi_symbol *sym, struct process *proc) {
     if (!sym->shm || !proc) return RMI_ERR_INVAL;
-    int fd = fd_install(proc, ufile_get(sym->shm), -1, false);
+    if (sym->flags & RMI_SYM_DIRECT_VIEW) return RMI_ERR_PERM;
+    struct ufile *file = ufile_get(sym->shm);
+    int fd = fd_install(proc, file, -1, false);
+    if (fd < 0) ufile_put(file);
     return fd < 0 ? RMI_ERR_NOSPACE : fd;
 }
 
@@ -86,6 +90,7 @@ static void *shared_ptr(struct rmi_space *sp, const char *name, uint32_t index, 
     uint64_t f = rmi_space_lock(sp);
     struct rmi_symbol *sym = rmi_sym_find_kind(sp, name, RMI_SYM_VAR);
     *err = !sym || !(sym->flags & RMI_SYM_SHARED) ? RMI_ERR_NOENT
+          : (sym->flags & RMI_SYM_DIRECT_VIEW) ? RMI_ERR_PERM
           : rmi_access_check(sym, who, false);
     void *ptr = NULL;
     if (*err == RMI_OK) {
@@ -123,4 +128,94 @@ int rmi_map(rmi_space_t h, const char *name) {
     (void)h;
     (void)name;
     return rmi_set_error(RMI_ERR_NOSYS);
+}
+
+/* Metadata-only doorbell. Creation starts private, even inside a public
+ * global. Sharing is explicit (rmi_access_set). Grants refer to a backing
+ * object, never to the address or PID of its creator. */
+static int shared_create(struct rmi_space *sp, const char *name, uint64_t size, rmi_principal_t who) {
+    if (sp->kind != RMI_GLOBAL || sp->owner != who) return RMI_ERR_PERM;
+    struct ufile *file = NULL;
+    int err = vfs_memfd_fixed(name, size, &file);
+    if (err) return err == -LX_ENOSPC ? RMI_ERR_NOSPACE : RMI_ERR_NOMEM;
+    int r = RMI_OK;
+    uint64_t fl = rmi_space_lock(sp);
+    if (rmi_sym_find(sp, name)) r = RMI_ERR_EXIST;
+    else {
+        struct rmi_symbol *sym = rmi_sym_add(sp, name, RMI_SYM_VAR, RMI_BYTES, RMI_ACCESS_PRIVATE, who);
+        if (!sym) r = RMI_ERR_NOSPACE;
+        else {
+            sym->flags = RMI_SYM_SHARED | RMI_SYM_DIRECT_VIEW;
+            sym->shm_size = (uint32_t)size;
+            sym->shm = file;
+            file = NULL; /* symbol owns the initial ref */
+        }
+    }
+    rmi_space_unlock(sp, fl);
+    if (file) ufile_put(file);
+    return r;
+}
+
+long rmi_shared_dispatch(struct process *p, const struct rmi_msg *msg) {
+    if (!p || p->abi != PROC_ABI_RMI) return RMI_ERR_PERM;
+    uint64_t op = msg->aux[0], size = msg->aux[1];
+    if (op > RMI_SHARED_RW || !size || size > RMI_MAX_BYTES || (size & (PAGE_SIZE - 1)) ||
+        msg->buf || msg->buf_cap || msg->buf_len || msg->aux[2] || msg->aux[3] ||
+        !memchr(msg->name, 0, sizeof(msg->name)) || !rmi_name_ok(msg->name))
+        return RMI_ERR_INVAL;
+    struct rmi_space *sp = rmi_space_ref(msg->space);
+    if (!sp) return RMI_ERR_NOENT;
+    rmi_principal_t who = RMI_PRINCIPAL_PID(p->pid);
+    if (op == RMI_SHARED_CREATE) {
+        int r = shared_create(sp, msg->name, size, who);
+        rmi_space_unref(sp);
+        return r;
+    }
+    struct ufile *file = NULL;
+    uint64_t fl = rmi_space_lock(sp);
+    struct rmi_symbol *s = rmi_sym_find_kind(sp, msg->name, RMI_SYM_VAR);
+    int r;
+    if (!rmi_space_visible(sp, who)) r = RMI_ERR_ACCESS;
+    else if (!s || !(s->flags & RMI_SYM_DIRECT_VIEW) || !s->shm) r = RMI_ERR_NOENT;
+    else if (rmi_access_check(s, who, false) ||
+             (op == RMI_SHARED_RW && rmi_access_check(s, who, true))) r = RMI_ERR_ACCESS;
+    else if (size != s->shm_size) r = RMI_ERR_INVAL;
+    else {
+        file = ufile_get(s->shm); /* admission linearizes here, with ACL and identity locked */
+        r = RMI_OK;
+    }
+    rmi_space_unlock(sp, fl);
+    rmi_space_unref(sp);
+    if (r) return r;
+    uint64_t va = 0;
+    int mr = mm_map_rmi_shared(&p->mm, file, size, op == RMI_SHARED_RW, &va);
+    ufile_put(file); /* VMA now has an independent ref on success */
+    if (mr) return mr == -LX_ENOSPC ? RMI_ERR_NOSPACE : RMI_ERR_NOMEM;
+    return (long)va; /* no userspace copyout after acquiring a mapping */
+}
+
+void rmi_shared_owner_exit(struct process *p) {
+    if (!p || p->abi != PROC_ABI_RMI) return;
+    rmi_space_t ids[RMI_MAX_SPACES];
+    int n = rmi_list(RMI_GLOBAL, ids, RMI_MAX_SPACES);
+    rmi_principal_t who = RMI_PRINCIPAL_PID(p->pid);
+    for (int i = 0; i < n; i++) {
+        struct rmi_space *sp = rmi_space_ref(ids[i]);
+        if (!sp) continue;
+        if (sp->owner == who) {
+            struct ufile *old[RMI_MAX_SYMS];
+            int count = 0;
+            uint64_t fl = rmi_space_lock(sp);
+            for (int j = sp->nsyms - 1; j >= 0; j--) {
+                struct rmi_symbol *s = &sp->syms[j];
+                if (!(s->flags & RMI_SYM_DIRECT_VIEW) || s->owner != who) continue;
+                old[count++] = s->shm;
+                s->shm = NULL;
+                rmi_sym_remove(sp, s);
+            }
+            rmi_space_unlock(sp, fl);
+            while (count) ufile_put(old[--count]);
+        }
+        rmi_space_unref(sp);
+    }
 }

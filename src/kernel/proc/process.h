@@ -47,6 +47,7 @@ struct vma {
     uint32_t prot;
     uint32_t flags;
     uint8_t kind;
+    uint8_t rmi_view; /* fixed-protection direct shared view */
     struct ufile *file;
     uint64_t file_off;
     uint64_t file_bytes;
@@ -67,6 +68,8 @@ int mm_reserve_range(struct mm *mm, uint64_t addr, uint64_t len, uint32_t flags,
 struct mm {
     uint64_t pml4;
     struct kmutex lock;
+    struct kmutex rmi_userwrite; /* precedes mm.lock; see checked_user_write */
+    unsigned rmi_ro_views;
     struct vma *vmas;
     int nvma;
     int cap;
@@ -121,6 +124,7 @@ int proc_spawn_image(const void *image, size_t len, const char *name, int argc, 
                      int envc, const char *const *envp, int abi, struct process **out);
 struct process *proc_find_pid(int pid);
 struct process *proc_find_pid_ref(int pid);
+struct process *proc_find_ready_pid_ref(int pid);
 struct process *proc_at_ref(int index);
 int proc_wait(struct process *p, int *status);
 void proc_put(struct process *p);
@@ -139,6 +143,7 @@ void rmi_proc_exit_hook(struct process *p);
 int proc_count(void);
 struct process *proc_at(int index);
 
+int mm_map_rmi_shared(struct mm *mm, struct ufile *file, uint64_t len, bool writable, uint64_t *out);
 int mm_init(struct mm *mm);
 void mm_destroy(struct mm *mm);
 int mm_map(struct mm *mm, uint64_t addr, uint64_t len, uint32_t prot, uint32_t flags, struct ufile *file,

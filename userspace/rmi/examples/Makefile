@@ -23,7 +23,19 @@ mp_demo: mp_demo.c ../libc/librmi.a ../libc/include/rmi/process.h ../libc/includ
 event_contract: event_contract.c ../libc/librmi.a
 	$(CC) $(CFLAGS) -o $@ event_contract.c ../libc/librmi.a $(LDFLAGS)
 
+stream_wc: stream_wc.c ../libc/librmi.a ../libc/include/rmi/stream.h
+	$(CC) $(CFLAGS) -o $@ stream_wc.c ../libc/librmi.a $(LDFLAGS)
+
+stream_bench: stream_bench.c ../libc/librmi.a ../libc/include/rmi/stream.h
+	$(CC) $(CFLAGS) -o $@ stream_bench.c ../libc/librmi.a $(LDFLAGS)
+
+shared_stream: shared_stream.c ../libc/librmi.a ../libc/include/rmi/stream.h ../libc/include/rmi/shared.h
+	$(CC) $(CFLAGS) -o $@ shared_stream.c ../libc/librmi.a $(LDFLAGS)
+
+shared_contract: shared_contract.c ../libc/librmi.a ../libc/include/rmi/shared.h
+	$(CC) $(CFLAGS) -o $@ shared_contract.c ../libc/librmi.a $(LDFLAGS)
+
 clean:
-	rm -f hello gpu_clear mp_demo event_contract
+	rm -f hello gpu_clear mp_demo event_contract stream_wc stream_bench shared_stream shared_contract
 
 .PHONY: all clean

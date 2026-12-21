@@ -197,13 +197,14 @@ static char *kstrdup_n(const char *s) {
     return d;
 }
 
-struct process *proc_find_pid_ref(int pid) {
+static struct process *find_pid_ref(int pid, bool require_ready) {
     if (pid <= 0) return NULL;
     uint64_t f = spin_lock_irqsave(&proc_table_lock);
     struct process *found = NULL;
     for (int i = 0; i < PROC_TABLE_MAX; i++) {
         struct process *p = proc_table[i];
-        if (p && p->pid == pid && !p->done) {
+        if (p && p->pid == pid && !p->done &&
+            (!require_ready || (__atomic_load_n(&p->exec_ready, __ATOMIC_ACQUIRE) && !p->exec_error))) {
             found = p;
             break;
         }
@@ -212,6 +213,11 @@ struct process *proc_find_pid_ref(int pid) {
     spin_unlock_irqrestore(&proc_table_lock, f);
     return found;
 }
+
+struct process *proc_find_pid_ref(int pid) { return find_pid_ref(pid, false); }
+
+/* For peer handoff: a table entry still being spawned is not an endpoint. */
+struct process *proc_find_ready_pid_ref(int pid) { return find_pid_ref(pid, true); }
 
 struct process *proc_find_pid(int pid) {
     if (pid <= 0) return NULL;

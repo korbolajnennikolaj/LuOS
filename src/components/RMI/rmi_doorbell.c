@@ -594,7 +594,10 @@ long rmi_doorbell(struct registers *r) {
     struct rmi_msg m;
     if (copy_from_user(&m, r->rdi, sizeof(m))) return RMI_ERR_INVAL;
     if (m.ver != RMI_MSG_VERSION) return RMI_ERR_INVAL;
-    if (m.op >= RMI_OP__MAX) return RMI_ERR_NOSYS;
+    if (m.op == RMI_OP_SHARED_VIEW) return rmi_shared_dispatch(p, &m);
+    if (m.op >= RMI_OP_STREAM_CREATE && m.op <= RMI_OP_STREAM_CLOSE)
+        return rmi_stream_dispatch(p, &m);
+    if (m.op > RMI_OP_FUTURE_CANCEL) return RMI_ERR_NOSYS; /* includes reserved gaps */
     if (m.buf_len > RMI_MSG_BUF_MAX) return RMI_ERR_TOOBIG;
     m.name[sizeof(m.name) - 1] = '\0';
     m.path[sizeof(m.path) - 1] = '\0';

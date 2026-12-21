@@ -65,6 +65,7 @@ int vfs_rename(const char *from, const char *to);
 
 struct ufile *vfs_console_open(void);
 int vfs_pipe(struct ufile **rd, struct ufile **wr, uint32_t flags);
+int vfs_memfd_fixed(const char *name, uint64_t size, struct ufile **out);
 int vfs_memfd(const char *name, struct ufile **out);
 
 uint64_t vfs_path_ino(const char *abs);

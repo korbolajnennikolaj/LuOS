@@ -302,6 +302,9 @@ A short smoke script for these modules ships with the `tests` initfs profile (`u
 `run /rmi_smoke.lua` and `run /rmi_smoke.py`. It only reads state (own process, process list, uptime, working
 directory, root listing, console and display size), so it is safe to run in a running system.
 
+For a bounded, point-to-point byte FIFO between two native RMI processes, see
+[Native RMI byte streams](userspace/rmi/STREAM.md). The same guide includes a zero-copy shared-slot example with explicit writer/reader acknowledgement. Existing events remain notifications, not a lossless byte transport.
+
 The Linux syscall ABI is reserved for the Mesa/GPU stack. Every other ring-3 program is spawned with the RMI
 ABI: its only syscall is the RMI doorbell (`0x4C554F53`, "LUOS" in hex); Linux syscall numbers return
 `ENOSYS`. RMI binaries are static ELF files without a `PT_INTERP`; `rmi exec PATH [ARGS...]` runs one, and a

@@ -191,21 +191,23 @@
 #define HDA_PINCAP_IN (1u << 5)
 #define HDA_PINCAP_BALANCED (1u << 6)
 #define HDA_PINCAP_HDMI (1u << 7)
+/* VRefControl is a bitmap, with one capability bit per supported PIN_CTL code. */
 #define HDA_PINCAP_VREF_SHIFT 8
-#define HDA_PINCAP_VREF_50 (1u << HDA_PINCAP_VREF_SHIFT)
-#define HDA_PINCAP_VREF_GRD (2u << HDA_PINCAP_VREF_SHIFT)
-#define HDA_PINCAP_VREF_80 (4u << HDA_PINCAP_VREF_SHIFT)
-#define HDA_PINCAP_VREF_100 (5u << HDA_PINCAP_VREF_SHIFT)
+#define HDA_PINCAP_VREF_HIZ (1u << (HDA_PINCAP_VREF_SHIFT + 0))
+#define HDA_PINCAP_VREF_50  (1u << (HDA_PINCAP_VREF_SHIFT + 1))
+#define HDA_PINCAP_VREF_GRD (1u << (HDA_PINCAP_VREF_SHIFT + 2))
+#define HDA_PINCAP_VREF_80  (1u << (HDA_PINCAP_VREF_SHIFT + 4))
+#define HDA_PINCAP_VREF_100 (1u << (HDA_PINCAP_VREF_SHIFT + 5))
 #define HDA_PINCAP_EAPD (1u << 16)
 #define HDA_PINCAP_DP (1u << 24)
 
-/* Pin control: bit 7 headphone drive, bit 6 output enable, bit 5 input enable, bits 4:1 the
+/* Pin control: bit 7 headphone drive, bit 6 output enable, bit 5 input enable, bits 2:0 the
  * VREF level of the microphone bias (the values Linux writes for AC_PINCTL_VREF_*). */
 #define HDA_PINCTL_VREF_HIZ 0x00
-#define HDA_PINCTL_VREF_50 0x02
-#define HDA_PINCTL_VREF_GRD 0x04
-#define HDA_PINCTL_VREF_80 0x08
-#define HDA_PINCTL_VREF_100 0x0A
+#define HDA_PINCTL_VREF_50 0x01
+#define HDA_PINCTL_VREF_GRD 0x02
+#define HDA_PINCTL_VREF_80 0x04
+#define HDA_PINCTL_VREF_100 0x05
 #define HDA_PINCTL_IN_EN 0x20
 #define HDA_PINCTL_OUT_EN 0x40
 #define HDA_PINCTL_HP_EN 0x80

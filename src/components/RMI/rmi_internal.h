@@ -341,6 +341,8 @@ int rmi_servant_recv(struct rmi_servant *srv, uint32_t timeout_ms, struct rmi_ms
 int rmi_servant_reply(struct rmi_servant *srv, uint32_t seq, int status, const uint8_t *buf, uint32_t len);
 void rmi_servant_stop(struct rmi_space *sp);
 void rmi_servant_release(struct rmi_space *sp);
+int rmi_stream_dispatch(struct process *p, const struct rmi_msg *m);
+void rmi_stream_drop_process(struct process *p);
 void rmi_proc_exit_hook(struct process *p);
 void rmi_space_process_on_exit(struct process *p);
 
@@ -351,6 +353,8 @@ int rmi_shm_read_ufile(struct ufile *f, void *buf, uint32_t n, uint64_t off);
 int rmi_shm_write_ufile(struct ufile *f, const void *buf, uint32_t n, uint64_t off);
 int rmi_shm_write(struct rmi_symbol *sym, const void *buf, uint32_t n, uint64_t off);
 void *rmi_shm_kernel_ptr(struct rmi_symbol *sym, uint32_t index);
+long rmi_shared_dispatch(struct process *p, const struct rmi_msg *msg);
+void rmi_shared_owner_exit(struct process *p);
 int rmi_shm_map_fd(struct rmi_symbol *sym, struct process *proc);
 
 int rmi_format_build(struct rmi_space *sp, const char *text);

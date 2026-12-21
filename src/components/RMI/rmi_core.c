@@ -888,7 +888,8 @@ int rmi_access_set(rmi_space_t h, const char *name, int access) {
         return rmi_set_error(RMI_ERR_NOENT);
     }
     int r = RMI_OK;
-    if (who != RMI_PRINCIPAL_KERNEL && who != sym->owner && who != sp->owner && !rmi_is_servant(sp, who))
+    if (who != RMI_PRINCIPAL_KERNEL && who != sym->owner &&
+        ((sym->flags & RMI_SYM_DIRECT_VIEW) || (who != sp->owner && !rmi_is_servant(sp, who))))
         r = RMI_ERR_PERM;
     else sym->access = access & (RMI_OWNER_READ | RMI_OWNER_WRITE | RMI_PUBLIC_READ | RMI_PUBLIC_WRITE);
     rmi_space_unlock(sp, f);

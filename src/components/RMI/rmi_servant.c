@@ -299,6 +299,7 @@ void rmi_servant_detach(struct rmi_servant *srv) {
 
 void rmi_proc_exit_hook(struct process *p) {
     if (!p) return;
+    rmi_stream_drop_process(p);
     rmi_space_process_on_exit(p);
     int puts = 0;
     uint64_t f = spin_lock_irqsave(&rmi_lock);
@@ -327,6 +328,7 @@ void rmi_proc_exit_hook(struct process *p) {
     rmi_event_drop_process(p);
     rmi_future_drop_process(p);
     rmi_hosts_drop_process(p);
+    rmi_shared_owner_exit(p);
     while (puts-- > 0) proc_put(p);
 }
 

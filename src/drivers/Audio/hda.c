@@ -336,7 +336,7 @@ static bool hda_search(struct hda_codec_dev *cd, uint8_t nid, uint8_t depth, uin
     if (depth > 0) {
         if (target == HDA_TARGET_DAC && w->type == HDA_WIDGET_AUDIO_OUT) {
             bool w_digital = (w->caps & HDA_WCAP_DIGITAL) != 0;
-            return w_digital == digital;
+            return w_digital == digital && (!target_nid || target_nid == nid);
         }
         if (target == HDA_TARGET_NID && nid == target_nid) return true;
         if (w->type != HDA_WIDGET_MIXER && w->type != HDA_WIDGET_SELECTOR) return false;
@@ -531,10 +531,31 @@ static bool hda_pin_is_digital(const struct hda_widget *w) {
            (w->pincap & (HDA_PINCAP_HDMI | HDA_PINCAP_DP));
 }
 
+/* RedmiBook Pro 15 (1d72:2209): the CX11880 has separate speaker and headphone DACs.
+ * Prefer the board's known routing without changing generic codec probing. */
+static uint8_t hda_redmibook_preferred_dac(struct hda_codec_dev *cd, const struct hda_widget *pin) {
+    if (cd->vendor_id != 0x14f11f86u || cd->subsystem != 0x1d722209u) return 0;
+    uint8_t dev = (uint8_t)HDA_CFG_DEVICE(pin->config);
+    if (!((pin->nid == 0x17 && dev == HDA_DEV_SPEAKER) ||
+          (pin->nid == 0x16 && dev == HDA_DEV_HP_OUT))) return 0;
+
+    /* Both converters receive the same PCM stream and format. Keep the existing
+     * path selection if a variant has a different converter topology. */
+    struct hda_widget *hp = hda_widget_get(cd, 0x10);
+    struct hda_widget *spk = hda_widget_get(cd, 0x11);
+    if (!hp || !spk || hp->type != HDA_WIDGET_AUDIO_OUT || spk->type != HDA_WIDGET_AUDIO_OUT ||
+        ((hp->caps | spk->caps) & HDA_WCAP_DIGITAL) ||
+        !(hp->caps & HDA_WCAP_STEREO) || !(spk->caps & HDA_WCAP_STEREO) ||
+        hp->pcm_caps != spk->pcm_caps || hp->stream_fmts != spk->stream_fmts) return 0;
+    return dev == HDA_DEV_SPEAKER ? 0x11 : 0x10;
+}
+
 static void hda_add_output(struct hda_codec_dev *cd, struct hda_widget *w, bool digital) {
     if (cd->out_count >= HDA_MAX_OUTPUTS) return;
     struct hda_path path;
-    if (!hda_find_path(cd, w->nid, HDA_TARGET_DAC, 0, digital, &path)) {
+    uint8_t preferred = digital ? 0 : hda_redmibook_preferred_dac(cd, w);
+    bool preferred_found = preferred && hda_find_path(cd, w->nid, HDA_TARGET_DAC, preferred, digital, &path);
+    if (!preferred_found && !hda_find_path(cd, w->nid, HDA_TARGET_DAC, 0, digital, &path)) {
         LOG_DEBUG("%s: no DAC path for pin 0x%02x", cd->adev.name, (unsigned)w->nid);
         return;
     }
@@ -1327,6 +1348,8 @@ static int hda_dev_set_output_mode(struct audio_device *adev, int mode) {
     }
 
     cd->all_outputs = 0;
+    /* ALL forced the speaker pins on; the cached jack state no longer describes their routing. */
+    cd->hp_present = -1;
     hda_automute(cd);
     LOG_INFO("%s: outputs follow jack sense again", cd->adev.name);
     return AUDIO_OK;
@@ -1377,6 +1400,18 @@ static const char *hda_widget_type_name(uint8_t type) {
         case HDA_WIDGET_VENDOR: return "vend";
         default: return "?";
     }
+}
+
+/* Report the driver's cached decision, not a fresh hardware reading. */
+static const char *hda_output_jack_status(struct hda_codec_dev *cd, const struct hda_output *o) {
+    if (cd->all_outputs) return "not polled in all mode";
+    if (cd->quirks.flags & (AUDIO_HDA_Q_NO_AUTOMUTE | AUDIO_HDA_Q_SPEAKER_ALWAYS_ON))
+        return "automute disabled";
+    if (!hda_output_path_active(cd, o)) return "no active playback path";
+    for (uint8_t i = 0; i < cd->jack_sense_count; i++)
+        if (cd->jack_sense_nid[i] == o->pin)
+            return cd->jack_sense_state[i] > 0 ? "plugged" : "unplugged";
+    return "not sampled";
 }
 
 static void hda_dev_describe(struct audio_device *adev, void (*out)(const char *line)) {
@@ -1430,6 +1465,11 @@ static void hda_dev_describe(struct audio_device *adev, void (*out)(const char *
                  (unsigned)o->vol_nid, o->vol_in_amp ? "(in)" : "", o->jack_sense ? " jack" : "",
                  o->enabled ? "" : " (muted by jack)");
         out(line);
+        if (o->device == HDA_DEV_HP_OUT && o->jack_sense) {
+            snprintf(line, sizeof(line), "headphone pin 0x%02x sense (debounced): %s", (unsigned)o->pin,
+                     hda_output_jack_status(cd, o));
+            out(line);
+        }
     }
     if (cd->has_input) {
         hda_describe_path(tmp, sizeof(tmp), &cd->in_path);

@@ -209,6 +209,7 @@ uint64_t pmm_alloc_page(void) {
 }
 
 static uint64_t pmm_alloc_run_locked(uint64_t count, uint64_t limit_frame) {
+    if (!pmm_bitmap || !count || count > pmm_free) return PMM_ALLOC_FAIL;
     uint64_t consecutive = 0;
     uint64_t start_frame = 0;
     uint64_t end = pmm_total < limit_frame ? pmm_total : limit_frame;
@@ -237,11 +238,13 @@ static uint64_t pmm_alloc_run_locked(uint64_t count, uint64_t limit_frame) {
 
 static uint64_t pmm_alloc_aligned_locked(uint64_t count, uint64_t align, uint64_t limit_frame) {
     uint64_t end = pmm_total < limit_frame ? pmm_total : limit_frame;
+    if (!pmm_bitmap || !count || count > pmm_free || count > end) return PMM_ALLOC_FAIL;
     if (align == 0) align = 1;
     if (count == 1 && align == 1 && end == pmm_total) return pmm_alloc_page_impl();
 
     uint64_t frame = align;
-    while (frame + count <= end) {
+    /* Compare before adding: align is supplied by the caller, not the bitmap. */
+    while (frame <= end - count) {
         if (pmm_bitmap[frame / BITS_PER_ENTRY] == 0xFFFFFFFFFFFFFFFFULL) {
             frame = (frame / BITS_PER_ENTRY + 1) * BITS_PER_ENTRY;
             frame = (frame + align - 1) / align * align;
@@ -261,7 +264,6 @@ static uint64_t pmm_alloc_aligned_locked(uint64_t count, uint64_t align, uint64_
 }
 
 uint64_t pmm_alloc_pages_aligned(uint64_t count, uint64_t align_pages, uint64_t limit) {
-    if (!pmm_bitmap || count == 0 || pmm_free < count) return PMM_ALLOC_FAIL;
     uint64_t limit_frame = limit ? PHYS_TO_PAGE(limit) : ~0ULL;
     uint64_t flags = spin_lock_irqsave(&pmm_lock);
     uint64_t p = pmm_alloc_aligned_locked(count, align_pages, limit_frame);
@@ -333,7 +335,6 @@ bool pmm_frame_is_ram(uint64_t frame) {
 }
 
 uint64_t pmm_alloc_pages_below(uint64_t count, uint64_t limit) {
-    if (!pmm_bitmap || count == 0 || pmm_free < count) return PMM_ALLOC_FAIL;
     uint64_t flags = spin_lock_irqsave(&pmm_lock);
     uint64_t p = pmm_alloc_run_locked(count, PHYS_TO_PAGE(limit));
     spin_unlock_irqrestore(&pmm_lock, flags);
@@ -412,44 +413,16 @@ uint64_t pmm_dma32_pool_total(void) { return dma32_pages; }
 uint64_t pmm_dma32_pool_free(void) { return dma32_free; }
 
 uint64_t pmm_alloc_pages(uint64_t count) {
-    if (!pmm_bitmap || count == 0 || pmm_free < count) {
-        LOG_WARNING("cannot allocate %llu page(s), %llu free", (unsigned long long)count, (unsigned long long)pmm_free);
-        return PMM_ALLOC_FAIL;
-    }
-
     uint64_t flags = spin_lock_irqsave(&pmm_lock);
-
-    if (count == 1) {
-        uint64_t p = pmm_alloc_page_impl();
-        spin_unlock_irqrestore(&pmm_lock, flags);
-        return p;
-    }
-
-    uint64_t consecutive = 0;
-    uint64_t start_frame = 0;
-
-    for (uint64_t frame = 0; frame < pmm_total; frame++) {
-        if (!_bitmap_test(frame)) {
-            if (consecutive == 0) start_frame = frame;
-            consecutive++;
-            if (consecutive == count) {
-
-                for (uint64_t i = start_frame; i < start_frame + count; i++)
-                    _bitmap_set(i);
-                pmm_free -= count;
-                pmm_last_idx = (start_frame + count) / BITS_PER_ENTRY;
-                spin_unlock_irqrestore(&pmm_lock, flags);
-                return PAGE_TO_PHYS(start_frame);
-            }
-        } else {
-            consecutive = 0;
-        }
-    }
-
+    uint64_t p = count == 1 ? pmm_alloc_page_impl() : pmm_alloc_run_locked(count, pmm_total);
+    if (p && count > 1)
+        pmm_last_idx = (PHYS_TO_PAGE(p) + count) / BITS_PER_ENTRY;
+    uint64_t free_pages = pmm_free;
     spin_unlock_irqrestore(&pmm_lock, flags);
-    LOG_WARNING("no %llu contiguous free pages (%llu free in total)",
-                (unsigned long long)count, (unsigned long long)pmm_free);
-    return PMM_ALLOC_FAIL;
+    if (!p)
+        LOG_WARNING("no %llu contiguous free pages (%llu free in total)",
+                    (unsigned long long)count, (unsigned long long)free_pages);
+    return p;
 }
 
 static void pmm_free_page_impl(uint64_t phys) {

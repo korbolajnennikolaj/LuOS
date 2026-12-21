@@ -17,14 +17,14 @@ CFLAGS  = -m64 -ffreestanding -fno-builtin -fno-stack-protector -fno-pie -fno-pi
           -fno-asynchronous-unwind-tables -fno-unwind-tables \
           -DRMI_HAVE_LIBC -O2 -Wall -Wextra -Iinclude -I../../../src/components/RMI -I.
 
-OBJS = rmi_user.o rmi_start.o rmi_libc.o rmi_math.o rmi_ctype.o rmi_process.o rmi_scheduler.o
+OBJS = rmi_user.o rmi_start.o rmi_libc.o rmi_math.o rmi_ctype.o rmi_process.o rmi_scheduler.o rmi_stream.o
 
 all: librmi.a
 
 librmi.a: $(OBJS)
 	$(AR) rcs $@ $^
 
-%.o: %.c rmi_sys.h rmi_libc.h include/rmi/process.h include/rmi/scheduler.h \
+%.o: %.c rmi_sys.h rmi_libc.h include/rmi/process.h include/rmi/scheduler.h include/rmi/stream.h \
         ../../../src/components/RMI/rmi.h ../../../src/components/RMI/rmi_proto.h
 	$(CC) $(CFLAGS) -c $< -o $@
 

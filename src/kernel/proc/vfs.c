@@ -890,13 +890,19 @@ int vfs_pipe(struct ufile **rd, struct ufile **wr, uint32_t flags) {
 }
 
 
+/* Durable views can outlive the symbol, so charge the backing until the last
+ * ufile ref, not until unlink, close, or the creator's exit. */
+#define FIXED_SHMEM_BUDGET (64ull << 20)
+static uint64_t fixed_shmem_bytes;
 struct shmem {
+    uint64_t fixed_size; /* 0 for ordinary, resizable memfd files */
     uint64_t size;
     uint64_t *pages;
     uint64_t cap;
 };
 
 static uint64_t shmem_page_locked(struct shmem *sh, uint64_t index) {
+    if (sh->fixed_size && index >= sh->fixed_size / PAGE_SIZE) return 0;
     if (index >= sh->cap) {
         uint64_t ncap = sh->cap ? sh->cap : 16;
         while (ncap <= index) ncap *= 2;
@@ -924,6 +930,7 @@ static uint64_t shmem_page(struct ufile *f, uint64_t index) {
 
 static int64_t shmem_rw_locked(struct ufile *f, void *buf, uint64_t n, uint64_t off, bool write) {
     struct shmem *sh = f->priv;
+    if (write && sh->fixed_size && (off > sh->size || n > sh->size - off)) return -LX_EFBIG;
     if (!write) {
         if (off >= sh->size) return 0;
         if (n > sh->size - off) n = sh->size - off;
@@ -991,6 +998,10 @@ static int64_t shmem_lseek(struct ufile *f, int64_t off, int whence) {
 static int shmem_truncate(struct ufile *f, uint64_t size) {
     kmutex_lock(&f->lock);
     struct shmem *sh = f->priv;
+    if (sh->fixed_size && size != sh->fixed_size) {
+        kmutex_unlock(&f->lock);
+        return -LX_EPERM;
+    }
     if (size < sh->size) {
         for (uint64_t pos = size; pos < sh->size;) {
             uint64_t index = pos / PAGE_SIZE, in = pos & (PAGE_SIZE - 1);
@@ -1016,6 +1027,7 @@ static void shmem_release(struct ufile *f) {
     for (uint64_t i = 0; i < sh->cap; i++)
         if (sh->pages[i]) pmm_free_page(sh->pages[i]);
     kfree(sh->pages);
+    if (sh->fixed_size) __atomic_sub_fetch(&fixed_shmem_bytes, sh->fixed_size, __ATOMIC_RELAXED);
     kfree(sh);
 }
 
@@ -1050,6 +1062,25 @@ int vfs_memfd(const char *name, struct ufile **out) {
     return 0;
 }
 
+
+int vfs_memfd_fixed(const char *name, uint64_t size, struct ufile **out) {
+    if (!out || !size || size > FIXED_SHMEM_BUDGET || (size & (PAGE_SIZE - 1))) return -LX_EINVAL;
+    struct ufile *f = NULL;
+    int r = vfs_memfd(name, &f);
+    if (r) return r;
+    uint64_t used = __atomic_load_n(&fixed_shmem_bytes, __ATOMIC_RELAXED);
+    do {
+        if (used > FIXED_SHMEM_BUDGET - size) { ufile_put(f); return -LX_ENOSPC; }
+    } while (!__atomic_compare_exchange_n(&fixed_shmem_bytes, &used, used + size, false,
+                                           __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+    struct shmem *sh = f->priv;
+    sh->fixed_size = sh->size = size;
+    for (uint64_t i = 0; i < size / PAGE_SIZE; i++) {
+        if (!shmem_page_locked(sh, i)) { ufile_put(f); return -LX_ENOMEM; }
+    }
+    *out = f;
+    return 0;
+}
 
 int lkpi_chrdev_open(unsigned int major, unsigned int minor, unsigned int flags, void **lx_file);
 long lkpi_file_read(void *lx, uint64_t ubuf, uint64_t n);

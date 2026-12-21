@@ -683,6 +683,10 @@ void* krealloc(void* ptr, size_t size)
 
         if (b->size >= size + BLOCK_SIZE + MIN_SPLIT) {
             size_t old_size = b->size;
+            /* Keep one free extent per contiguous run, even when shrinking. */
+            block_t *next = addr_find_next((uintptr_t)b);
+            if (next && next->is_free && (uintptr_t)next == (uintptr_t)BLOCK_DATA(b) + old_size)
+                block_merge_right(b, next);
             block_split(b, size);
             heap_used -= (old_size - b->size);
         }

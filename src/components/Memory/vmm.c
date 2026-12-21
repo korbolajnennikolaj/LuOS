@@ -630,7 +630,9 @@ int vmm_set_cache_type(uint64_t virt, uint64_t size, enum vmm_cache_type type) {
 }
 
 
-#define VARENA_FRAGS 512
+#define VMM_MAX_MAPPINGS 1024
+/* N reserved ranges leave at most N + 1 gaps in either arena. */
+#define VARENA_FRAGS (VMM_MAX_MAPPINGS + 1)
 
 struct varena {
     const char* name;
@@ -711,9 +713,7 @@ static void varena_free(struct varena* a, uint64_t start, uint64_t len) {
     a->maps--;
 }
 
-#define VMM_MAX_MAPPINGS 1024
-
-enum vmm_map_kind { VMM_MAP_FREE = 0, VMM_MAP_MMIO_LEGACY, VMM_MAP_MMIO, VMM_MAP_VMAP };
+enum vmm_map_kind { VMM_MAP_FREE = 0, VMM_MAP_BUSY, VMM_MAP_MMIO_LEGACY, VMM_MAP_MMIO, VMM_MAP_VMAP };
 
 struct vmm_mapping {
     uint64_t virt;
@@ -727,14 +727,28 @@ struct vmm_mapping {
 
 static struct vmm_mapping vmm_maps[VMM_MAX_MAPPINGS];
 
-static int vmm_record_add(const struct vmm_mapping* m) {
+/* A slot owns its arena range from reservation until unmap and release. */
+static int vmm_reserve_mapping(struct varena *arena, uint64_t len, uint64_t align, uint64_t *base) {
+    uint64_t irq_flags = spin_lock_irqsave(&varena_lock);
+    int slot = -1;
     for (int i = 0; i < VMM_MAX_MAPPINGS; i++) {
-        if (vmm_maps[i].kind == VMM_MAP_FREE) {
-            vmm_maps[i] = *m;
-            return i;
+        if (vmm_maps[i].kind != VMM_MAP_FREE) continue;
+        *base = varena_alloc(arena, len, align);
+        if (*base) {
+            vmm_maps[i].kind = VMM_MAP_BUSY;
+            slot = i;
         }
+        break;
     }
-    return -1;
+    spin_unlock_irqrestore(&varena_lock, irq_flags);
+    return slot;
+}
+
+static void vmm_release_mapping(int slot, struct varena *arena, uint64_t base, uint64_t len) {
+    uint64_t irq_flags = spin_lock_irqsave(&varena_lock);
+    varena_free(arena, base, len);
+    vmm_maps[slot].kind = VMM_MAP_FREE;
+    spin_unlock_irqrestore(&varena_lock, irq_flags);
 }
 
 static int vmm_record_find(uint64_t virt, uint8_t kind_a, uint8_t kind_b) {
@@ -747,7 +761,7 @@ static int vmm_record_find(uint64_t virt, uint8_t kind_a, uint8_t kind_b) {
 }
 
 static uint64_t vmm_ioremap_kind(uint64_t phys, uint64_t size, enum vmm_cache_type type, uint8_t kind) {
-    if (!size) return 0;
+    if (!size || size > VMM_MMIO_SIZE) return 0;
 
     uint64_t page_off = phys & (PAGE_SIZE - 1);
     uint64_t phys_base = phys - page_off;
@@ -756,11 +770,10 @@ static uint64_t vmm_ioremap_kind(uint64_t phys, uint64_t size, enum vmm_cache_ty
     bool big = map_size >= VMM_PAGE_2M;
     uint64_t alloc_len = map_size + PAGE_SIZE + (big ? VMM_PAGE_2M : 0);
 
-    uint64_t irq_flags = spin_lock_irqsave(&varena_lock);
-    uint64_t base = varena_alloc(&mmio_arena, alloc_len, big ? VMM_PAGE_2M : PAGE_SIZE);
-    spin_unlock_irqrestore(&varena_lock, irq_flags);
-    if (!base) {
-        LOG_ERROR("MMIO window exhausted, cannot map 0x%llx (+%llu bytes)",
+    uint64_t base, irq_flags;
+    int slot = vmm_reserve_mapping(&mmio_arena, alloc_len, big ? VMM_PAGE_2M : PAGE_SIZE, &base);
+    if (slot < 0) {
+        LOG_ERROR("MMIO range or mapping table exhausted, cannot map 0x%llx (+%llu bytes)",
                   (unsigned long long)phys, (unsigned long long)size);
         return 0;
     }
@@ -770,9 +783,7 @@ static uint64_t vmm_ioremap_kind(uint64_t phys, uint64_t size, enum vmm_cache_ty
 
     if (vmm_map_range_type(kernel_pml4_phys, virt, phys_base, map_size, flags, type) != 0) {
         vmm_unmap_range(kernel_pml4_phys, virt, map_size);
-        irq_flags = spin_lock_irqsave(&varena_lock);
-        varena_free(&mmio_arena, base, alloc_len);
-        spin_unlock_irqrestore(&varena_lock, irq_flags);
+        vmm_release_mapping(slot, &mmio_arena, base, alloc_len);
         LOG_ERROR("failed to map MMIO 0x%llx (+%llu bytes)", (unsigned long long)phys_base,
                   (unsigned long long)map_size);
         return 0;
@@ -780,9 +791,8 @@ static uint64_t vmm_ioremap_kind(uint64_t phys, uint64_t size, enum vmm_cache_ty
 
     struct vmm_mapping m = { virt, map_size, base, alloc_len, phys_base, (uint8_t)type, kind };
     irq_flags = spin_lock_irqsave(&varena_lock);
-    int slot = vmm_record_add(&m);
+    vmm_maps[slot] = m;
     spin_unlock_irqrestore(&varena_lock, irq_flags);
-    if (slot < 0) LOG_WARNING("mapping table full, 0x%llx can never be unmapped", (unsigned long long)virt);
 
     LOG_DEBUG("MMIO 0x%llx (+%llu bytes) mapped at 0x%llx as %s", (unsigned long long)phys_base,
               (unsigned long long)map_size, (unsigned long long)virt, pat_type_name(type));
@@ -795,7 +805,7 @@ uint64_t vmm_ioremap(uint64_t phys, uint64_t size, enum vmm_cache_type type) {
 
 uint64_t vmm_map_mmio(uint64_t phys, uint64_t size, uint64_t extra_flags) {
     (void)extra_flags;
-    if (!phys || !size) return 0;
+    if (!phys || !size || size > VMM_MMIO_SIZE) return 0;
 
     uint64_t page_off = phys & (PAGE_SIZE - 1);
     uint64_t phys_base = phys - page_off;
@@ -826,26 +836,23 @@ void vmm_iounmap(uint64_t virt) {
         return;
     }
     struct vmm_mapping m = vmm_maps[i];
-    vmm_maps[i].kind = VMM_MAP_FREE;
+    vmm_maps[i].kind = VMM_MAP_BUSY;
     spin_unlock_irqrestore(&varena_lock, irq_flags);
 
     vmm_unmap_range(kernel_pml4_phys, m.virt, m.map_size);
 
-    irq_flags = spin_lock_irqsave(&varena_lock);
-    varena_free(&mmio_arena, m.alloc_base, m.alloc_len);
-    spin_unlock_irqrestore(&varena_lock, irq_flags);
+    vmm_release_mapping(i, &mmio_arena, m.alloc_base, m.alloc_len);
 }
 
 uint64_t vmm_vmap(const uint64_t* phys_pages, uint64_t count, uint64_t flags, enum vmm_cache_type type) {
-    if (!phys_pages || !count) return 0;
+    if (!phys_pages || !count || count > (VMM_VMAP_SIZE - PAGE_SIZE) / PAGE_SIZE) return 0;
     uint64_t map_size = count * PAGE_SIZE;
     uint64_t alloc_len = map_size + PAGE_SIZE;
 
-    uint64_t irq_flags = spin_lock_irqsave(&varena_lock);
-    uint64_t base = varena_alloc(&vmap_arena, alloc_len, PAGE_SIZE);
-    spin_unlock_irqrestore(&varena_lock, irq_flags);
-    if (!base) {
-        LOG_ERROR("vmap window exhausted (%llu pages)", (unsigned long long)count);
+    uint64_t base, irq_flags;
+    int slot = vmm_reserve_mapping(&vmap_arena, alloc_len, PAGE_SIZE, &base);
+    if (slot < 0) {
+        LOG_ERROR("vmap range or mapping table exhausted (%llu pages)", (unsigned long long)count);
         return 0;
     }
 
@@ -865,17 +872,14 @@ uint64_t vmm_vmap(const uint64_t* phys_pages, uint64_t count, uint64_t flags, en
 
     if (r != 0) {
         vmm_unmap_range(kernel_pml4_phys, base, map_size);
-        irq_flags = spin_lock_irqsave(&varena_lock);
-        varena_free(&vmap_arena, base, alloc_len);
-        spin_unlock_irqrestore(&varena_lock, irq_flags);
+        vmm_release_mapping(slot, &vmap_arena, base, alloc_len);
         return 0;
     }
 
     struct vmm_mapping m = { base, map_size, base, alloc_len, 0, (uint8_t)type, VMM_MAP_VMAP };
     irq_flags = spin_lock_irqsave(&varena_lock);
-    int slot = vmm_record_add(&m);
+    vmm_maps[slot] = m;
     spin_unlock_irqrestore(&varena_lock, irq_flags);
-    if (slot < 0) LOG_WARNING("mapping table full, vmap 0x%llx can never be unmapped", (unsigned long long)base);
     return base;
 }
 
@@ -889,14 +893,12 @@ void vmm_vunmap(uint64_t virt) {
         return;
     }
     struct vmm_mapping m = vmm_maps[i];
-    vmm_maps[i].kind = VMM_MAP_FREE;
+    vmm_maps[i].kind = VMM_MAP_BUSY;
     spin_unlock_irqrestore(&varena_lock, irq_flags);
 
     vmm_unmap_range(kernel_pml4_phys, m.virt, m.map_size);
 
-    irq_flags = spin_lock_irqsave(&varena_lock);
-    varena_free(&vmap_arena, m.alloc_base, m.alloc_len);
-    spin_unlock_irqrestore(&varena_lock, irq_flags);
+    vmm_release_mapping(i, &vmap_arena, m.alloc_base, m.alloc_len);
 }
 
 void vmm_get_stats(struct vmm_stats* out) {

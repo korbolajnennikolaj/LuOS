@@ -40,6 +40,7 @@ int mm_init(struct mm *mm) {
         return -LX_ENOMEM;
     }
     kmutex_init(&mm->lock);
+    kmutex_init(&mm->rmi_userwrite);
     mm->mmap_hint = USER_MMAP_TOP;
     return 0;
 }
@@ -75,6 +76,8 @@ static int vma_insert_at(struct mm *mm, int idx, const struct vma *v) {
 }
 
 static void vma_remove_at(struct mm *mm, int idx) {
+    if (mm->vmas[idx].rmi_view && !(mm->vmas[idx].prot & LX_PROT_WRITE))
+        __atomic_sub_fetch(&mm->rmi_ro_views, 1, __ATOMIC_RELAXED);
     if (mm->vmas[idx].kind == VMA_DEVICE && mm->vmas[idx].dev_ctx && mm_device_hooks)
         mm_device_hooks->close(mm->vmas[idx].dev_ctx);
     if (mm->vmas[idx].file) ufile_put(mm->vmas[idx].file);
@@ -136,6 +139,7 @@ static int vma_split(struct mm *mm, uint64_t addr) {
     if (i >= mm->nvma) return 0;
     struct vma *v = &mm->vmas[i];
     if (v->start >= addr) return 0;
+    if (v->rmi_view) return -LX_EPERM; /* views can only be released whole */
 
     struct vma right = *v;
     uint64_t delta = addr - v->start;
@@ -160,7 +164,9 @@ static int vma_split(struct mm *mm, uint64_t addr) {
 
 static int mm_unmap_locked(struct mm *mm, uint64_t addr, uint64_t len) {
     uint64_t end = addr + len;
-    if (vma_split(mm, addr) || vma_split(mm, end)) return -LX_ENOMEM;
+    int split = vma_split(mm, addr);
+    if (!split) split = vma_split(mm, end);
+    if (split) return split;
 
     int i = vma_lower_bound(mm, addr);
     while (i < mm->nvma && mm->vmas[i].start < end) {
@@ -214,16 +220,27 @@ static void vma_try_merge(struct mm *mm, int i) {
 }
 
 static int mm_map_impl(struct mm *mm, uint64_t addr, uint64_t len, uint32_t prot, uint32_t flags, struct ufile *file,
-                       uint64_t off, uint64_t file_bytes, void *dev_ctx, uint64_t *out_addr);
+                       uint64_t off, uint64_t file_bytes, void *dev_ctx, bool rmi_view, uint64_t *out_addr);
 
 int mm_map(struct mm *mm, uint64_t addr, uint64_t len, uint32_t prot, uint32_t flags, struct ufile *file,
            uint64_t off, uint64_t file_bytes, uint64_t *out_addr) {
-    return mm_map_impl(mm, addr, len, prot, flags, file, off, file_bytes, NULL, out_addr);
+    return mm_map_impl(mm, addr, len, prot, flags, file, off, file_bytes, NULL, false, out_addr);
+}
+
+int mm_map_rmi_shared(struct mm *mm, struct ufile *file, uint64_t len, bool writable, uint64_t *out) {
+    if (!file || !file->ops->page || !len || (len & (PAGE_SIZE - 1))) return -LX_EINVAL;
+    /* Only an RO insertion can make an ongoing kernel usercopy newly
+     * forbidden. Never take this gate with mm.lock already held. */
+    if (!writable) kmutex_lock(&mm->rmi_userwrite);
+    int r = mm_map_impl(mm, 0, len, LX_PROT_READ | (writable ? LX_PROT_WRITE : 0), LX_MAP_SHARED,
+                        file, 0, len, NULL, true, out);
+    if (!writable) kmutex_unlock(&mm->rmi_userwrite);
+    return r;
 }
 
 int mm_map_device(struct mm *mm, uint64_t addr, uint64_t len, uint32_t prot, uint32_t flags, void *dev_ctx,
                   uint64_t *out_addr) {
-    return mm_map_impl(mm, addr, len, prot, flags, NULL, 0, 0, dev_ctx, out_addr);
+    return mm_map_impl(mm, addr, len, prot, flags, NULL, 0, 0, dev_ctx, false, out_addr);
 }
 
 int mm_reserve_range(struct mm *mm, uint64_t addr, uint64_t len, uint32_t flags, uint64_t *out_addr) {
@@ -249,7 +266,7 @@ int mm_reserve_range(struct mm *mm, uint64_t addr, uint64_t len, uint32_t flags,
 }
 
 static int mm_map_impl(struct mm *mm, uint64_t addr, uint64_t len, uint32_t prot, uint32_t flags, struct ufile *file,
-                       uint64_t off, uint64_t file_bytes, void *dev_ctx, uint64_t *out_addr) {
+                       uint64_t off, uint64_t file_bytes, void *dev_ctx, bool rmi_view, uint64_t *out_addr) {
     len = page_up(len);
     if (!len) return -LX_EINVAL;
     if (addr & (PAGE_SIZE - 1)) {
@@ -258,6 +275,19 @@ static int mm_map_impl(struct mm *mm, uint64_t addr, uint64_t len, uint32_t prot
     }
 
     kmutex_lock(&mm->lock);
+    if (rmi_view) {
+        uint64_t bytes = len;
+        unsigned count = 0;
+        for (int i = 0; i < mm->nvma; i++) {
+            if (!mm->vmas[i].rmi_view) continue;
+            count++;
+            bytes += mm->vmas[i].end - mm->vmas[i].start;
+        }
+        if (count >= 64 || bytes > (16ull << 20)) {
+            kmutex_unlock(&mm->lock);
+            return -LX_ENOSPC;
+        }
+    }
 
     if (flags & (LX_MAP_FIXED | LX_MAP_FIXED_NOREPLACE)) {
         if (addr + len > USER_LIMIT || addr + len < addr || addr < PAGE_SIZE) {
@@ -292,6 +322,7 @@ static int mm_map_impl(struct mm *mm, uint64_t addr, uint64_t len, uint32_t prot
         .kind = dev_ctx ? VMA_DEVICE
               : !file ? VMA_ANON
               : (file->ops->page && (flags & LX_MAP_TYPE) != LX_MAP_PRIVATE) ? VMA_SHARED : VMA_FILE,
+        .rmi_view = rmi_view,
         .file = file ? ufile_get(file) : NULL,
         .file_off = off,
         .file_bytes = file ? file_bytes : 0,
@@ -304,6 +335,7 @@ static int mm_map_impl(struct mm *mm, uint64_t addr, uint64_t len, uint32_t prot
         kmutex_unlock(&mm->lock);
         return r;
     }
+    if (rmi_view && !(prot & LX_PROT_WRITE)) __atomic_add_fetch(&mm->rmi_ro_views, 1, __ATOMIC_RELAXED);
     vma_try_merge(mm, idx);
     vma_try_merge(mm, idx - 1);
 
@@ -333,11 +365,17 @@ int mm_protect(struct mm *mm, uint64_t addr, uint64_t len, uint32_t prot) {
             kmutex_unlock(&mm->lock);
             return -LX_ENOMEM;
         }
+        if (v->rmi_view && prot != v->prot) {
+            kmutex_unlock(&mm->lock);
+            return -LX_EPERM;
+        }
         a = v->end;
     }
-    if (vma_split(mm, addr) || vma_split(mm, end)) {
+    int split = vma_split(mm, addr);
+    if (!split) split = vma_split(mm, end);
+    if (split) {
         kmutex_unlock(&mm->lock);
-        return -LX_ENOMEM;
+        return split;
     }
     for (int i = vma_lower_bound(mm, addr); i < mm->nvma && mm->vmas[i].start < end; i++)
         mm->vmas[i].prot = prot;
@@ -521,16 +559,39 @@ int copy_from_user(void *dst, uint64_t src, size_t n) {
     return uaccess_copy(dst, (const void *)src, n);
 }
 
-int copy_to_user(uint64_t dst, const void *src, size_t n) {
+/* RO views must also remain read-only for a kernel write on behalf of
+ * the holder. Do not rely on supervisor WP or hold mm.lock over a user
+ * page fault. While this gate is held no new RO view can be installed,
+ * and an existing direct view's protection is immutable. Removing a
+ * view cannot turn an allowed destination into a forbidden one. */
+static int checked_user_write(uint64_t dst, const void *src, size_t n, bool zero) {
     if (!n) return 0;
     if (!user_range_ok(dst, n) || !dst) return -LX_EFAULT;
-    return uaccess_copy((void *)dst, src, n);
+    struct process *p = proc_current();
+    struct mm *mm = p && p->abi == PROC_ABI_RMI ? &p->mm : NULL;
+    if (mm) kmutex_lock(&mm->rmi_userwrite);
+    if (mm && __atomic_load_n(&mm->rmi_ro_views, __ATOMIC_RELAXED)) {
+        kmutex_lock(&mm->lock);
+        for (int i = vma_lower_bound(mm, dst); i < mm->nvma && mm->vmas[i].start < dst + n; i++) {
+            if (mm->vmas[i].rmi_view && !(mm->vmas[i].prot & LX_PROT_WRITE)) {
+                kmutex_unlock(&mm->lock);
+                kmutex_unlock(&mm->rmi_userwrite);
+                return -LX_EFAULT;
+            }
+        }
+        kmutex_unlock(&mm->lock);
+    }
+    int r = zero ? uaccess_set((void *)dst, 0, n) : uaccess_copy((void *)dst, src, n);
+    if (mm) kmutex_unlock(&mm->rmi_userwrite);
+    return r;
+}
+
+int copy_to_user(uint64_t dst, const void *src, size_t n) {
+    return checked_user_write(dst, src, n, false);
 }
 
 int clear_user(uint64_t dst, size_t n) {
-    if (!n) return 0;
-    if (!user_range_ok(dst, n) || !dst) return -LX_EFAULT;
-    return uaccess_set((void *)dst, 0, n);
+    return checked_user_write(dst, NULL, n, true);
 }
 
 long strncpy_from_user(char *dst, uint64_t src, size_t cap) {
