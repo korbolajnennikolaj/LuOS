@@ -179,7 +179,7 @@ gpu-mon-on N [MODE]        # enable monitor N (MODE index optional) - shows the 
 gpu-mon-mode N 1920x1080@60    # resolution and refresh rate (WxH[@HZ] or mode index)
 gpu-mon-modes N            # list the modes of monitor N
 gpu-mon-move N X Y         # position; gpu-mon-clone DST SRC; gpu-mon-layout
-gpu-mon-bright N 0-100     # per-monitor brightness (software dim)
+gpu-mon-bright N 0-100     # hardware luminance: matched panel backlight or external DDC/CI (VCP 0x10); no gamma fallback
 gpu-mon-off N              # power monitor N off - it stays off (the console cannot re-light it)
 gpu-bright [N VALUE]       # hardware panel backlight, if the driver registers one
 kmscube / vkkmv [SEC DEV MON WxH]   # kernel-space cube demos; vblank-paced page flips on a GPU card, uncapped software rendering on the CPU framebuffer without the stack; after a demo the console reclaims its connector, like fbcon after kmscube on Linux

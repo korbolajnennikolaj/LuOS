@@ -65,6 +65,8 @@ void lkpi_file_get(void *lx);
 long lkpi_gpu_gem_share(void *dst_handle, void *src_file, unsigned int src_gem, unsigned int *dst_gem);
 long lkpi_gpu_take_master(void *handle);
 
+enum { LKPI_LIGHT_UNSUPPORTED = -2, LKPI_LIGHT_FAILED = -1, LKPI_LIGHT_PANEL = 1, LKPI_LIGHT_DDC = 2 };
+int lkpi_monitor_brightness(unsigned int devt, unsigned int connector_id, unsigned int percent);
 int lkpi_backlight_count(void);
 int lkpi_backlight_get(int idx, char *name, int name_cap, unsigned int *cur, unsigned int *max);
 int lkpi_backlight_set(int idx, unsigned int value);

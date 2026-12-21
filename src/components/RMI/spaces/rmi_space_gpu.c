@@ -201,7 +201,9 @@ static int gfn_brightness(void *ctx, const rmi_value_t *a, int n, rmi_value_t *r
     int index = (int)arg_int(a, n, 0, -1);
     uint32_t percent = (uint32_t)arg_int(a, n, 1, 100);
     if (index < 0 || percent > 100) return RMI_ERR_INVAL;
-    return gpu_monitor_set_brightness(index, percent) ? RMI_ERR_IO : ret_int(ret, cap, 0);
+    int r = gpu_monitor_set_brightness(index, percent);
+    if (r == GPU_ERR_UNSUPPORTED) return RMI_ERR_NOIMPL;
+    return r ? RMI_ERR_IO : ret_int(ret, cap, 0);
 }
 
 static int gfn_move(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, int cap) {
@@ -605,8 +607,12 @@ static int call_gl_common(const rmi_value_t *a, int n, rmi_value_t *ret, int cap
     r = gpu_cmd_gl(id, op, (uint8_t)sig->argc, cargs, plen ? payload : NULL, (uint16_t)plen, rcap);
     kfree(payload);
     if (r) {
-        rmi_gpu_clients[slot].batch_open = 0;
-        return RMI_ERR_IO;
+        /* Explicit batching keeps the preceding commands available to flush. */
+        if (immediate) {
+            gpu_cmd_abort(id);
+            rmi_gpu_clients[slot].batch_open = 0;
+        }
+        return r == GPU_ERR_OVERFLOW ? RMI_ERR_TOOBIG : RMI_ERR_IO;
     }
     if (!immediate) return ret_int(ret, cap, 0);
     r = gpu_flush(id, 15000);
@@ -680,8 +686,12 @@ static int call_vk_common(const rmi_value_t *a, int n, rmi_value_t *ret, int cap
     r = gpu_cmd_vk(id, op, (uint8_t)sig->argc, cargs, plen ? buf : NULL, (uint16_t)plen, rcap);
     kfree(buf);
     if (r) {
-        rmi_gpu_clients[slot].batch_open = 0;
-        return RMI_ERR_IO;
+        /* Explicit batching keeps the preceding commands available to flush. */
+        if (immediate) {
+            gpu_cmd_abort(id);
+            rmi_gpu_clients[slot].batch_open = 0;
+        }
+        return r == GPU_ERR_OVERFLOW ? RMI_ERR_TOOBIG : RMI_ERR_IO;
     }
     if (!immediate) return ret_int(ret, cap, 0);
     r = gpu_flush(id, 15000);
@@ -706,6 +716,7 @@ static int gfn_read_pixels(void *ctx, const rmi_value_t *a, int n, rmi_value_t *
     int w = (int)arg_int(a, n, 3, 0);
     int h = (int)arg_int(a, n, 4, 0);
     if (w <= 0 || h <= 0 || w > 2048 || h > 2048) return RMI_ERR_INVAL;
+    if (cap < 1) return RMI_ERR_TOOBIG;
     uint64_t need = (uint64_t)w * (uint64_t)h * 4;
     if (need > MESA_PIX_MAX) return RMI_ERR_TOOBIG;
     int slot = client_find(id, current_pid());
@@ -722,20 +733,22 @@ static int gfn_read_pixels(void *ctx, const rmi_value_t *a, int n, rmi_value_t *
     memcpy(payload, &marker, sizeof(marker));
     r = gpu_cmd_gl(id, GPU_CMD_GL_READ_PIXELS, 7, args, payload, sizeof(payload), 0);
     if (r) {
+        gpu_cmd_abort(id);
         rmi_gpu_clients[slot].batch_open = 0;
-        return RMI_ERR_IO;
+        return r == GPU_ERR_OVERFLOW ? RMI_ERR_TOOBIG : RMI_ERR_IO;
     }
     uint64_t pixargs[1] = { need };
     r = gpu_cmd_gl(id, GPU_CMD_MESA_PIX, 1, pixargs, NULL, 0, 0);
     if (r) {
+        gpu_cmd_abort(id);
         rmi_gpu_clients[slot].batch_open = 0;
-        return RMI_ERR_IO;
+        return r == GPU_ERR_OVERFLOW ? RMI_ERR_TOOBIG : RMI_ERR_IO;
     }
     r = gpu_flush(id, 15000);
     rmi_gpu_clients[slot].batch_open = 0;
     if (r) return RMI_ERR_IO;
-    if (cap < 1) return RMI_ERR_TOOBIG;
-    return rmi_value_set_bytes(&ret[0], mesa_pix_data(), (uint32_t)need) == RMI_OK ? 1 : RMI_ERR_NOMEM;
+    int rr = rmi_value_set_bytes(&ret[0], mesa_pix_data(), (uint32_t)need);
+    return rr == RMI_OK ? 1 : rr;
 }
 
 static int gfn_call_gl(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, int cap) {

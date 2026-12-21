@@ -377,6 +377,10 @@ static mp_obj_t fs_open_file(rmi_space_t sp, const char *path, int flags) {
     return fd;
 }
 
+/* fs.read caps data at 60000 bytes; a write also needs room for its
+ * encoded fd, byte-string header and wire-list header inside 64 KiB. */
+#define RMI_MP_FS_CHUNK 60000u
+
 /* rmi.fs.read_file(path) -> bytes */
 static mp_obj_t rmi_fs_read_file(mp_obj_t path_in) {
     const char *path = mp_obj_str_get_str(path_in);
@@ -385,7 +389,7 @@ static mp_obj_t rmi_fs_read_file(mp_obj_t path_in) {
     mp_obj_t chunks = mp_obj_new_list(0, NULL);
     size_t total = 0;
     for (;;) {
-        mp_obj_t a[2] = {fd, MP_OBJ_NEW_SMALL_INT(65536)};
+        mp_obj_t a[2] = {fd, MP_OBJ_NEW_SMALL_INT(RMI_MP_FS_CHUNK)};
         mp_obj_t chunk = do_call(sp, "read", 2, a);
         if (!mp_obj_is_type(chunk, &mp_type_bytes)) {
             do_call(sp, "close", 1, &fd);
@@ -421,7 +425,7 @@ static mp_obj_t rmi_fs_write_file(mp_obj_t path_in, mp_obj_t data_in) {
     mp_obj_t fd = fs_open_file(sp, path, 1 | 0100 | 01000 /* O_WRONLY | O_CREAT | O_TRUNC */);
     size_t off = 0;
     while (off < len) {
-        size_t chunk = len - off > 65536 ? 65536 : len - off;
+        size_t chunk = len - off > RMI_MP_FS_CHUNK ? RMI_MP_FS_CHUNK : len - off;
         mp_obj_t a[2] = {fd, mp_obj_new_bytes((const byte *)data + off, chunk)};
         mp_obj_t done = do_call(sp, "write", 2, a);
         mp_int_t wrote = mp_obj_is_int(done) ? mp_obj_get_int(done) : -1;

@@ -227,10 +227,12 @@ static int handle(struct process *p, struct rmi_msg *m, uint8_t *buf) {
             if (!sym) r = RMI_ERR_NOENT;
             else if (rmi_access_check(sym, who, false) != RMI_OK) r = RMI_ERR_ACCESS;
             rmi_space_unlock(sp, fl);
-            int64_t id = r == RMI_OK ? rmi_future_start(sp, m->name, who, vals, n, NULL, NULL, NULL, 0, p) : -1;
+            if (r == RMI_OK) {
+                int64_t id = rmi_future_start(sp, m->name, who, vals, n, NULL, NULL, NULL, 0, p);
+                if (id < 0) r = (int)id;
+                else m->aux[0] = (uint64_t)id;
+            }
             rmi_space_unref(sp);
-            if (id < 0) r = (int)id;
-            else m->aux[0] = (uint64_t)id;
             break;
         }
 
@@ -427,13 +429,14 @@ static int handle(struct process *p, struct rmi_msg *m, uint8_t *buf) {
             uint8_t *data = NULL;
             uint32_t dlen = 0;
             int nargs = 0, sid = 0;
-            r = rmi_event_poll((int)m->aux[0], who, m->timeout_ms, name, &data, &dlen, &nargs, &sid);
+            m->buf_len = 0;
+            r = rmi_event_poll((int)m->aux[0], who, m->timeout_ms, m->buf ? cap : 0,
+                               name, &data, &dlen, &nargs, &sid);
             if (r == RMI_OK) {
                 strncpy(m->name, name, sizeof(m->name) - 1);
                 m->name[sizeof(m->name) - 1] = '\0';
-                uint32_t c = dlen < cap ? dlen : cap;
-                if (c) memcpy(buf, data, c);
-                m->buf_len = c;
+                if (dlen) memcpy(buf, data, dlen);
+                m->buf_len = dlen;
                 m->aux[0] = (uint64_t)sid;
                 m->aux[1] = (uint64_t)nargs;
             }

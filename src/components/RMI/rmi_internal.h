@@ -313,9 +313,8 @@ int rmi_subscribe_script(rmi_space_t h, const char *event, struct rmi_host *rt, 
 void rmi_event_drop_host(struct rmi_host *h);
 void rmi_event_drop_space(struct rmi_space *sp);
 void rmi_event_drop_process(struct process *p);
-int rmi_ring_pop(struct rmi_subscription *sub, char *name, uint8_t **data, uint32_t *len, int *nargs);
-int rmi_event_poll(int id, rmi_principal_t who, uint32_t timeout_ms, char *name, uint8_t **data, uint32_t *len,
-                   int *nargs, int *out_id);
+int rmi_event_poll(int id, rmi_principal_t who, uint32_t timeout_ms, uint32_t cap, char *name, uint8_t **data,
+                   uint32_t *len, int *nargs, int *out_id);
 int64_t rmi_future_start(struct rmi_space *sp, const char *fn, rmi_principal_t caller, const rmi_value_t *args, int nargs,
                          rmi_event_fn_t done, void *ctx, struct rmi_host *rt, int cb, struct process *proc);
 int rmi_future_wait_id(int64_t id, rmi_principal_t who, uint32_t timeout_ms, rmi_value_t *ret, int cap, int *nret);

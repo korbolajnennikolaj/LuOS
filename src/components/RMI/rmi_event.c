@@ -50,6 +50,9 @@ static void ring_item_free(struct rmi_ring_item *it) {
 static int ring_push(struct rmi_subscription *sub, const char *name, const rmi_value_t *args, int nargs) {
     int size = rmi_wire_size(args, nargs);
     if (size < 0) return size;
+    /* This queue feeds a ring-3 doorbell; the limit applies to the whole frame. */
+    if ((uint32_t)size > RMI_MSG_BUF_MAX || (uint32_t)size > RMI_QUEUE_MAX_BYTES)
+        return RMI_ERR_TOOBIG;
     struct rmi_ring_item *it = kmalloc(sizeof(*it));
     if (!it) return RMI_ERR_NOMEM;
     memset(it, 0, sizeof(*it));
@@ -62,11 +65,6 @@ static int ring_push(struct rmi_subscription *sub, const char *name, const rmi_v
     it->nargs = nargs;
     strncpy(it->name, name, sizeof(it->name) - 1);
     it->next = NULL;
-    if ((uint32_t)size > RMI_QUEUE_MAX_BYTES) {
-        kfree(it->data);
-        kfree(it);
-        return RMI_ERR_TOOBIG;
-    }
     while (sub->q_head &&
            (sub->q_count >= RMI_QUEUE_MAX_ITEMS || sub->q_bytes + (uint32_t)size > RMI_QUEUE_MAX_BYTES)) {
         struct rmi_ring_item *old = sub->q_head;
@@ -85,9 +83,11 @@ static int ring_push(struct rmi_subscription *sub, const char *name, const rmi_v
     return RMI_OK;
 }
 
-int rmi_ring_pop(struct rmi_subscription *sub, char *name, uint8_t **data, uint32_t *len, int *nargs) {
+static int ring_pop(struct rmi_subscription *sub, uint32_t cap, char *name, uint8_t **data, uint32_t *len, int *nargs) {
     struct rmi_ring_item *it = sub->q_head;
     if (!it) return RMI_ERR_NOENT;
+    /* Called with rmi_lock held: retain the complete frame until it fits. */
+    if (it->len > cap) return RMI_ERR_TOOBIG;
     sub->q_head = it->next;
     if (!sub->q_head) sub->q_tail = NULL;
     if (name) {
@@ -103,8 +103,8 @@ int rmi_ring_pop(struct rmi_subscription *sub, char *name, uint8_t **data, uint3
     return RMI_OK;
 }
 
-int rmi_event_poll(int id, rmi_principal_t who, uint32_t timeout_ms, char *name, uint8_t **data, uint32_t *len,
-                   int *nargs, int *out_id) {
+int rmi_event_poll(int id, rmi_principal_t who, uint32_t timeout_ms, uint32_t cap, char *name, uint8_t **data,
+                   uint32_t *len, int *nargs, int *out_id) {
     if (data) *data = NULL;
     if (len) *len = 0;
     if (nargs) *nargs = 0;
@@ -119,13 +119,13 @@ int rmi_event_poll(int id, rmi_principal_t who, uint32_t timeout_ms, char *name,
             if (!s->used || s->owner != who || (id > 0 && s->id != id)) continue;
             found = 1;
             if (r != RMI_OK && s->q_head) {
-                r = rmi_ring_pop(s, name, data, len, nargs);
+                r = ring_pop(s, cap, name, data, len, nargs);
                 if (r == RMI_OK && out_id) *out_id = s->id;
                 if (!s->q_head) s->q_pending = 0;
             }
         }
         spin_unlock_irqrestore(&rmi_lock, f);
-        if (r == RMI_OK) return r;
+        if (r == RMI_OK || r == RMI_ERR_TOOBIG) return r;
         if (!found) return RMI_ERR_NOENT;
         struct task *t = current_task();
         if (t && t->kill_pending) return RMI_ERR_INTR;

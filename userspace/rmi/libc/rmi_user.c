@@ -880,7 +880,8 @@ int rmi_poll(uint32_t timeout_ms) {
         rmi_arena_reset();
         rmi_value_t args[RMI_MAX_ARGS];
         int n = 0;
-        if (rmi_wire_decode(io_buf, io_len, args, RMI_MAX_ARGS, &n) != RMI_OK) n = 0;
+        r = rmi_wire_decode(io_buf, io_len, args, RMI_MAX_ARGS, &n);
+        if (r != RMI_OK) return ret_code(r);
         subs[i].fn(subs[i].ctx, args, n);
         break;
     }

@@ -4,6 +4,10 @@
 #include "internal.h"
 #include "../../../src/kernel/lkpi/lkpi.h"
 
+#include "ddcci_luminance.h"
+#include <linux/i2c.h>
+#include <linux/delay.h>
+#include <drm/drm_connector.h>
 #include <drm/drm.h>
 #include <drm/drm_auth.h>
 #include <drm/drm_device.h>
@@ -322,4 +326,60 @@ long lkpi_gpu_gem_vunmap(void *map_token)
         drm_gem_object_put(m->obj);
         kfree(m);
         return 0;
+}
+
+/* Only the DDC adapter attached to this connector may receive VCP writes. */
+static DEFINE_MUTEX(lkpi_ddcci_lock);
+
+static int monitor_ddc_xfer(void *ctx, int read, unsigned char *buf, unsigned int len)
+{
+	struct i2c_msg msg = { .addr = 0x37, .flags = read ? I2C_M_RD : 0,
+			       .len = len, .buf = buf };
+	return i2c_transfer(ctx, &msg, 1) == 1 ? 0 : -1;
+}
+
+static void monitor_ddc_wait(unsigned int ms) { msleep(ms); }
+
+int lkpi_monitor_brightness(unsigned int devt, unsigned int id, unsigned int percent)
+{
+	struct drm_minor *minor;
+	struct drm_connector *conn;
+	int idx, r, result = LKPI_LIGHT_FAILED;
+
+	if (!devt || percent > 100) return result;
+	minor = drm_minor_acquire(&drm_minors_xa, MINOR(devt));
+	if (IS_ERR(minor)) return result;
+	if (minor->type != DRM_MINOR_PRIMARY || !minor->kdev ||
+	    minor->kdev->devt != devt || !drm_dev_enter(minor->dev, &idx)) goto out_minor;
+	conn = drm_connector_lookup(minor->dev, NULL, id);
+	if (!conn) goto out_dev;
+	if (conn->status != connector_status_connected) goto out_conn;
+
+	r = lkpi_backlight_for_connector(conn->kdev, percent);
+	if (!r) {
+		result = LKPI_LIGHT_PANEL;
+	} else if (r == -ENOENT) {
+		result = LKPI_LIGHT_UNSUPPORTED;
+		switch (conn->connector_type) {
+		case DRM_MODE_CONNECTOR_HDMIA: case DRM_MODE_CONNECTOR_HDMIB:
+		case DRM_MODE_CONNECTOR_DisplayPort: case DRM_MODE_CONNECTOR_VGA:
+		case DRM_MODE_CONNECTOR_DVII: case DRM_MODE_CONNECTOR_DVID:
+		case DRM_MODE_CONNECTOR_DVIA:
+			if (conn->ddc) {
+				struct ddcci_io io = { conn->ddc, monitor_ddc_xfer, monitor_ddc_wait };
+				mutex_lock(&lkpi_ddcci_lock);
+				r = ddcci_set_luminance(&io, percent);
+				mutex_unlock(&lkpi_ddcci_lock);
+				result = !r ? LKPI_LIGHT_DDC : r == -2 ? LKPI_LIGHT_UNSUPPORTED : LKPI_LIGHT_FAILED;
+			}
+			break;
+		}
+	}
+out_conn:
+	drm_connector_put(conn);
+out_dev:
+	drm_dev_exit(idx);
+out_minor:
+	drm_minor_release(minor);
+	return result;
 }

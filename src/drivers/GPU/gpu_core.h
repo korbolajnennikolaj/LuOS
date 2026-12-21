@@ -49,6 +49,7 @@ enum GPU_API {
 #define GPU_ERR_DRM -9
 #define GPU_ERR_STATE -10
 #define GPU_ERR_NOT_STARTED -11
+#define GPU_ERR_UNSUPPORTED -12
 
 
 #define GPU_DEV_FLAG_BOOT_VGA (1u << 0)
@@ -277,6 +278,7 @@ int gpu_drm_close(int dev_idx);
 int gpu_client_open(int dev_idx, uint8_t api);
 int gpu_client_close(int client_id);
 int gpu_cmd_begin(int client_id);
+int gpu_cmd_abort(int client_id);
 int gpu_cmd_gl(int client_id, uint16_t opcode, uint8_t argc,
                const uint64_t *args, const void *payload, uint16_t payload_len, uint16_t result_cap);
 int gpu_cmd_vk(int client_id, uint16_t opcode, uint8_t argc,

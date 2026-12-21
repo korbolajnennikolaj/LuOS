@@ -260,9 +260,8 @@ int lkpi_backlight_get(int idx, char *name, int name_cap, unsigned int *cur, uns
 	return 0;
 }
 
-int lkpi_backlight_set(int idx, unsigned int value)
+static int lkpi_backlight_write(struct backlight_device *bd, unsigned int value)
 {
-	struct backlight_device *bd = lkpi_backlight_ref(idx, NULL, 0);
 	const struct backlight_ops *ops;
 	int ret = 0;
 	if (!bd) return -ENOENT;
@@ -275,9 +274,14 @@ int lkpi_backlight_set(int idx, unsigned int value)
 	mutex_lock(&bd->ops_lock);
 	ops = bd->ops;
 	if (ops && ops->update_status) {
+		int old_level = bd->props.brightness, old_power = bd->props.power;
 		bd->props.brightness = (int)value;
 		bd->props.power = BACKLIGHT_POWER_ON;
 		ret = ops->update_status(bd);
+		if (ret) {
+			bd->props.brightness = old_level;
+			bd->props.power = old_power;
+		}
 	} else {
 		ret = -EIO;
 	}
@@ -285,4 +289,29 @@ int lkpi_backlight_set(int idx, unsigned int value)
 	mutex_unlock(&bd->update_lock);
 	put_device(&bd->dev);
 	return ret;
+}
+
+int lkpi_backlight_set(int idx, unsigned int value)
+{
+	return lkpi_backlight_write(lkpi_backlight_ref(idx, NULL, 0), value);
+}
+
+/* i915 and amdgpu register a backlight with connector->kdev as parent.
+ * Never guess a panel from its card or from the position in this registry. */
+int lkpi_backlight_for_connector(struct device *connector, unsigned int percent)
+{
+	struct backlight_device *bd = NULL;
+	int matches = 0;
+
+	if (!connector) return -ENOENT;
+	mutex_lock(&lkpi_backlight_lock);
+	for (int i = 0; i < lkpi_backlight_count_v; i++) {
+		if (lkpi_backlights[i]->dev.parent != connector) continue;
+		bd = lkpi_backlights[i];
+		matches++;
+	}
+	if (matches == 1) get_device(&bd->dev);
+	mutex_unlock(&lkpi_backlight_lock);
+	if (matches != 1) return matches ? -EBUSY : -ENOENT;
+	return lkpi_backlight_write(bd, ((u64)bd->props.max_brightness * percent + 50) / 100);
 }

@@ -1244,8 +1244,8 @@ static int l_fs_read_file(lua_State *L) {
     }
     lua_Integer fd = lua_tointeger(L, -1);
     lua_settop(L, 1);
-    lua_pushliteral(L, ""); /* index 2: what has been read so far */
-    int pending = 0;        /* chunks waiting above it */
+    luaL_Buffer result;
+    luaL_buffinit(L, &result);
     for (;;) {
         lua_pushinteger(L, fd);
         lua_pushinteger(L, FS_CHUNK);
@@ -1265,14 +1265,10 @@ static int l_fs_read_file(lua_State *L) {
         lua_pushlstring(L, p, len); /* own copy: the result goes away */
         lua_rotate(L, -(n + 1), 1);
         lua_pop(L, n);
-        if (++pending == 64) {
-            lua_concat(L, pending + 1);
-            pending = 0;
-        }
+        luaL_addvalue(&result);
     }
-    if (pending > 0) lua_concat(L, pending + 1);
     rmi_fs_close(L, (int)fd);
-    lua_pushvalue(L, 2);
+    luaL_pushresult(&result);
     return 1;
 }
 

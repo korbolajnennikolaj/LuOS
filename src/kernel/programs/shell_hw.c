@@ -568,6 +568,7 @@ static const char *gpu_err_name(int r) {
         case GPU_ERR_OVERFLOW: return "batch or ring full";
         case GPU_ERR_DRM: return "DRM ioctl failed (dmesg says why)";
         case GPU_ERR_STATE: return "wrong client/batch state";
+        case GPU_ERR_UNSUPPORTED: return "hardware brightness unsupported on this connector";
         case GPU_ERR_NOT_STARTED: return "GPU stack not started (external cards are off by default: run gpu-init PATH)";
         default: return "error";
     }
@@ -1024,7 +1025,8 @@ static void cmd_gpu_mon_bright(const char *arg) {
     if (*arg < '0' || *arg > '9') {
         const gpu_monitor *m = gpu_monitor_get(idx);
         if (!m) { printf_color(C_BAD, "no such monitor\n"); return; }
-        printf_color(C_TXT, "monitor %d (%s): brightness %u%%\n", idx, m->name, m->brightness);
+        if (!m->light_kind) printf_color(C_TXT, "monitor %d (%s): hardware level not set by LuOS\n", idx, m->name);
+        else printf_color(C_TXT, "monitor %d (%s): last set %u%% (%s)\n", idx, m->name, m->brightness, gpu_monitor_light_name(idx));
         return;
     }
     unsigned pct = (unsigned)strtoul(arg, NULL, 0);
@@ -1041,7 +1043,7 @@ static void cmd_gpu_bright(const char *arg) {
         printf_color(C_HEAD, "Panel backlights (%d)\n", n);
         if (!n) {
             printf_color(C_TXT, "  none (a bound GPU driver registers panel backlights; external monitors have none -\n"
-                                "  use gpu-mon-bright N 0-100 for per-monitor software brightness)\n");
+                                "  try gpu-mon-bright N 0-100 with DDC/CI enabled on the monitor)\n");
             return;
         }
         for (int i = 0; i < n; i++) {

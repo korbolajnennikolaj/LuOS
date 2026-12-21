@@ -28,6 +28,7 @@ bool lkpi_startup_stage(char *buf, size_t len);
 int lkpi_pci_probe_all(void);
 int lkpi_gpu_reinit(void);
 int lkpi_gpu_restart(int *unbound, int *bound);
+int lkpi_backlight_for_connector(struct device *connector, unsigned int percent);
 extern bool lkpi_gpu_autoinit;
 
 extern struct workqueue_struct *lkpi_irq_wq;

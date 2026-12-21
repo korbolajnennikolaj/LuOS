@@ -19,7 +19,11 @@ gpu_clear: gpu_clear.c ../libc/librmi.a
 mp_demo: mp_demo.c ../libc/librmi.a ../libc/include/rmi/process.h ../libc/include/rmi/scheduler.h
 	$(CC) $(CFLAGS) -o $@ mp_demo.c ../libc/librmi.a $(LDFLAGS)
 
+# Opt-in ring-3 regression; run the result inside LuOS, not on the host.
+event_contract: event_contract.c ../libc/librmi.a
+	$(CC) $(CFLAGS) -o $@ event_contract.c ../libc/librmi.a $(LDFLAGS)
+
 clean:
-	rm -f hello gpu_clear mp_demo
+	rm -f hello gpu_clear mp_demo event_contract
 
 .PHONY: all clean

@@ -706,7 +706,10 @@ impl Space {
         match cb {
             Some(cb) => {
                 let mut args = [Value::Nil; MAX_ARGS];
-                let n = decode(payload(m.buf_len as usize), &mut args).unwrap_or(0);
+                let n = match decode(payload(m.buf_len as usize), &mut args) {
+                    Ok(n) => n,
+                    Err(_) => return 0,
+                };
                 cb(&args[..n]);
                 1
             }

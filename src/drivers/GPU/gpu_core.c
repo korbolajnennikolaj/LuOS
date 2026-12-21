@@ -20,7 +20,7 @@
  *                       | engine    GL / GLES / VK / DRM batch -> ring 4 slots |
  *                       | kms       dumb fb + SETCRTC + PAGE_FLIP + DIRTYFB    |
  *                       | monitors  probe / on / mode WxH@Hz / move / clone    |
- *                       | light     hw backlight + per-monitor software dim    |
+ *                       | light     panel backlight / DDC/CI luminance         |
  *                       | demos     kmscube flip / vkkmv offscreen z-buffer    |
  *                       | cpu path  boot fb + snapshot + restore, ESC aborts   |
  *                       | watchdog  probe task 20 s / enum task 3 s, no hang   |
@@ -751,51 +751,6 @@ static uint32_t kms_pick_crtc(int dev_idx, gpu_monitor *mon) {
     return best;
 }
 
-static struct {
-    char name[GPU_MON_NAME];
-    uint8_t brightness;
-} gpu_mon_mem[GPU_MON_MAX];
-
-static void gpu_mon_remember(const gpu_monitor *m) {
-    int slot = -1, same_type = -1, same_hits = 0;
-    const char *dash = strrchr(m->name, '-');
-    size_t type_len = dash ? (size_t)(dash - m->name) + 1 : strlen(m->name);
-    for (int i = 0; i < GPU_MON_MAX; i++) {
-        if (strcmp(gpu_mon_mem[i].name, m->name) == 0) { slot = i; break; }
-        if (gpu_mon_mem[i].name[0] && strncmp(gpu_mon_mem[i].name, m->name, type_len) == 0) {
-            bool live = false;
-            for (int k = 0; k < gpu_mon_count; k++)
-                if (&gpu_mons[k] != m && strcmp(gpu_mons[k].name, gpu_mon_mem[i].name) == 0) live = true;
-            if (!live) {
-                same_type = i;
-                same_hits++;
-            }
-        }
-    }
-    if (slot < 0 && same_hits == 1) slot = same_type;
-    for (int i = 0; slot < 0 && i < GPU_MON_MAX; i++)
-        if (!gpu_mon_mem[i].name[0]) slot = i;
-    if (slot < 0) slot = 0;
-    strncpy(gpu_mon_mem[slot].name, m->name, sizeof(gpu_mon_mem[slot].name) - 1);
-    gpu_mon_mem[slot].brightness = m->brightness;
-}
-
-static int gpu_mon_recall(const char *name) {
-    for (int i = 0; i < GPU_MON_MAX; i++)
-        if (gpu_mon_mem[i].name[0] && strcmp(gpu_mon_mem[i].name, name) == 0) return gpu_mon_mem[i].brightness;
-    const char *dash = strrchr(name, '-');
-    size_t type_len = dash ? (size_t)(dash - name) + 1 : strlen(name);
-    int found = -1, hits = 0;
-    for (int i = 0; i < GPU_MON_MAX; i++) {
-        if (!gpu_mon_mem[i].name[0] || strncmp(gpu_mon_mem[i].name, name, type_len) != 0) continue;
-        found = gpu_mon_mem[i].brightness;
-        hits++;
-    }
-    return hits == 1 ? found : -1;
-}
-
-static int kms_apply_light(int idx);
-
 int gpu_monitor_probe(int dev_idx) {
     if (!gpu_stack_on) return GPU_ERR_NOT_STARTED;
     struct gpu_device *d = core_dev(dev_idx);
@@ -817,7 +772,6 @@ int gpu_monitor_probe(int dev_idx) {
         for (int c = 0; c < n_conns; c++) if (conns[c] == m->connector_id) still = true;
         if (still) continue;
         if (m->enabled) gpu_monitor_disable(i);
-        gpu_mon_remember(m);
         lkpi_console_hold_connector(d->primary_devt, m->connector_id, 0);
         if (i < gpu_mon_count - 1)
             memmove(&gpu_mons[i], &gpu_mons[i + 1], (size_t)(gpu_mon_count - i - 1) * sizeof(gpu_monitor));
@@ -827,12 +781,10 @@ int gpu_monitor_probe(int dev_idx) {
     int added = 0;
     for (int c = 0; c < n_conns; c++) {
         int slot = -1;
-        bool fresh = false;
         for (int i = 0; i < gpu_mon_count; i++)
             if (gpu_mons[i].dev_idx == dev_idx && gpu_mons[i].connector_id == conns[c]) slot = i;
         if (slot < 0) {
             if (gpu_mon_count >= GPU_MON_MAX) continue;
-            fresh = true;
             slot = gpu_mon_count++;
             memset(&gpu_mons[slot], 0, sizeof(gpu_mons[slot]));
             gpu_mons[slot].dev_idx = dev_idx;
@@ -854,13 +806,7 @@ int gpu_monitor_probe(int dev_idx) {
         m->mode_count = modes_got;
         memcpy(m->modes, modes, sizeof(gpu_drm_modeinfo_uapi) * (size_t)modes_got);
         kms_conn_name(&conn, m->name, sizeof(m->name));
-        if (fresh) {
-            int b = gpu_mon_recall(m->name);
-            if (b >= 0 && b != 100) {
-                m->brightness = (uint8_t)b;
-                if (m->connected) kms_apply_light(slot);
-            }
-        }
+        if (!m->connected) m->light_kind = 0; /* no verified level for the next sink */
         added++;
     }
     kfree(modes);
@@ -874,7 +820,6 @@ static void gpu_mons_forget(int dev_idx, uint32_t old_devt) {
         if (m->dev_idx != dev_idx) continue;
         if (m->map_token) lkpi_gpu_gem_vunmap(m->map_token);
         if (old_devt) lkpi_console_hold_connector(old_devt, m->connector_id, 0);
-        if (m->name[0]) gpu_mon_remember(m);
         if (i < gpu_mon_count - 1)
             memmove(&gpu_mons[i], &gpu_mons[i + 1], (size_t)(gpu_mon_count - i - 1) * sizeof(gpu_monitor));
         gpu_mon_count--;
@@ -889,26 +834,8 @@ const gpu_monitor *gpu_monitor_get(int idx) {
     return &gpu_mons[idx];
 }
 
-static uint32_t kms_dim_channel(uint32_t v, uint32_t k) {
-    return (v * k) >> 8;
-}
-
-static uint32_t kms_dim_px(uint32_t px, uint32_t k) {
-    if (k >= 256) return px;
-    uint32_t r = kms_dim_channel((px >> 16) & 0xff, k);
-    uint32_t g = kms_dim_channel((px >> 8) & 0xff, k);
-    uint32_t b = kms_dim_channel(px & 0xff, k);
-    return 0xff000000u | (r << 16) | (g << 8) | b;
-}
-
-static uint32_t kms_dim_k(uint32_t percent) {
-    if (percent > 100) percent = 100;
-    return (percent * 256 + 50) / 100;
-}
-
 #define GPU_DRM_ERR_BUSY (-16)
 
-enum { GPU_LIGHT_NONE = 0, GPU_LIGHT_BACKLIGHT, GPU_LIGHT_GAMMA, GPU_LIGHT_SOFT };
 
 static void kms_draw_text(uint32_t *px, uint32_t pitch, uint32_t w, uint32_t h,
                           uint32_t x, uint32_t y, const char *s, uint32_t fg, uint32_t scale) {
@@ -948,15 +875,15 @@ static uint32_t kms_grad(uint32_t c0, uint32_t c1, uint32_t t) {
 }
 
 static void kms_mode_screen(uint32_t *px, uint32_t w, uint32_t h, uint32_t pitch,
-                            const char *conn, const gpu_drm_modeinfo_uapi *mode, uint32_t dim_k) {
+                            const char *conn, const gpu_drm_modeinfo_uapi *mode) {
     for (uint32_t y = 0; y < h; y++) {
         uint32_t t = h > 1 ? (y * 256) / (h - 1) : 0;
         uint32_t bg = kms_grad(0x0d1a33u, 0x05070fu, t);
         uint32_t *row = (uint32_t *)((uint8_t *)px + (size_t)y * pitch);
-        for (uint32_t x = 0; x < w; x++) row[x] = kms_dim_px(bg, dim_k);
+        for (uint32_t x = 0; x < w; x++) row[x] = bg;
     }
     if (w < 64 || h < 64) return;
-    uint32_t frame = kms_dim_px(0xff3d5a92u, dim_k);
+    uint32_t frame = 0xff3d5a92u;
     for (uint32_t y = 10; y < h - 10; y++) {
         uint32_t *row = (uint32_t *)((uint8_t *)px + (size_t)y * pitch);
         row[10] = frame;
@@ -976,10 +903,10 @@ static void kms_mode_screen(uint32_t *px, uint32_t w, uint32_t h, uint32_t pitch
     }
     char line[96];
     uint32_t cy = h > 400 ? h / 4 : h / 6;
-    uint32_t white = kms_dim_px(0xffe8eefcu, dim_k);
-    uint32_t blue = kms_dim_px(0xff7ea6ffu, dim_k);
-    uint32_t green = kms_dim_px(0xff54d47cu, dim_k);
-    uint32_t gray = kms_dim_px(0xff9aa3b5u, dim_k);
+    uint32_t white = 0xffe8eefcu;
+    uint32_t blue = 0xff7ea6ffu;
+    uint32_t green = 0xff54d47cu;
+    uint32_t gray = 0xff9aa3b5u;
     kms_draw_text(px, pitch, w, h, (w - kms_text_w("LuOS", 3)) / 2, cy, "LuOS", white, 3);
     cy += FONT_HEIGHT * 3 + 18;
     kms_draw_text(px, pitch, w, h, (w - kms_text_w(conn, 1)) / 2, cy, conn, gray, 1);
@@ -1138,10 +1065,9 @@ int gpu_monitor_enable(int idx, int mode_idx) {
     if (m->x == 0 && m->y == 0 && origin_taken) m->x = gpu_monitor_desktop_width();
     m->enabled = 1;
     if (m->pixels) kms_mode_screen(m->pixels, mode->hdisplay, mode->vdisplay, m->pitch,
-                                   m->name, mode, m->light_kind == GPU_LIGHT_SOFT ? kms_dim_k(m->brightness) : 256);
+                                   m->name, mode);
     lkpi_console_hold_connector(gpu_devices[dev].primary_devt, m->connector_id, 1);
     kms_drop_master(dev);
-    if (m->brightness != 100 || m->light_kind == GPU_LIGHT_GAMMA) kms_apply_light(idx);
     LOG_INFO("gpu core: %s on %s: %ux%u@%u", m->name, gpu_devices[dev].card,
              mode->hdisplay, mode->vdisplay, mode->vrefresh);
     return GPU_OK;
@@ -1216,101 +1142,40 @@ int gpu_monitor_set_mode_wh(int idx, uint32_t width, uint32_t height, uint32_t v
     return gpu_monitor_set_mode(idx, mode_idx);
 }
 
-static bool kms_conn_internal(const gpu_monitor *m) {
-    return strncmp(m->name, "eDP", 3) == 0 || strncmp(m->name, "LVDS", 4) == 0 || strncmp(m->name, "DSI", 3) == 0;
-}
-
-static uint32_t kms_monitor_crtc(int dev, const gpu_monitor *m) {
-    if (m->enabled && m->crtc_id) return m->crtc_id;
-    gpu_drm_modeinfo_uapi one;
-    gpu_drm_get_connector_uapi c;
-    memset(&c, 0, sizeof(c));
-    c.connector_id = m->connector_id;
-    c.modes_ptr = (uint64_t)(uintptr_t)&one;
-    c.count_modes = 1;
-    if (kms_ioctl(dev, GPU_DRM_IOC_GETCONNECTOR, &c, sizeof(c)) || !c.encoder_id) return 0;
-    gpu_drm_get_encoder_uapi enc;
-    if (kms_get_encoder(dev, c.encoder_id, &enc)) return 0;
-    return enc.crtc_id;
-}
-
-static int kms_set_gamma(int dev, uint32_t crtc_id, uint32_t percent) {
-    gpu_drm_crtc_uapi c;
-    memset(&c, 0, sizeof(c));
-    c.crtc_id = crtc_id;
-    if (kms_ioctl(dev, GPU_DRM_IOC_GETCRTC, &c, sizeof(c))) return GPU_ERR_DRM;
-    uint32_t n = c.gamma_size;
-    if (n < 2 || n > 4096) return GPU_ERR_STATE;
-    uint16_t *lut = kmalloc((size_t)n * 3 * sizeof(uint16_t));
-    if (!lut) return GPU_ERR_NOMEM;
-    for (uint32_t i = 0; i < n; i++) {
-        uint32_t v = (uint32_t)(((uint64_t)i * 65535u * percent) / ((uint64_t)(n - 1) * 100u));
-        lut[i] = lut[n + i] = lut[2 * n + i] = (uint16_t)v;
-    }
-    gpu_drm_crtc_lut_uapi lu;
-    memset(&lu, 0, sizeof(lu));
-    lu.crtc_id = crtc_id;
-    lu.gamma_size = n;
-    lu.red = (uint64_t)(uintptr_t)lut;
-    lu.green = (uint64_t)(uintptr_t)(lut + n);
-    lu.blue = (uint64_t)(uintptr_t)(lut + 2 * n);
-    kms_set_master(dev);
-    long r = kms_ioctl(dev, GPU_DRM_IOC_SETGAMMA, &lu, sizeof(lu));
-    kms_drop_master(dev);
-    kfree(lut);
-    return r ? GPU_ERR_DRM : GPU_OK;
-}
-
-static int kms_backlight_percent(uint32_t percent) {
-    if (lkpi_backlight_count() <= 0) return GPU_ERR_NODEV;
-    uint32_t cur = 0, max = 0;
-    if (lkpi_backlight_get(0, NULL, 0, &cur, &max) || !max) return GPU_ERR_DRM;
-    uint32_t v = (uint32_t)(((uint64_t)max * percent * percent + 5000) / 10000);
-    if (percent && !v) v = 1;
-    return lkpi_backlight_set(0, v) ? GPU_ERR_DRM : GPU_OK;
-}
-
-static const char *kms_light_name(int kind) {
-    switch (kind) {
-        case GPU_LIGHT_BACKLIGHT: return "panel backlight";
-        case GPU_LIGHT_GAMMA: return "CRTC gamma";
-        default: return "software dim of the LuOS test screen";
-    }
-}
-
-static int kms_apply_light(int idx) {
-    gpu_monitor *m = &gpu_mons[idx];
-    int dev = m->dev_idx;
-    int kind = GPU_LIGHT_SOFT;
-    if (kms_conn_internal(m) && kms_backlight_percent(m->brightness) == GPU_OK) {
-        kind = GPU_LIGHT_BACKLIGHT;
-    } else {
-        uint32_t crtc = kms_monitor_crtc(dev, m);
-        if (crtc && kms_set_gamma(dev, crtc, m->brightness) == GPU_OK) kind = GPU_LIGHT_GAMMA;
-    }
-    m->light_kind = (uint8_t)kind;
-    if (m->enabled && m->pixels && m->mode_current >= 0 && m->pitch) {
-        gpu_drm_modeinfo_uapi *mode = &m->modes[m->mode_current];
-        kms_mode_screen(m->pixels, mode->hdisplay, mode->vdisplay, m->pitch, m->name, mode,
-                        kind == GPU_LIGHT_SOFT ? kms_dim_k(m->brightness) : 256);
-    }
-    return kind;
-}
-
+/* Brightness is an explicit hardware operation, not a change to the pixels,
+ * gamma ramp, or display power state. Do not replay settings on an unknown
+ * monitor after hotplug: connector names and numbers are not sink identities. */
 int gpu_monitor_set_brightness(int idx, uint32_t percent) {
     if (idx < 0 || idx >= gpu_mon_count) return GPU_ERR_PARAM;
-    if (percent > 100) percent = 100;
     gpu_monitor *m = &gpu_mons[idx];
-    m->brightness = (uint8_t)percent;
-    int kind = kms_apply_light(idx);
-    gpu_mon_remember(m);
-    LOG_INFO("gpu core: %s brightness %u%% (%s)", m->name, percent, kms_light_name(kind));
-    return GPU_OK;
+    if (!m->connected) return GPU_ERR_NODEV;
+    if (percent > 100) percent = 100;
+    int dev = m->dev_idx;
+    uint32_t conn = m->connector_id;
+    uint32_t devt = gpu_devices[dev].primary_devt;
+    int kind = lkpi_monitor_brightness(devt, conn, percent);
+    if (kind == LKPI_LIGHT_UNSUPPORTED) return GPU_ERR_UNSUPPORTED;
+    if (kind != LKPI_LIGHT_PANEL && kind != LKPI_LIGHT_DDC) return GPU_ERR_DRM;
+    /* DDC can sleep; slots may move while the monitor list is reprobed. */
+    for (int i = 0; i < gpu_mon_count; i++) {
+        m = &gpu_mons[i];
+        if (!m->connected || m->dev_idx != dev || m->connector_id != conn ||
+            gpu_devices[dev].primary_devt != devt) continue;
+        m->brightness = (uint8_t)percent;
+        m->light_kind = (uint8_t)kind;
+        LOG_INFO("gpu core: %s brightness %u%% (%s)", m->name, percent, gpu_monitor_light_name(i));
+        return GPU_OK;
+    }
+    return GPU_ERR_NODEV;
 }
 
 const char *gpu_monitor_light_name(int idx) {
     if (idx < 0 || idx >= gpu_mon_count) return "";
-    return kms_light_name(gpu_mons[idx].light_kind);
+    switch (gpu_mons[idx].light_kind) {
+        case LKPI_LIGHT_PANEL: return "panel backlight";
+        case LKPI_LIGHT_DDC: return "DDC/CI luminance";
+        default: return "not set";
+    }
 }
 
 int gpu_backlight_count(void) {
@@ -1392,13 +1257,12 @@ int gpu_monitor_clone(int dst_idx, int src_idx) {
         uint32_t rows = dst->modes[dst->mode_current].vdisplay;
         uint32_t src_rows = src->modes[src->mode_current].vdisplay;
         if (rows > src_rows) rows = src_rows;
-        uint32_t dim_k = kms_dim_k(dst->brightness);
         for (uint32_t yy = 0; yy < rows; yy++) {
             uint32_t *drow = (uint32_t *)((uint8_t *)dst->pixels + (size_t)yy * dst->pitch);
             const uint32_t *srow = (const uint32_t *)((const uint8_t *)src->pixels + (size_t)yy * src->pitch);
             uint32_t cols = dst->pitch < src->pitch ? dst->pitch : src->pitch;
             cols /= 4;
-            for (uint32_t xx = 0; xx < cols; xx++) drow[xx] = kms_dim_px(srow[xx], dim_k);
+            memcpy(drow, srow, cols * sizeof(*drow));
         }
     }
     return GPU_OK;
@@ -2032,6 +1896,18 @@ int gpu_cmd_begin(int client_id) {
     return GPU_OK;
 }
 
+int gpu_cmd_abort(int client_id) {
+    struct gpu_client *c = client_get(client_id);
+    if (!c) return GPU_ERR_PARAM;
+    if (!c->batch_open) return GPU_ERR_STATE;
+    c->batch_open = 0;
+    c->cmd_count = 0;
+    c->payload_used = 0;
+    c->result_used = 0;
+    c->results_valid = false;
+    return GPU_OK;
+}
+
 static int cmd_encode(int client_id, uint16_t opcode, uint8_t argc, const uint64_t *args,
                       const void *payload, uint16_t payload_len, uint16_t result_cap) {
     struct gpu_client *c = client_get(client_id);
@@ -2046,16 +1922,20 @@ static int cmd_encode(int client_id, uint16_t opcode, uint8_t argc, const uint64
         if (c->payload_used + payload_len > GPU_BATCH_PAYLOAD) return GPU_ERR_OVERFLOW;
         payload_off = (uint16_t)((c->payload_used + 7) & ~7);
         if (payload_off + payload_len > GPU_BATCH_PAYLOAD) return GPU_ERR_OVERFLOW;
-        memcpy(&c->batch[GPU_BATCH_PAYLOAD_OFF + payload_off], payload, payload_len);
-        c->payload_used = payload_off + payload_len;
     }
 
     uint16_t result_off = 0;
     if (result_cap) {
         if (c->result_used + GPU_RESULT_HDR + result_cap > GPU_BATCH_RESULT) return GPU_ERR_OVERFLOW;
         result_off = (uint16_t)(c->result_used + GPU_RESULT_HDR);
-        c->result_used = result_off + result_cap;
     }
+
+    /* Commit only once all per-command and aggregate limits have passed. */
+    if (payload_len) {
+        memcpy(&c->batch[GPU_BATCH_PAYLOAD_OFF + payload_off], payload, payload_len);
+        c->payload_used = payload_off + payload_len;
+    }
+    if (result_cap) c->result_used = result_off + result_cap;
 
     gpu_cmd_rec *rec = rec_of(c, c->cmd_count);
     memset(rec, 0, sizeof(*rec));
