@@ -11,6 +11,9 @@
 
 #define MESA_SIG_ARGS 20
 #define MESA_SIG_NONE 255
+/* Typed OUT descriptors retain exact payload-relative seed offset and size. */
+#define MESA_VK_TYPED_OUT (1ULL << 63)
+#define MESA_VK_FENCE_WAIT_MAX_NS 1000000000ULL
 
 enum mesa_arg_type {
     M_T_I = 0,

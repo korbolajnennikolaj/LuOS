@@ -189,7 +189,7 @@ long rmi_shared_dispatch(struct process *p, const struct rmi_msg *msg) {
     if (r) return r;
     uint64_t va = 0;
     int mr = mm_map_rmi_shared(&p->mm, file, size, op == RMI_SHARED_RW, &va);
-    ufile_put(file); /* VMA now has an independent ref on success */
+    ufile_put(file); /* VMA holds an independent ref on success */
     if (mr) return mr == -LX_ENOSPC ? RMI_ERR_NOSPACE : RMI_ERR_NOMEM;
     return (long)va; /* no userspace copyout after acquiring a mapping */
 }

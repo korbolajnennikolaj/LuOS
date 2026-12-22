@@ -489,26 +489,19 @@ static void gpu_emit_line(const char *line) {
 
 static void cmd_gpu_stack(const char *arg, bool restart) {
     arg = hw_skip(arg);
-    if (*arg) {
-        int r = firmware_set_source(arg);
-        if (r != FIRMWARE_OK) {
-            printf_color(C_BAD, "fw-path %s: %s\n", arg, fw_err_name(r));
-            return;
-        }
-        if (firmware_source_kind() == FW_SOURCE_ZIP)
-            printf_color(C_OK, "firmware source: zip '%s', %u entries, read on the fly\n", firmware_source_path(),
-                         firmware_source_entries());
-        else
-            printf_color(C_OK, "firmware source: directory '%s'\n", firmware_source_path());
-        printf_color(C_TXT, "the path allows the Linux DRM driver to load its firmware and probe the card\n");
-    } else {
+    const char *path = *arg ? arg : NULL;
+    int firmware_error = FIRMWARE_OK;
+    if (!path)
         printf_color(C_TXT, "external cards are not initialized by default; a PATH (firmware dir or .zip) allows initialization\n");
-    }
 
     if (restart) {
         printf_color(C_HEAD, "GPU stack: restarting (unbinding every display controller, then probing)\n");
         int unbound = 0, bound = 0;
-        int r = gpu_restart_stack(&unbound, &bound);
+        int r = gpu_restart_stack_with_firmware(path, &firmware_error, &unbound, &bound);
+        if (r == GPU_ERR_FIRMWARE) {
+            printf_color(C_BAD, "fw-path %s: %s\n", arg, fw_err_name(firmware_error));
+            return;
+        }
         if (r == GPU_ERR_TIMEOUT || r == GPU_ERR_BUSY) {
             printf_color(C_BAD, "gpu-reinit: %s (the shell stays alive, check dmesg)\n", gpu_err_name(r));
             return;
@@ -525,14 +518,15 @@ static void cmd_gpu_stack(const char *arg, bool restart) {
             printf_color(C_OK, "%d display controller(s) got a driver\n", bound);
         else
             printf_color(C_TXT, "no driver bound (probe failed again — dmesg says why)\n");
-        gpu_core_refresh();
-        if (gpu_stack_started()) {
+        if (gpu_stack_started())
             printf_color(C_OK, "GPU stack started: kmscube, vkkmv and the gpu-mon-* commands are available\n");
-            mesa_prime_refresh();
-        }
     } else {
         printf_color(C_HEAD, "GPU stack: initializing (probing display controllers without a driver)\n");
-        int bound = gpu_start_stack();
+        int bound = gpu_init_with_firmware(path, &firmware_error);
+        if (bound == GPU_ERR_FIRMWARE) {
+            printf_color(C_BAD, "fw-path %s: %s\n", arg, fw_err_name(firmware_error));
+            return;
+        }
         if (bound == GPU_ERR_TIMEOUT || bound == GPU_ERR_BUSY) {
             printf_color(C_BAD, "gpu-init: %s (the shell stays alive, check dmesg)\n", gpu_err_name(bound));
             return;
@@ -545,11 +539,8 @@ static void cmd_gpu_stack(const char *arg, bool restart) {
             printf_color(C_OK, "%d display controller(s) got a driver\n", bound);
         else
             printf_color(C_TXT, "no new driver bound (already bound, or probe failed again — dmesg says why)\n");
-        gpu_core_refresh();
-        if (gpu_stack_started()) {
+        if (gpu_stack_started())
             printf_color(C_OK, "GPU stack started: kmscube, vkkmv and the gpu-mon-* commands are available\n");
-            mesa_prime_refresh();
-        }
     }
 
     lkpi_status(gpu_emit_line);

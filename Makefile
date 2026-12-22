@@ -195,6 +195,7 @@ vbios-list:
 RMI_LIBC = userspace/rmi/libc/librmi.a
 RMI_HELLO = examples/rmi/rootfs/hello
 RMI_SCANOUT = examples/rmi/rootfs/scanout_triangle
+RMI_SURFACES = $(addprefix examples/rmi/rootfs/,gl_surface_triangle vk_surface vk_surface_draw vk_surface_ir)
 RMI_SERVANT = examples/rmi/rootfs/rmi-script-servant
 
 $(RMI_LIBC): FORCE
@@ -208,6 +209,10 @@ $(RMI_SCANOUT): userspace/rmi/examples/scanout_triangle.c $(RMI_LIBC)
 	@$(MAKE) -C userspace/rmi/examples scanout_triangle
 	@cp userspace/rmi/examples/scanout_triangle $@
 
+$(RMI_SURFACES): examples/rmi/rootfs/%: userspace/rmi/examples/%.c $(RMI_LIBC)
+	@$(MAKE) -C userspace/rmi/examples $*
+	@cp userspace/rmi/examples/$* $@
+
 # The ring-3 script runtime: Lua and MicroPython live here, not in the
 # kernel.  The kernel starts it for every lua/python command and for every
 # script space; without it in the built-in filesystem scripts cannot run.
@@ -217,7 +222,7 @@ $(RMI_SERVANT): $(SCRIPT_RUNTIME)
 $(SCRIPT_RUNTIME): FORCE
 	@$(MAKE) -C $(SCRIPT_DIR)
 
-$(INITFS_DEFAULT): userspace/sysroot/mkinitfs.py userspace/sysroot/vbios.py userspace/sysroot/firmware.list userspace/mesa/mesa_host.c $(VBIOS_FILES) $(RMI_HELLO) $(RMI_SERVANT) $(RMI_SCANOUT)
+$(INITFS_DEFAULT): userspace/sysroot/mkinitfs.py userspace/sysroot/vbios.py userspace/sysroot/firmware.list userspace/mesa/mesa_host.c $(VBIOS_FILES) $(RMI_HELLO) $(RMI_SERVANT) $(RMI_SCANOUT) $(RMI_SURFACES)
 	@mkdir -p $(dir $@)
 	@echo "[FS]  Built-in filesystem ($(INITFS_PROFILE), firmware: $(or $(INITFS_FW_TAG),none)) from Ubuntu packages -> $@"
 	@echo "[FS]  Firmware groups are packed into one compressed /lib/firmware.zip in the image, read on the fly"
@@ -587,6 +592,58 @@ else
 LIMINE_INITRD_SED = /^@INITRD@$$/d
 endif
 
+# Writable USB image: GPT/BIOS + FAT32 ESP + a regular exFAT data partition.
+# This target creates a NEW regular file only. It never writes a block device
+# or replaces an existing image (which may already hold user files).
+DATA_SIZE ?= 1G
+USB_IMAGE ?= LuOS_usb.img
+.PHONY: usb-image
+usb-image: $(KERNEL) $(GPU_FIRMWARE_ZIP) $(LIMINE_CONF) $(INITRD)
+	@set -eu; \
+	img='$(USB_IMAGE)'; data='$(DATA_SIZE)'; \
+	case "$$img" in ''|-*|*/*) echo 'USB_IMAGE must be a local .img filename, not a path or device' >&2; exit 2;; *.img) :;; *) echo 'USB_IMAGE must end in .img' >&2; exit 2;; esac; \
+	if test -e "$$img" || test -L "$$img"; then echo "Refusing to overwrite $$img; choose a NEW USB_IMAGE filename." >&2; exit 2; fi; \
+	for t in sgdisk mkfs.fat mkfs.exfat mmd mcopy limine fsck.exfat dd numfmt; do \
+		command -v "$$t" >/dev/null || { echo "Missing tool: $$t" >&2; exit 1; }; \
+	done; \
+	bytes=$$(numfmt --from=iec -- "$$data"); \
+	if test "$$bytes" -lt 33554432 || test "$$bytes" -gt 1099511627776 || test $$((bytes % 1048576)) -ne 0; then echo 'DATA_SIZE must be a whole number of MiB, from 32M to 1T (e.g. 1G).' >&2; exit 2; fi; \
+	data_m=$$((bytes / 1048576)); \
+	tmp=$$(mktemp -d ./.luos-usb.XXXXXXXX); \
+	trap 'rm -rf -- "$$tmp"' EXIT; trap 'exit 1' HUP INT TERM; \
+	out="$$tmp/disk.img"; esp="$$tmp/esp.fat"; vol="$$tmp/data.exfat"; \
+	sed -e 's|@CMDLINE@|$(KERNEL_CMDLINE)|g' -e '/^    CMDLINE:$$/d' -e '$(LIMINE_INITRD_SED)' "$(LIMINE_CONF)" > "$$tmp/limine.conf"; \
+	set -- "$(KERNEL)" "$(GPU_FIRMWARE_ZIP)" "$(LIMINE_PATH)/BOOTX64.EFI" "$(LIMINE_PATH)/limine-bios.sys" "$$tmp/limine.conf"; \
+	if test -n "$(INITRD)"; then set -- "$$@" "$(INITRD)"; fi; \
+	payload=0; for f do \
+		test -f "$$f" || { echo "Not a regular input file: $$f" >&2; exit 1; }; \
+		n=$$(stat -c %s -- "$$f"); test "$$n" -lt 4294967296 || { echo "File too large for FAT32 ESP: $$f" >&2; exit 1; }; \
+		payload=$$((payload + n)); \
+	done; \
+	esp_m=$$(( (payload + 1048575) / 1048576 )); esp_m=$$((esp_m + esp_m / 8 + 64)); \
+	data_start_m=$$((2 + esp_m)); end_m=$$((data_start_m + data_m)); \
+	truncate -s "$$((end_m + 1))M" "$$out"; \
+	sgdisk -o \
+		-n 1:2048:4095 -t 1:EF02 -c 1:BIOSBOOT \
+		-n 2:4096:$$((data_start_m * 2048 - 1)) -t 2:EF00 -c 2:LUOSBOOT \
+		-n 3:$$((data_start_m * 2048)):$$((end_m * 2048 - 1)) -t 3:0700 -c 3:LUOSDATA "$$out" >/dev/null; \
+	truncate -s "$${esp_m}M" "$$esp"; mkfs.fat -F 32 -h 4096 -n LUOSBOOT "$$esp" >/dev/null; \
+	mmd -i "$$esp" ::/EFI ::/EFI/BOOT ::/lib; \
+	mcopy -i "$$esp" "$(LIMINE_PATH)/BOOTX64.EFI" ::/EFI/BOOT/BOOTX64.EFI; \
+	mcopy -i "$$esp" "$(LIMINE_PATH)/limine-bios.sys" ::/limine-bios.sys; \
+	mcopy -i "$$esp" "$$tmp/limine.conf" ::/limine.conf; \
+	mcopy -i "$$esp" "$(KERNEL)" ::/kernel.bin; \
+	mcopy -i "$$esp" "$(GPU_FIRMWARE_ZIP)" ::/lib/firmware.zip; \
+	if test -n "$(INITRD)"; then mcopy -i "$$esp" "$(INITRD)" ::/initrd; fi; \
+	truncate -s "$${data_m}M" "$$vol"; \
+	mkfs.exfat -L LUOSDATA "$$vol" >/dev/null; fsck.exfat -n "$$vol" >/dev/null; \
+	dd if="$$esp" of="$$out" bs=1M seek=2 conv=sparse,notrunc status=none; \
+	dd if="$$vol" of="$$out" bs=1M seek="$$data_start_m" conv=sparse,notrunc status=none; \
+	limine bios-install "$$out" 1; \
+	sgdisk -v "$$out"; \
+	ln -T -- "$$out" "$$img"; \
+	echo "Created $$img (p2 FAT32 LUOSBOOT; p3 exFAT LUOSDATA $$data). No physical device was changed."
+
 iso-limine: $(KERNEL) $(GPU_FIRMWARE_ZIP) $(LIMINE_CONF)
 	@echo "[ISO] Building Limine ISO..."
 	@if [ ! -d "$(LIMINE_PATH)" ]; then \
@@ -785,6 +842,7 @@ help:
 	@echo "Build:"
 	@echo "  all                  build the kernel ($(KERNEL)) only"
 	@echo "  iso-limine           build the kernel, the GPU firmware zip and the bootable Limine ISO ($(ISO_LIMINE))"
+	@echo "  usb-image            create a NEW BIOS/UEFI USB .img; FAT32 boot + exFAT LUOSDATA (DATA_SIZE=1G, USB_IMAGE=LuOS_usb.img)"
 	@echo "  initfs               build the built-in filesystem image (profile INITFS_PROFILE, firmware INITFS_FIRMWARE)"
 	@echo "  initfs-clean         delete the userspace sysroot build cache (packages, initfs, firmware tree)"
 	@echo "  gpu-firmware         build $(GPU_FIRMWARE_ZIP) (amdgpu, i915, nvidia + AMD VBIOS files from VBIOS_DIR)"

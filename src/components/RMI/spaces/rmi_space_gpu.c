@@ -2,7 +2,9 @@
 // Copyright (c) 2026 korbolajnennikolaj
 
 #include "components/RMI/rmi_spaces.h"
+#include "../../../../userspace/rmi/libc/include/rmi/vk_graph_wire.h"
 #include "components/Memory/heap.h"
+#include "components/firmware.h"
 #include "drivers/GPU/gpu_core.h"
 #include "drivers/GPU/mesa.h"
 #include "drivers/GPU/mesa_gl_defs.h"
@@ -230,12 +232,42 @@ static int gfn_clone(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, i
     return gpu_monitor_clone(dst, src) ? RMI_ERR_IO : ret_int(ret, cap, 0);
 }
 
+/* These calls are kernel-only: the current RMI principal model has no trusted
+ * administrator identity for a ring-3 process. Do not authorize by PID/name. */
+static int gpu_init_rmi_error(int r, int fw) {
+    if (r == GPU_ERR_BUSY) return RMI_ERR_BUSY;
+    if (r == GPU_ERR_TIMEOUT) return RMI_ERR_TIMEOUT;
+    if (r == GPU_ERR_FIRMWARE) {
+        switch (fw) {
+        case FIRMWARE_ERR_PARAM: case FIRMWARE_ERR_SOURCE: return RMI_ERR_INVAL;
+        case FIRMWARE_ERR_NOENT: return RMI_ERR_NOENT;
+        case FIRMWARE_ERR_NOMEM: return RMI_ERR_NOMEM;
+        default: return RMI_ERR_IO;
+        }
+    }
+    return RMI_ERR_IO;
+}
+
 static int gfn_start_stack(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, int cap) {
-    (void)ctx;
-    (void)a;
-    (void)n;
+    (void)ctx; (void)a;
+    if (n != 0) return RMI_ERR_INVAL;
+    if (cap < 1) return RMI_ERR_TOOBIG;
     int r = gpu_start_stack();
-    return r ? RMI_ERR_IO : ret_int(ret, cap, 0);
+    return r < 0 ? gpu_init_rmi_error(r, 0) : ret_int(ret, cap, r);
+}
+
+static int gfn_init(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, int cap) {
+    (void)ctx;
+    if (n != 1 || !a || a[0].type != RMI_STR || !a[0].u.s ||
+        a[0].u.s[0] != '/' || strnlen(a[0].u.s, FIRMWARE_PATH_MAX) == FIRMWARE_PATH_MAX)
+        return RMI_ERR_INVAL;
+    if (cap < 2) return RMI_ERR_TOOBIG;
+    int fw = 0;
+    int r = gpu_init_with_firmware(a[0].u.s, &fw);
+    if (r < 0) return gpu_init_rmi_error(r, fw);
+    ret_int(ret, cap, r);
+    ret_int(ret + 1, cap - 1, gpu_stack_started() ? 1 : 0);
+    return 2;
 }
 
 static int gfn_stack_status(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, int cap) {
@@ -488,80 +520,161 @@ static int gl_build(const struct mesa_gl_sig *sig, const uint8_t *args, uint32_t
     return RMI_OK;
 }
 
+/* Flat typed structs never carry process-local pointers or callbacks.
+ * Complex input graphs still use the explicitly packed raw protocol. */
+static bool vk_typed_flat(const uint8_t *data, uint32_t len, uint16_t id, unsigned depth) {
+    if (!id || id >= VK_S_COUNT || depth > 8) return false;
+    const struct mesa_vk_struct *st = &mesa_vk_structs[id];
+    if (!st->size || len < st->size) return false;
+    for (uint16_t j = 0; j < st->nfld; ++j) {
+        const struct mesa_vk_fld *f = &st->flds[j];
+        if (f->kind == M_VF_PTR) {
+            uint64_t ptr = 0;
+            if ((uint32_t)f->off + 8 > st->size) return false;
+            memcpy(&ptr, data + f->off, 8);
+            if (ptr) return false;
+        } else if (f->kind == M_VF_INLINE) {
+            if (f->off >= st->size || !vk_typed_flat(data + f->off, st->size - f->off, f->strct, depth + 1)) return false;
+        }
+    }
+    return true;
+}
+
+static bool vk_typed_available(uint16_t op) {
+    return op != GPU_CMD_VK_MAP_MEMORY && op != GPU_CMD_VK_GET_INSTANCE_PROC_ADDR &&
+           op != GPU_CMD_VK_GET_DEVICE_PROC_ADDR && op != GPU_CMD_VK_CREATE_DEBUG_UTILS_MESSENGER_EXT;
+}
+
 static int vk_build(const struct mesa_vk_sig *sig, const uint8_t *args, uint32_t alen, uint64_t *cargs,
                     uint8_t *payload, uint32_t *plen, uint16_t *rcap) {
     memset(payload, 0, 8);
-    uint32_t used = 0;
-    uint32_t out_len = 0;
+    uint32_t used = 0, out_len = 0, nout = 0;
     struct rmi_argbuf b = { args, alen, 0 };
-    for (int i = 0; i < sig->argc && i < 12; i++) {
+    if (!sig->argc || sig->argc > 12) return RMI_ERR_INVAL;
+    for (int i = 0; i < sig->argc; i++) {
         uint8_t type;
         uint64_t scalar = 0;
         const uint8_t *data = NULL;
         uint32_t len = 0;
         int rr = arg_next(&b, &type, &scalar, &data, &len);
         if (rr) return rr;
-        uint8_t kind = sig->a[i].kind & 0xF;
+        const struct mesa_vk_arg *a = &sig->a[i];
+        uint8_t kind = a->kind & 0xF;
         bool is_out = kind == M_VA_POUT_STRUCT || kind == M_VA_POUT_HANDLE || kind == M_VA_PSCALAR_OUT;
         bool is_ptr = kind == M_VA_PSTRUCT || kind == M_VA_PSTRUCT_ARR || kind == M_VA_PSCALAR_IN ||
                       kind == M_VA_PSTR || kind == M_VA_POPEN;
-        if (is_out || (type == RMI_GPU_ARG_OUT && is_ptr)) {
-            cargs[i] = 0xFFFF;
-            uint32_t want = len ? len : 8;
-            if (kind == M_VA_POUT_STRUCT && sig->a[i].strct)
-                want = mesa_vk_structs[sig->a[i].strct].size;
-            else if (kind == M_VA_POUT_HANDLE) {
-                uint64_t cnt = 1;
-                if (sig->a[i].count_arg != MESA_SIG_NONE && sig->a[i].count_arg < sig->argc)
-                    cnt = cargs[sig->a[i].count_arg];
-                want = (uint32_t)(cnt ? cnt : 1) * 8;
-            } else if (kind == M_VA_PSCALAR_OUT) {
-                want = 4;
+        if (is_out) {
+            if (type == RMI_GPU_ARG_NULL) {
+                if (kind == M_VA_PSCALAR_OUT || i == 0 || (sig->a[i - 1].kind & 0xF) != M_VA_PSCALAR_OUT)
+                    return RMI_ERR_INVAL;
+                cargs[i] = 0xFFFE;
+                continue;
             }
-            if (want > out_len) out_len = want;
+            if (type != RMI_GPU_ARG_OUT && type != RMI_GPU_ARG_BYTES && type != 255) return RMI_ERR_INVAL;
+            uint32_t elem = kind == M_VA_POUT_STRUCT && a->strct ? mesa_vk_structs[a->strct].size :
+                            kind == M_VA_PSCALAR_OUT ? (a->fixed_len ? a->fixed_len : 4) : 8;
+            uint64_t count = 1;
+            if (kind != M_VA_PSCALAR_OUT && a->count_arg != MESA_SIG_NONE) {
+                if (a->count_arg >= i) return RMI_ERR_INVAL;
+                count = cargs[a->count_arg];
+            } else if (kind != M_VA_PSCALAR_OUT && i > 0 && (sig->a[i - 1].kind & 0xF) == M_VA_PSCALAR_OUT) {
+                uint64_t prev = cargs[i - 1];
+                if (!(prev & MESA_VK_TYPED_OUT)) return RMI_ERR_INVAL;
+                uint32_t n = 0;
+                memcpy(&n, payload + 8 + (uint32_t)prev, 4);
+                count = n;
+            } else if (kind == M_VA_POUT_HANDLE && i == 2 &&
+                       (sig == &mesa_vk_sigs[GPU_CMD_VK_ALLOCATE_COMMAND_BUFFERS - GPU_CMD_VK_FIRST] ||
+                        sig == &mesa_vk_sigs[GPU_CMD_VK_ALLOCATE_DESCRIPTOR_SETS - GPU_CMD_VK_FIRST])) {
+                uint32_t off = (uint32_t)cargs[1], n = 0;
+                if (off > used || used - off < 32) return RMI_ERR_INVAL;
+                memcpy(&n, payload + 8 + off + (sig == &mesa_vk_sigs[GPU_CMD_VK_ALLOCATE_COMMAND_BUFFERS - GPU_CMD_VK_FIRST] ? 28 : 24), 4);
+                count = n;
+            }
+            if (!elem || count > GPU_BATCH_RESULT / elem) return RMI_ERR_TOOBIG;
+            uint32_t want = elem * (uint32_t)(count ? count : 1);
+            if (type == RMI_GPU_ARG_OUT && len && len < want) return RMI_ERR_INVAL;
+            if (type == RMI_GPU_ARG_BYTES && len != want) return RMI_ERR_INVAL;
+            if (type == RMI_GPU_ARG_BYTES && kind == M_VA_POUT_STRUCT && a->strct) {
+                for (uint32_t at = 0; at < len; at += elem)
+                    if (!vk_typed_flat(data + at, elem, a->strct, 0)) return RMI_ERR_NOIMPL;
+            }
+            if (nout++ == 2 || want > GPU_BATCH_RESULT - out_len ||
+                8u + (uint64_t)used + want > GPU_BATCH_PAYLOAD) return RMI_ERR_TOOBIG;
+            cargs[i] = MESA_VK_TYPED_OUT | ((uint64_t)want << 32) | used;
+            memset(payload + 8 + used, 0, want);
+            if (type == RMI_GPU_ARG_BYTES) memcpy(payload + 8 + used, data, want);
+            used += want;
+            out_len += want;
         } else if (is_ptr) {
             if (type == RMI_GPU_ARG_BYTES) {
+                uint64_t need = 0;
+                if (kind == M_VA_PSCALAR_IN && a->fixed_len) {
+                    if (a->count_arg == MESA_SIG_NONE) need = a->fixed_len;
+                    else {
+                        if (a->count_arg >= i || cargs[a->count_arg] > GPU_BATCH_PAYLOAD / a->fixed_len) return RMI_ERR_INVAL;
+                        need = cargs[a->count_arg] * a->fixed_len;
+                    }
+                } else if ((kind == M_VA_PSTRUCT || kind == M_VA_PSTRUCT_ARR) && a->strct) {
+                    need = mesa_vk_structs[a->strct].size;
+                    if (kind == M_VA_PSTRUCT_ARR && a->count_arg != MESA_SIG_NONE) {
+                        if (a->count_arg >= i || !need || cargs[a->count_arg] > GPU_BATCH_PAYLOAD / need) return RMI_ERR_INVAL;
+                        need *= cargs[a->count_arg];
+                    }
+                }
+                if (len < need || !len) return RMI_ERR_INVAL;
+                if ((kind == M_VA_PSTRUCT || kind == M_VA_PSTRUCT_ARR) && a->strct) {
+                    if (a->strct == VK_S_VKALLOCATIONCALLBACKS) return RMI_ERR_NOIMPL;
+                    uint32_t step = mesa_vk_structs[a->strct].size;
+                    if (!step || need % step) return RMI_ERR_NOIMPL;
+                    for (uint32_t at = 0; at < need; at += step)
+                        if (!vk_typed_flat(data + at, step, a->strct, 0)) return RMI_ERR_NOIMPL;
+                }
                 if (8u + (uint64_t)used + len > GPU_BATCH_PAYLOAD) return RMI_ERR_TOOBIG;
-                if (len) memcpy(payload + 8 + used, data, len);
+                memcpy(payload + 8 + used, data, len);
                 cargs[i] = used;
                 used += len;
-            } else {
+            } else if (type == RMI_GPU_ARG_NULL || type == 255) {
+                if (kind == M_VA_PSCALAR_IN && a->fixed_len &&
+                    (a->count_arg == MESA_SIG_NONE || (a->count_arg < i && cargs[a->count_arg]))) return RMI_ERR_INVAL;
                 cargs[i] = 0xFFFE;
-            }
-        } else if (type == RMI_GPU_ARG_INT || type == RMI_GPU_ARG_DOUBLE) {
+            } else if (type == RMI_GPU_ARG_OUT) return RMI_ERR_NOIMPL;
+            else return RMI_ERR_INVAL;
+        } else if (type == RMI_GPU_ARG_INT || type == RMI_GPU_ARG_DOUBLE || type == RMI_GPU_ARG_FLOAT) {
             cargs[i] = scalar;
-        } else if (type == RMI_GPU_ARG_FLOAT) {
-            uint32_t u = (uint32_t)scalar;
-            uint32_t bits;
-            memcpy(&bits, &u, 4);
-            cargs[i] = bits;
-        } else if (type == RMI_GPU_ARG_BYTES && len >= 8) {
+        } else if (type == RMI_GPU_ARG_BYTES && len == 8) {
             memcpy(&cargs[i], data, 8);
-        } else {
+        } else if (type == RMI_GPU_ARG_NULL || type == 255) {
             cargs[i] = 0;
-        }
+        } else return RMI_ERR_INVAL;
     }
-    if (out_len == 0) out_len = 8;
-    uint32_t rc = out_len + 4 + (sig->has_ret ? 8 : 0);
-    if (rc > 4096) return RMI_ERR_TOOBIG;
+    if (b.pos != b.len) return RMI_ERR_INVAL;
+    uint32_t rc = out_len + GPU_RESULT_HDR + (sig->has_ret ? 8 : 0);
+    if (rc > GPU_BATCH_RESULT) return RMI_ERR_TOOBIG;
     *rcap = (uint16_t)rc;
     *plen = 8 + used;
     return RMI_OK;
 }
 
 static int result_bytes(rmi_value_t *ret, int cap, int client, int index) {
+    if (!ret || cap < 1) return RMI_ERR_TOOBIG;
+    if (index < 0 || index >= GPU_BATCH_MAX_CMDS) return RMI_ERR_INVAL;
     uint16_t len = 0;
-    uint8_t *out = kmalloc(4096);
+    uint8_t *out = kmalloc(GPU_BATCH_RESULT);
     if (!out) return RMI_ERR_NOMEM;
-    int r = gpu_result(client, (uint16_t)index, out, 4096, &len);
-    if (r != GPU_OK && r != GPU_ERR_PARAM && r != GPU_ERR_STATE) {
-        kfree(out);
-        return RMI_ERR_IO;
-    }
-    if (len > 4096) len = 4096;
-    int rr = ret && cap > 0 ? rmi_value_set_bytes(&ret[0], out, len) : RMI_ERR_TOOBIG;
+    int r = gpu_result(client, (uint16_t)index, out, GPU_BATCH_RESULT, &len);
+    int reply;
+    if (r == GPU_OK && len <= GPU_BATCH_RESULT) {
+        reply = rmi_value_set_bytes(ret, out, len);
+        if (reply == RMI_OK) reply = 1; /* legitimate empty result included */
+    } else if (r == GPU_ERR_STATE) reply = RMI_ERR_AGAIN;
+    else if (r == GPU_ERR_PARAM) reply = RMI_ERR_INVAL;
+    else if (r == GPU_ERR_TIMEOUT) reply = RMI_ERR_TIMEOUT;
+    else if (r == GPU_ERR_UNSUPPORTED) reply = RMI_ERR_NOIMPL;
+    else if (r == GPU_ERR_OVERFLOW) reply = RMI_ERR_TOOBIG;
+    else reply = (r == GPU_OK ? RMI_ERR_PROTO : RMI_ERR_IO);
     kfree(out);
-    return rr == RMI_OK ? 1 : rr;
+    return reply;
 }
 
 static int call_gl_common(const rmi_value_t *a, int n, rmi_value_t *ret, int cap, int immediate) {
@@ -621,6 +734,7 @@ static int call_gl_common(const rmi_value_t *a, int n, rmi_value_t *ret, int cap
     return result_bytes(ret, cap, id, 0);
 }
 
+enum { VK_CALL_TYPED=0,VK_CALL_LEGACY_RAW=1,VK_CALL_TRUSTED_GRAPH=2 };
 static int call_vk_common(const rmi_value_t *a, int n, rmi_value_t *ret, int cap, int immediate, int raw) {
     int id = (int)arg_int(a, n, 0, -1);
     const char *name = NULL;
@@ -641,9 +755,18 @@ static int call_vk_common(const rmi_value_t *a, int n, rmi_value_t *ret, int cap
         result_cap_arg = (int)arg_int(a, n, 4, 8);
     }
     if (!name) return RMI_ERR_INVAL;
+    /* VG_MAGIC is the new native-handle graph protocol, not the legacy
+     * relocation map. Only the private graph RMI symbol may enter this
+     * mode. Do not infer principal from the current kernel worker: async
+     * dispatch may execute on behalf of a non-kernel caller. */
+    bool graph_payload=raw && payload && payload_len>=4 && vg_get(payload,4)==VG_MAGIC;
+    if (graph_payload && raw!=VK_CALL_TRUSTED_GRAPH) return RMI_ERR_ACCESS;
+    if (raw==VK_CALL_TRUSTED_GRAPH && !graph_payload) return RMI_ERR_INVAL;
     uint8_t vki = 0;
     const struct mesa_vk_sig *sig = vk_find(name, &vki);
     if (!sig) return RMI_ERR_NOENT;
+    uint16_t op = (uint16_t)(GPU_CMD_VK_FIRST + vki);
+    if (!sig->argc || (!raw && !vk_typed_available(op))) return RMI_ERR_NOIMPL;
     int slot = client_find(id, current_pid());
     if (slot < 0) return RMI_ERR_NOENT;
     if (rmi_gpu_clients[slot].api != GPU_API_VULKAN) return RMI_ERR_INVAL;
@@ -670,7 +793,11 @@ static int call_vk_common(const rmi_value_t *a, int n, rmi_value_t *ret, int cap
             return r;
         }
     }
-    uint16_t op = (uint16_t)(GPU_CMD_VK_FIRST + vki);
+    if (op == GPU_CMD_VK_WAIT_FOR_FENCES && (!immediate || !cargs[1] || cargs[3] > 1 ||
+                                             cargs[4] > MESA_VK_FENCE_WAIT_MAX_NS)) {
+        kfree(buf);
+        return RMI_ERR_INVAL;
+    }
     if (immediate && rmi_gpu_clients[slot].batch_open) {
         kfree(buf);
         return RMI_ERR_BUSY;
@@ -779,9 +906,28 @@ static int gfn_call_vk(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret,
     return call_vk_common(a, n, ret, cap, 1, 0);
 }
 
+/* Kernel-principal-only graph calls compute capacity from a validated graph.
+ * The legacy client owner check still applies, but raw Vulkan objects are not
+ * virtualized here; ordinary ring-3 code uses vk_surface_query_graph. */
+static int gfn_call_vk_graph(void *ctx,const rmi_value_t *a,int n,rmi_value_t *ret,int cap) {
+    (void)ctx;
+    if(n!=4 || cap<1 || !a || a[0].type!=RMI_INT || a[0].u.i<0 || a[0].u.i>2147483647 ||
+       a[1].type!=RMI_STR || !a[1].u.s || a[2].type!=RMI_BYTES || a[3].type!=RMI_BYTES)
+        return RMI_ERR_INVAL;
+    const struct vg_command *cmd=vg_command_find(a[1].u.s);
+    if(!cmd)return RMI_ERR_NOIMPL;
+    if(a[2].u.b.len!=(uint32_t)cmd->argc*8 || !a[2].u.b.data)return RMI_ERR_INVAL;
+    uint64_t args[VG_MAX_ARGS]={0};memcpy(args,a[2].u.b.data,a[2].u.b.len);
+    struct vg_plan plan;
+    if(!vg_validate(cmd,args,cmd->argc,a[3].u.b.data,a[3].u.b.len,&plan))return RMI_ERR_INVAL;
+    rmi_value_t b[5];memcpy(b,a,4*sizeof(*a));
+    b[4]=(rmi_value_t){.type=RMI_INT,.u.i=a[3].u.b.len-8+GPU_RESULT_HDR+(cmd->has_ret?8:0)};
+    return call_vk_common(b,5,ret,cap,1,VK_CALL_TRUSTED_GRAPH);
+}
+
 static int gfn_call_vk_raw(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, int cap) {
     (void)ctx;
-    return call_vk_common(a, n, ret, cap, 1, 1);
+    return call_vk_common(a, n, ret, cap, 1, VK_CALL_LEGACY_RAW);
 }
 
 static int gfn_batch_begin(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, int cap) {
@@ -820,48 +966,85 @@ static int gfn_batch_flush(void *ctx, const rmi_value_t *a, int n, rmi_value_t *
 
 static int gfn_batch_result(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, int cap) {
     (void)ctx;
-    int id = (int)arg_int(a, n, 0, -1);
-    int index = (int)arg_int(a, n, 1, 0);
+    if (!a || n != 2 || a[0].type != RMI_INT || a[1].type != RMI_INT ||
+        a[0].u.i < 0 || a[0].u.i > INT32_MAX ||
+        a[1].u.i < 0 || a[1].u.i >= GPU_BATCH_MAX_CMDS)
+        return RMI_ERR_INVAL;
+    int id = (int)a[0].u.i;
+    int index = (int)a[1].u.i;
     if (client_find(id, current_pid()) < 0) return RMI_ERR_NOENT;
     return result_bytes(ret, cap, id, index);
 }
 
-static int gfn_gl_commands(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, int cap) {
-    (void)ctx;
-    (void)a;
-    (void)n;
-    char *buf = kmalloc(16384);
-    if (!buf) return RMI_ERR_NOMEM;
-    size_t o = 0;
-    buf[0] = '\0';
-    for (int i = 0; i < GPU_CMD_GL_COUNT && o + 96 < 16384; i++) {
-        const char *name = mesa_gl_sigs[i].name;
-        if (!name) continue;
-        int w = snprintf(buf + o, 16384 - o, "%s\n", name);
-        if (w > 0) o += (size_t)w;
-    }
-    int r = ret_str(ret, cap, buf);
-    kfree(buf);
-    return r;
+/* A directory of protocol metadata; it never promises device support. */
+static int gpu_table_api(int64_t api) {
+    return api == GPU_API_OPENGL || api == GPU_API_OPENGL_ES || api == GPU_API_VULKAN;
 }
-
-static int gfn_vk_commands(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, int cap) {
-    (void)ctx;
-    (void)a;
-    (void)n;
-    char *buf = kmalloc(16384);
-    if (!buf) return RMI_ERR_NOMEM;
-    size_t o = 0;
-    buf[0] = '\0';
-    for (int i = 0; i < GPU_CMD_VK_COUNT && o + 96 < 16384; i++) {
-        const char *name = gpu_cmd_name(GPU_API_VULKAN, (uint16_t)(GPU_CMD_VK_FIRST + i));
-        if (!name) continue;
-        int w = snprintf(buf + o, 16384 - o, "%s\n", name);
-        if (w > 0) o += (size_t)w;
+static int gpu_table_count(int api) {
+    return api == GPU_API_VULKAN ? GPU_CMD_VK_COUNT : GPU_CMD_GL_COUNT;
+}
+static int gpu_table_slot(int api, int i, const char **name) {
+    bool vk = api == GPU_API_VULKAN;
+    *name = gpu_cmd_name((uint8_t)api, (uint16_t)((vk ? GPU_CMD_VK_FIRST : GPU_CMD_GL_FIRST) + i));
+    if (!*name || strcmp(*name, "?") == 0) { *name = NULL; return 8; } /* reserved/retired */
+    if (vk) {
+        bool sig = mesa_vk_sigs[i].argc != 0;
+        bool blocked = !sig || !vk_typed_available((uint16_t)(GPU_CMD_VK_FIRST + i));
+        return 1 | (sig ? 2 : 0) | (blocked ? 8 : 0);
     }
-    int r = ret_str(ret, cap, buf);
-    kfree(buf);
-    return r;
+    const char *effective = mesa_gl_sigs[i].name;
+    if (!effective) return 1 | 8;
+    int discrepancy = strcmp(*name, effective) != 0;
+    *name = effective; /* actual wire name accepted by gl_find() */
+    return 3 | (discrepancy ? 4 : 0);
+}
+static int gfn_command_at(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, int cap) {
+    (void)ctx;
+    if (!a || n != 2 || a[0].type != RMI_INT || a[1].type != RMI_INT ||
+        !gpu_table_api(a[0].u.i) || a[1].u.i < 0) return RMI_ERR_INVAL;
+    if (!ret || cap < 2) return RMI_ERR_TOOBIG;
+    int api = (int)a[0].u.i;
+    if (a[1].u.i >= gpu_table_count(api)) return RMI_ERR_NOENT;
+    const char *name = NULL;
+    int flags = gpu_table_slot(api, (int)a[1].u.i, &name);
+    int r = ret_str(ret, cap, name ? name : "");
+    if (r < 0) return r;
+    ret_int(ret+1, cap-1, flags);
+    return 2;
+}
+/* Existing list ABI is preserved. Size from actual names, not an arbitrary
+ * truncation point. command_at can enumerate even slots lacking a signature. */
+static int table_names(int api, rmi_value_t *ret, int cap) {
+    if (!ret || cap < 1) return RMI_ERR_TOOBIG;
+    size_t bytes = 0;
+    int count = gpu_table_count(api);
+    for (int i = 0; i < count; ++i) {
+        const char *name = api == GPU_API_VULKAN
+            ? gpu_cmd_name(GPU_API_VULKAN, (uint16_t)(GPU_CMD_VK_FIRST+i))
+            : mesa_gl_sigs[i].name;
+        if (!name) continue;
+        size_t len = strlen(name) + 1;
+        if (len > RMI_MAX_BYTES - bytes) return RMI_ERR_TOOBIG;
+        bytes += len;
+    }
+    char *buf = kmalloc(bytes+1);
+    if (!buf) return RMI_ERR_NOMEM;
+    char *pos = buf;
+    for (int i = 0; i < count; ++i) {
+        const char *name = api == GPU_API_VULKAN
+            ? gpu_cmd_name(GPU_API_VULKAN, (uint16_t)(GPU_CMD_VK_FIRST+i))
+            : mesa_gl_sigs[i].name;
+        if (!name) continue;
+        size_t len = strlen(name); memcpy(pos,name,len); pos += len; *pos++ = '\n';
+    }
+    *pos = '\0';
+    int r = ret_str(ret,cap,buf); kfree(buf); return r;
+}
+static int gfn_gl_commands(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, int cap) {
+    (void)ctx; (void)a; (void)n; return table_names(GPU_API_OPENGL,ret,cap);
+}
+static int gfn_vk_commands(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, int cap) {
+    (void)ctx; (void)a; (void)n; return table_names(GPU_API_VULKAN,ret,cap);
 }
 
 static int gfn_gl_sig(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, int cap) {
@@ -893,6 +1076,7 @@ static int gfn_vk_sig(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, 
     o += (size_t)snprintf(line + o, sizeof(line) - o, "argc=%u has_ret=%u kinds=", sig->argc, sig->has_ret);
     for (int i = 0; i < sig->argc && i < 12 && o + 8 < sizeof(line); i++)
         o += (size_t)snprintf(line + o, sizeof(line) - o, "%s%u", i ? "," : "", sig->a[i].kind);
+    snprintf(line + o, sizeof(line) - o, " typed=%s", sig->argc && vk_typed_available((uint16_t)(GPU_CMD_VK_FIRST + vki)) ? "flat" : "noimpl");
     return ret_str(ret, cap, line);
 }
 
@@ -910,8 +1094,8 @@ static int gfn_api_info(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret
     return ret_str(ret, cap, line);
 }
 
-/* Typed native entry points. Unlike legacy GL calls, never coerce a float or
- * truncate a 64-bit value to an index; never accept a pointer or a GEM ID. */
+/* Typed native entry points require exact integer arguments: never coerce a
+ * float, truncate a 64-bit index, or accept a pointer or a GEM ID. */
 static int scanout_err(int r) {
     switch (r) {
     case GPU_OK: return RMI_OK;
@@ -950,6 +1134,40 @@ static int scanout_frame(void *ctx, const rmi_value_t *a, int n, rmi_value_t *re
     int r = gpu_scanout_frame(pid, a[0].u.i, (uint32_t)a[1].u.i, a[2].u.b.data, a[2].u.b.len);
     return r ? scanout_err(r) : ret_int(ret, cap, 0);
 }
+static int rgba_target(void *ctx,const rmi_value_t *a,int n,rmi_value_t *ret,int cap) {
+    (void)ctx;
+    if(n!=1||!a||a[0].type!=RMI_INT||a[0].u.i< -1||a[0].u.i>=GPU_MON_MAX)return RMI_ERR_INVAL;
+    if(cap<2)return RMI_ERR_TOOBIG;
+    if(!gpu_stack_started())return RMI_ERR_NOENT;
+    int selected=-1,dev=-1;
+    for(int i=0;i<gpu_monitor_count();i++) {
+        const gpu_monitor *m=gpu_monitor_get(i);
+        if((a[0].u.i>=0&&a[0].u.i!=i)||!m||!m->connected||!m->enabled||m->cloned||
+           !m->fb_id||!m->crtc_id||m->mode_current<0||m->mode_current>=m->mode_count)continue;
+        if(selected>=0)return RMI_ERR_BUSY; /* Never silently choose between two real displays. */
+        selected=i;dev=m->dev_idx;
+    }
+    if(selected<0||dev<0)return RMI_ERR_NOENT;
+    ret_int(ret,1,dev);ret_int(ret+1,1,selected);return 2;
+}
+static int rgba_rows(void *ctx,const rmi_value_t *a,int n,rmi_value_t *ret,int cap) {
+    (void)ctx;int pid=current_pid();
+    if(pid<=0)return RMI_ERR_ACCESS;
+    if(n!=5||!a||a[0].type!=RMI_INT||a[0].u.i<=0||a[1].type!=RMI_INT||a[1].u.i<1||a[1].u.i>2048||
+       a[2].type!=RMI_INT||a[2].u.i<1||a[2].u.i>2048||a[3].type!=RMI_INT||a[3].u.i<0||a[3].u.i>=a[2].u.i||
+       a[4].type!=RMI_BYTES||!a[4].u.b.data)return RMI_ERR_INVAL;
+    if(cap<1)return RMI_ERR_TOOBIG;
+    int r=gpu_scanout_rgba_rows(pid,a[0].u.i,(int)a[1].u.i,(int)a[2].u.i,(int)a[3].u.i,a[4].u.b.data,a[4].u.b.len);
+    return r?scanout_err(r):ret_int(ret,cap,0);
+}
+static int rgba_show(void *ctx,const rmi_value_t *a,int n,rmi_value_t *ret,int cap) {
+    (void)ctx;int pid=current_pid();
+    if(pid<=0)return RMI_ERR_ACCESS;
+    if(n!=1||!a||a[0].type!=RMI_INT||a[0].u.i<=0)return RMI_ERR_INVAL;
+    if(cap<1)return RMI_ERR_TOOBIG;
+    int r=gpu_scanout_rgba_show(pid,a[0].u.i);
+    return r?scanout_err(r):ret_int(ret,cap,0);
+}
 static int scanout_close(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, int cap) {
     (void)ctx;
     int pid = current_pid();
@@ -960,7 +1178,78 @@ static int scanout_close(void *ctx, const rmi_value_t *a, int n, rmi_value_t *re
     return r ? scanout_err(r) : ret_int(ret, cap, 0);
 }
 
+#include "gpu_gl_surface_validate.h"
+
+static int gl_surface_open(void *ctx,const rmi_value_t *a,int n,rmi_value_t *ret,int cap) {
+    (void)ctx;
+    struct process *p=rmi_caller();
+    if (!p || p->exiting || p->done) return RMI_ERR_ACCESS;
+    if (!a || n!=4) return RMI_ERR_INVAL;
+    if (cap<4) return RMI_ERR_TOOBIG;
+    for (int i=0;i<4;i++) if (a[i].type!=RMI_INT) return RMI_ERR_INVAL;
+    if (a[0].u.i!=1 || a[3].u.i!=1 || a[1].u.i<0 || a[1].u.i>=GPU_DEVICE_MAX ||
+        a[2].u.i<0 || a[2].u.i>=GPU_MON_MAX) return RMI_ERR_INVAL;
+    int64_t h;int path,w,height;
+    int r=gpu_gl_surface_open(p->pid,(int)a[1].u.i,(int)a[2].u.i,&h,&path,&w,&height);
+    if (r) return scanout_err(r);
+    if (p->exiting || p->done) {gpu_scanout_close(p->pid,h);return RMI_ERR_NOENT;}
+    ret_int(ret,cap,h);ret_int(ret+1,cap-1,path);ret_int(ret+2,cap-2,w);ret_int(ret+3,cap-3,height);
+    return 4;
+}
+static int gl_surface_step(const rmi_value_t *a,int n,rmi_value_t *ret,int cap,bool present) {
+    int pid=current_pid();
+    if (pid<=0) return RMI_ERR_ACCESS;
+    if (!a || n!=1 || a[0].type!=RMI_INT || a[0].u.i<=0) return RMI_ERR_INVAL;
+    if (cap<1) return RMI_ERR_TOOBIG;
+    int r=present?gpu_gl_surface_present(pid,a[0].u.i):gpu_gl_surface_acquire(pid,a[0].u.i);
+    return r?scanout_err(r):ret_int(ret,cap,0);
+}
+static int gl_surface_acquire(void *ctx,const rmi_value_t *a,int n,rmi_value_t *ret,int cap) {
+    (void)ctx;return gl_surface_step(a,n,ret,cap,false);
+}
+static int gl_surface_present(void *ctx,const rmi_value_t *a,int n,rmi_value_t *ret,int cap) {
+    (void)ctx;return gl_surface_step(a,n,ret,cap,true);
+}
+static int gl_surface_call(void *ctx,const rmi_value_t *a,int n,rmi_value_t *ret,int cap) {
+    (void)ctx;int pid=current_pid();
+    if (pid<=0) return RMI_ERR_ACCESS;
+    if (!a || n!=3 || a[0].type!=RMI_INT || a[0].u.i<=0 || a[1].type!=RMI_STR ||
+        !a[1].u.s || a[2].type!=RMI_BYTES) return RMI_ERR_INVAL;
+    if (cap<1) return RMI_ERR_TOOBIG;
+    const struct mesa_gl_sig *sig=gl_find(a[1].u.s);
+    if (!sig) return RMI_ERR_NOIMPL;
+    uint16_t op=(uint16_t)(GPU_CMD_GL_FIRST+(sig-mesa_gl_sigs));
+    int r=surf_validate(op,sig,a[2].u.b.data,a[2].u.b.len);
+    if (r) return r;
+    uint64_t args[16]={0};
+    uint8_t *payload=kmalloc(GPU_BATCH_PAYLOAD),*out=kmalloc(4096);
+    if (!payload || !out) {if(payload)kfree(payload);if(out)kfree(out);return RMI_ERR_NOMEM;}
+    uint32_t plen=0;uint16_t rcap=0,len=0;
+    r=gl_build(sig,a[2].u.b.data,a[2].u.b.len,args,payload,&plen,&rcap);
+    if (!r) {
+        memset(out,0,4096);
+        int q=gpu_gl_surface_command(pid,a[0].u.i,op,sig->argc,args,payload,(uint16_t)plen,rcap,out,&len);
+        r=q?scanout_err(q):rmi_value_set_bytes(ret,out,len);
+        if (!r) r=1;
+    }
+    kfree(payload);kfree(out);return r;
+}
+
+
+#include "rmi_gpu_vk_surface.inc"
+
 static const struct rmi_sym_def gpu_syms[] = {
+    VK_SURFACE_RMI_SYMS
+    RMI_FUNC_DEF("gl_surface_open",RMI_ACCESS_PUBLIC_RW,gl_surface_open,NULL,
+        "(version:int,dev:int,monitor:int,fullscreen:int)->(handle:int,path:int,width:int,height:int)"),
+    RMI_FUNC_DEF("gl_surface_acquire",RMI_ACCESS_PUBLIC_RW,gl_surface_acquire,NULL,"(handle:int)->int"),
+    RMI_FUNC_DEF("gl_surface_call",RMI_ACCESS_PUBLIC_RW,gl_surface_call,NULL,"(handle:int,name:str,args:bytes)->bytes"),
+    RMI_FUNC_DEF("gl_surface_present",RMI_ACCESS_PUBLIC_RW,gl_surface_present,NULL,"(handle:int)->int"),
+    RMI_FUNC_DEF("gl_surface_close",RMI_ACCESS_PUBLIC_RW,scanout_close,NULL,"(handle:int)->int"),
+
+    RMI_FUNC_DEF("scanout_rgba_target", RMI_ACCESS_PUBLIC_READ, rgba_target,NULL, "(monitor:int)->(dev:int,monitor:int)"),
+    RMI_FUNC_DEF("scanout_rgba_rows", RMI_ACCESS_PUBLIC_RW, rgba_rows,NULL, "(handle:int,width:int,height:int,y:int,rgba:bytes)->int"),
+    RMI_FUNC_DEF("scanout_rgba_show", RMI_ACCESS_PUBLIC_RW, rgba_show,NULL, "(handle:int)->int"),
     RMI_FUNC_DEF("scanout_open", RMI_ACCESS_PUBLIC_RW, scanout_open, NULL,
                  "(version:int,dev:int,monitor:int,fullscreen:int)->(handle:int,path:int,width:int,height:int)"),
     RMI_FUNC_DEF("scanout_frame", RMI_ACCESS_PUBLIC_RW, scanout_frame, NULL,
@@ -985,7 +1274,8 @@ static const struct rmi_sym_def gpu_syms[] = {
     RMI_FUNC_DEF("move", RMI_ACCESS_PUBLIC_RW, gfn_move, NULL, "(index:int, x:int, y:int) -> int"),
     RMI_FUNC_DEF("layout_auto", RMI_ACCESS_PUBLIC_RW, gfn_layout_auto, NULL, "() -> int"),
     RMI_FUNC_DEF("clone", RMI_ACCESS_PUBLIC_RW, gfn_clone, NULL, "(dst:int, src:int) -> int"),
-    RMI_FUNC_DEF("start_stack", RMI_ACCESS_PUBLIC_RW, gfn_start_stack, NULL, "() -> int"),
+    RMI_FUNC_DEF("start_stack", RMI_ACCESS_PRIVATE, gfn_start_stack, NULL, "() -> int"),
+    RMI_FUNC_DEF("init", RMI_ACCESS_PRIVATE, gfn_init, NULL, "(path:str) -> (int,int)"),
     RMI_FUNC_DEF("stack_status", RMI_ACCESS_PUBLIC_READ, gfn_stack_status, NULL, "() -> str"),
     RMI_FUNC_DEF("drivers", RMI_ACCESS_PUBLIC_READ, gfn_drivers, NULL, "() -> str"),
     RMI_FUNC_DEF("client_open", RMI_ACCESS_PUBLIC_RW, gfn_client_open, NULL, "(dev:int, api:int) -> int"),
@@ -999,6 +1289,8 @@ static const struct rmi_sym_def gpu_syms[] = {
                  "(client:int, name:str, args:bytes) -> int"),
     RMI_FUNC_DEF("call_vk", RMI_ACCESS_PUBLIC_RW, gfn_call_vk, NULL, "(client:int, name:str, args:bytes) -> bytes"),
     RMI_FUNC_DEF("call_vulkan_func", RMI_ACCESS_PUBLIC_RW, gfn_call_vk, NULL, "(client:int, name:str, args:bytes) -> bytes"),
+    RMI_FUNC_DEF("call_vk_graph", RMI_ACCESS_PRIVATE, gfn_call_vk_graph, NULL,
+                 "(client:int, name:str, args:bytes, graph:bytes) -> bytes"),
     RMI_FUNC_DEF("call_vk_raw", RMI_ACCESS_PUBLIC_RW, gfn_call_vk_raw, NULL,
                  "(client:int, name:str, args:bytes, payload:bytes, result_cap:int) -> bytes"),
     RMI_FUNC_DEF("call_vulkan_func_raw", RMI_ACCESS_PUBLIC_RW, gfn_call_vk_raw, NULL,
@@ -1008,6 +1300,7 @@ static const struct rmi_sym_def gpu_syms[] = {
     RMI_FUNC_DEF("batch_vk", RMI_ACCESS_PUBLIC_RW, gfn_batch_vk, NULL, "(client:int, name:str, args:bytes) -> int"),
     RMI_FUNC_DEF("batch_flush", RMI_ACCESS_PUBLIC_RW, gfn_batch_flush, NULL, "(client:int, timeout:int) -> int"),
     RMI_FUNC_DEF("batch_result", RMI_ACCESS_PUBLIC_RW, gfn_batch_result, NULL, "(client:int, index:int) -> bytes"),
+    RMI_FUNC_DEF("command_at", RMI_ACCESS_PUBLIC_READ, gfn_command_at, NULL, "(api:int, index:int) -> (str, int)"),
     RMI_FUNC_DEF("gl_commands", RMI_ACCESS_PUBLIC_READ, gfn_gl_commands, NULL, "() -> str"),
     RMI_FUNC_DEF("vk_commands", RMI_ACCESS_PUBLIC_READ, gfn_vk_commands, NULL, "() -> str"),
     RMI_FUNC_DEF("gl_sig", RMI_ACCESS_PUBLIC_READ, gfn_gl_sig, NULL, "(name:str) -> str"),

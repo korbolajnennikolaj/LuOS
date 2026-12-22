@@ -8,7 +8,8 @@ CFLAGS = -m64 -ffreestanding -fno-builtin -fno-stack-protector -fno-pie -fno-pic
          -I../libc/include -I../../../src/components/RMI -I../libc
 LDFLAGS = -static -nostdlib -Wl,-Ttext-segment=0x400000 -Wl,--build-id=none
 
-all: hello gpu_clear mp_demo
+GPU_SURFACES=gl_surface_triangle vk_surface vk_surface_draw vk_surface_ir
+all: hello gpu_clear mp_demo $(GPU_SURFACES)
 
 hello: hello.c ../libc/librmi.a
 	$(CC) $(CFLAGS) -o $@ hello.c ../libc/librmi.a $(LDFLAGS)
@@ -18,6 +19,12 @@ gpu_clear: gpu_clear.c ../libc/librmi.a
 
 mp_demo: mp_demo.c ../libc/librmi.a ../libc/include/rmi/process.h ../libc/include/rmi/scheduler.h
 	$(CC) $(CFLAGS) -o $@ mp_demo.c ../libc/librmi.a $(LDFLAGS)
+
+gl_surface_triangle: gl_surface_triangle.c ../libc/librmi.a ../libc/include/rmi/gl_surface.h
+	$(CC) $(CFLAGS) -o $@ $< ../libc/librmi.a $(LDFLAGS)
+
+vk_surface vk_surface_draw vk_surface_ir: %: %.c ../libc/librmi.a
+	$(CC) $(CFLAGS) -o $@ $< ../libc/librmi.a $(LDFLAGS)
 
 scanout_triangle: scanout_triangle.c ../libc/librmi.a
 	$(CC) $(CFLAGS) -o $@ $< ../libc/librmi.a $(LDFLAGS)
@@ -39,6 +46,6 @@ shared_contract: shared_contract.c ../libc/librmi.a ../libc/include/rmi/shared.h
 	$(CC) $(CFLAGS) -o $@ shared_contract.c ../libc/librmi.a $(LDFLAGS)
 
 clean:
-	rm -f hello gpu_clear scanout_triangle mp_demo event_contract stream_wc stream_bench shared_stream shared_contract
+	rm -f hello gpu_clear scanout_triangle $(GPU_SURFACES) mp_demo event_contract stream_wc stream_bench shared_stream shared_contract
 
 .PHONY: all clean

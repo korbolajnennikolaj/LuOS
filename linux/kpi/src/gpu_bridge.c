@@ -7,6 +7,8 @@
 #include "ddcci_luminance.h"
 #include <linux/i2c.h>
 #include <linux/delay.h>
+#include <linux/dma-buf.h>
+#include <linux/magic.h>
 #include <drm/drm_connector.h>
 #include <drm/drm.h>
 #include <drm/drm_auth.h>
@@ -14,6 +16,7 @@
 #include <drm/drm_drv.h>
 #include <drm/drm_file.h>
 #include <drm/drm_gem.h>
+#include <drm/drm_prime.h>
 #include <drm/drm_mode_config.h>
 
 int lkpi_chrdev_open(unsigned int major, unsigned int minor, unsigned int flags, void **lx_file);
@@ -402,4 +405,39 @@ out_dev:
 out_minor:
 	drm_minor_release(minor);
 	return result;
+}
+/* A trusted export yields one dma-buf file reference, independently of any
+ * process fd namespace. The returned file is never published as an fd. */
+int lkpi_gpu_dmabuf_export(void *card,unsigned int gem,void **out) {
+    struct file *f=card;
+    if(!f || !out || !gem) return -EINVAL;
+    struct drm_file *priv=f->private_data;
+    if(!priv || !priv->minor) return -ENODEV;
+    struct dma_buf *db=drm_gem_prime_handle_to_dmabuf(priv->minor->dev,priv,gem,DRM_CLOEXEC|DRM_RDWR);
+    if(IS_ERR(db)) return PTR_ERR(db);
+    *out=db->file; /* reference obtained by helper: fput by receiver */
+    return 0;
+}
+/* Only a regular file on the dedicated core dmabuf pseudo-superblock can
+ * carry this payload. Validate both the registered FS type and its magic
+ * before dereferencing private_data. The caller holds a file ref throughout. */
+static struct dma_buf *gpu_file_dmabuf(struct file *f) {
+    struct inode *inode=f?file_inode(f):NULL;
+    if(!inode || !S_ISREG(inode->i_mode) || !inode->i_sb ||
+       inode->i_sb->s_magic!=DMA_BUF_MAGIC || !inode->i_sb->s_type ||
+       !inode->i_sb->s_type->name || strcmp(inode->i_sb->s_type->name,"dmabuf") ||
+       !f->f_op || !f->f_op->mmap || !f->private_data) return NULL;
+    struct dma_buf *db=f->private_data;
+    return db->file==f ? db : NULL;
+}
+int lkpi_dma_view_size(void *file,unsigned long long *bytes) {
+    struct dma_buf *db=gpu_file_dmabuf(file);
+    if(!db || !bytes) return -EINVAL;
+    *bytes=db->size; return 0;
+}
+int lkpi_dma_view_sync(void *file,int access,int begin) {
+    struct dma_buf *db=gpu_file_dmabuf(file);
+    if(!db || access<1 || access>3) return -EINVAL;
+    enum dma_data_direction dir=access==1?DMA_FROM_DEVICE:access==2?DMA_TO_DEVICE:DMA_BIDIRECTIONAL;
+    return begin?dma_buf_begin_cpu_access(db,dir):dma_buf_end_cpu_access(db,dir);
 }

@@ -50,6 +50,7 @@ enum GPU_API {
 #define GPU_ERR_STATE -10
 #define GPU_ERR_NOT_STARTED -11
 #define GPU_ERR_UNSUPPORTED -12
+#define GPU_ERR_FIRMWARE -13
 
 
 #define GPU_DEV_FLAG_BOOT_VGA (1u << 0)
@@ -265,6 +266,10 @@ struct gpu_device *gpu_get_device(int idx);
 const struct gpu_device *gpu_find_card(const char *card_name);
 
 int gpu_start_stack(void);
+/* Null path retains the configured firmware source. The error out-parameter
+ * is a FIRMWARE_ERR_* value on GPU_ERR_FIRMWARE. */
+int gpu_init_with_firmware(const char *path, int *firmware_error);
+int gpu_restart_stack_with_firmware(const char *path, int *firmware_error, int *unbound, int *bound);
 int gpu_restart_stack(int *unbound, int *bound);
 int gpu_bind_device(int dev_idx);
 int gpu_unbind_device(int dev_idx);
@@ -463,6 +468,17 @@ typedef struct gpu_drm_fb_cmd_uapi {
     uint32_t handle;
 } gpu_drm_fb_cmd_uapi;
 
+/* Explicit single/multi-plane layout in Linux DRM_MODE_ADDFB2 ABI. */
+typedef struct gpu_drm_fb_cmd2_uapi {
+    uint32_t fb_id, width, height, pixel_format, flags;
+    uint32_t handles[4], pitches[4], offsets[4];
+    uint64_t modifier[4];
+} gpu_drm_fb_cmd2_uapi;
+
+#define GPU_DRM_MODE_FB_MODIFIERS 2u
+#define GPU_DRM_FORMAT_XRGB8888 0x34325258u /* XR24 */
+#define GPU_DRM_FORMAT_MOD_LINEAR 0u
+
 typedef struct gpu_drm_page_flip_uapi {
     uint32_t crtc_id;
     uint32_t fb_id;
@@ -504,6 +520,7 @@ typedef struct gpu_drm_destroy_dumb_uapi {
 #define GPU_DRM_IOC_GETENCODER    GPU_DRM_IOWR(0xA6, gpu_drm_get_encoder_uapi)
 #define GPU_DRM_IOC_GETCONNECTOR  GPU_DRM_IOWR(0xA7, gpu_drm_get_connector_uapi)
 #define GPU_DRM_IOC_ADDFB         GPU_DRM_IOWR(0xAE, gpu_drm_fb_cmd_uapi)
+#define GPU_DRM_IOC_ADDFB2        GPU_DRM_IOWR(0xB8, gpu_drm_fb_cmd2_uapi)
 #define GPU_DRM_IOC_RMFB          GPU_DRM_IOWR(0xAF, uint32_t)
 #define GPU_DRM_IOC_PAGE_FLIP     GPU_DRM_IOWR(0xB0, gpu_drm_page_flip_uapi)
 #define GPU_DRM_IOC_DIRTYFB       GPU_DRM_IOWR(0xB1, gpu_drm_fb_dirty_uapi)
@@ -602,6 +619,9 @@ typedef struct gpu_present {
     void *lease_card;
     uint32_t lease_orig, lease_front, lease_pending;
     uint64_t lease_cookie;
+    gpu_drm_modeinfo_uapi lease_mode; /* exact original route timing */
+    int lease_acquired; /* slot + 1; zero means no render buffer checked out */
+    bool lease_faulted; /* no further producer access until close */
     int zc_count;
     uint32_t zc_fb[GPU_ZC_MAX];
     uint32_t zc_gem[GPU_ZC_MAX];
@@ -610,8 +630,20 @@ typedef struct gpu_present {
 int gpu_client_open_exclusive(int dev_idx);
 /* v1: interleaved little-endian normalized i16 x/y + RGBA8; 3 vertices/triangle. */
 int gpu_scanout_open(int owner, int dev, int mon, int64_t *handle, int *mode, int *w, int *h);
+/* CPU-produced top-first tightly packed RGBA8 rows; upload is NOT zero-copy. */
+int gpu_scanout_rgba_rows(int owner, int64_t h, int w, int height, int y, const void *rgba, uint32_t bytes);
+int gpu_scanout_rgba_show(int owner, int64_t h);
 int gpu_scanout_frame(int owner, int64_t handle, uint32_t clear_rgb, const void *verts, uint32_t bytes);
 int gpu_scanout_close(int owner, int64_t handle);
+/* Private GL 3.3 core scanout session. The RMI adapter validates argument
+ * types, lengths and allowed commands before passing a command here. */
+int gpu_gl_surface_open(int owner,int dev,int mon,int64_t *handle,int *mode,int *w,int *h);
+int gpu_gl_surface_acquire(int owner,int64_t handle);
+int gpu_gl_surface_present(int owner,int64_t handle);
+int gpu_gl_surface_command(int owner,int64_t handle,uint16_t op,uint8_t argc,uint64_t *args,
+    const void *payload,uint16_t plen,uint16_t cap,void *out,uint16_t *out_len);
+int gpu_client_open_exclusive_api(int dev_idx,uint8_t api);
+void gpu_vk_scanout_drop(int owner);
 void gpu_scanout_drop(int owner);
 int gpu_present_lease_open(gpu_present *p, int dev, int mon);
 int gpu_present_lease_alive(gpu_present *p);
@@ -620,6 +652,17 @@ int gpu_present_open(gpu_present *p, const gpu_cube_opts *opts, uint32_t want_w,
 int gpu_present_frame(gpu_present *p, const uint32_t *rgba, uint32_t w, uint32_t h);
 void gpu_present_close(gpu_present *p);
 int gpu_present_zc_add(gpu_present *p, void *host_file, uint32_t host_gem, uint32_t pitch);
+/* Shared presentation lifecycle for trusted GL/Vulkan producers. With the
+ * private lease, call acquire before touching its target; show only AFTER
+ * GPU rendering completion. Producer serializes all access to this object.
+ * A successful show includes KMS completion; only the previous front is free.
+ * A failed submission or lost route revokes further acquisition; close lease.
+ * Legacy non-lease shell demos keep their existing show behavior. */
+/* Trusted renderer only: explicit linear XRGB8888, one GEM with known extent.
+ * Not an RMI operation. Failure never retries with an implicit modifier. */
+int gpu_present_zc_add_linear(gpu_present *p, void *host_file, uint32_t host_gem,
+                             uint64_t pitch, uint64_t offset, uint64_t allocation_size);
+int gpu_present_zc_acquire(gpu_present *p, int slot);
 int gpu_present_zc_show(gpu_present *p, int slot);
 void gpu_present_zc_reset(gpu_present *p);
 #define GPU_RESULT_HDR 4
@@ -632,6 +675,9 @@ void gpu_present_zc_reset(gpu_present *p);
 #define GPU_CMD_DRM_RANGE_LAST 0x40FF
 
 
+/* Numeric entries are ABI slots. Multiple slots can share the same actual
+ * GL entry point for compatibility; GPU_RETIRED_* denotes an unused slot
+ * whose number must not be recycled. */
 #define GPU_GL_CMD_LIST(X) \
  \
 X(GL_ACTIVE_TEXTURE, glActiveTexture) \
@@ -654,7 +700,7 @@ X(GL_CLIP_PLANE, glClipPlane) \
 X(GL_COLOR_MASK, glColorMask) \
 X(GL_COLOR_MATERIAL, glColorMaterial) \
 X(GL_CULL_FACE, glCullFace) \
-X(GL_DEPTH_BOUNDS, glDepthBounds) \
+X(GL_DEPTH_BOUNDS, glDepthBoundsdNV) \
 X(GL_DEPTH_FUNC, glDepthFunc) \
 X(GL_DEPTH_MASK, glDepthMask) \
 X(GL_DEPTH_RANGE, glDepthRange) \
@@ -1203,10 +1249,10 @@ X(GL_VERTEX_ATTRIB4S, glVertexAttrib4s) \
 X(GL_VERTEX_ATTRIB4SV, glVertexAttrib4sv) \
 X(GL_VERTEX_ATTRIB4BV, glVertexAttrib4bv) \
 X(GL_VERTEX_ATTRIB4UBV, glVertexAttrib4ubv) \
-X(GL_VERTEX_ATTRIB4UB, glVertexAttrib4ub) \
-X(GL_VERTEX_ATTRIB4UI, glVertexAttrib4ui) \
+X(GL_VERTEX_ATTRIB4UB, glVertexAttrib4Nub) \
+X(GL_VERTEX_ATTRIB4UI, glVertexAttribI4ui) \
 X(GL_VERTEX_ATTRIB4UIV, glVertexAttrib4uiv) \
-X(GL_VERTEX_ATTRIB4US, glVertexAttrib4us) \
+X(GL_VERTEX_ATTRIB4US, GPU_RETIRED_GL_VERTEX_ATTRIB4US) \
 X(GL_VERTEX_ATTRIB4USV, glVertexAttrib4usv) \
 X(GL_VERTEX_ATTRIB4NBV, glVertexAttrib4Nbv) \
 X(GL_VERTEX_ATTRIB4NIV, glVertexAttrib4Niv) \
@@ -1261,7 +1307,7 @@ X(GL_CLEAR_BUFFER_SUB_DATA, glClearBufferSubData) \
 X(GL_CLEAR_BUFFERF, glClearBufferfi) \
 X(GL_CLEAR_BUFFERFV, glClearBufferfv) \
 X(GL_CLEAR_BUFFERIV, glClearBufferiv) \
-X(GL_CLEAR_BUFFERSV, glClearBuffersv) \
+X(GL_CLEAR_BUFFERSV, GPU_RETIRED_GL_CLEAR_BUFFERSV) \
 X(GL_CLEAR_BUFFERUIV, glClearBufferuiv) \
 X(GL_DELETE_BUFFERS, glDeleteBuffers) \
 X(GL_GEN_BUFFERS, glGenBuffers) \
@@ -1290,7 +1336,7 @@ X(GL_VERTEX_ARRAY_VERTEX_BUFFER, glVertexArrayVertexBuffer) \
 X(GL_VERTEX_ARRAY_VERTEX_BUFFERS, glVertexArrayVertexBuffers) \
 X(GL_VERTEX_ARRAY_ELEMENT_BUFFER, glVertexArrayElementBuffer) \
 X(GL_BIND_VERTEX_BUFFERS, glBindVertexBuffers) \
-X(GL_VERTEX_DIVISOR, glVertexDivisor) \
+X(GL_VERTEX_DIVISOR, glVertexAttribDivisor) \
 X(GL_COLOR_POINTER, glColorPointer) \
 X(GL_EDGE_FLAG_POINTER, glEdgeFlagPointer) \
 X(GL_FOG_COORD_POINTER, glFogCoordPointer) \
@@ -1583,7 +1629,7 @@ X(GL_GET_TRANSFORM_FEEDBACK_VARYING, glGetTransformFeedbackVarying) \
 X(GL_GET_TRANSFORM_FEEDBACKIV, glGetTransformFeedbackiv) \
 X(GL_GET_TRANSFORM_FEEDBACKI_V, glGetTransformFeedbacki_v) \
 X(GL_GET_TRANSFORM_FEEDBACKI64_V, glGetTransformFeedbacki64_v) \
-X(GL_GET_TRANSFORM_FEEDBACK_BUFFERIV, glGetTransformFeedbackBufferiv) \
+X(GL_GET_TRANSFORM_FEEDBACK_BUFFERIV, glGetTransformFeedbackiv) \
 X(GL_GET_VERTEX_ARRAYIV, glGetVertexArrayiv) \
 X(GL_GET_VERTEX_ARRAY_INDEXEDIV, glGetVertexArrayIndexediv) \
 X(GL_GET_VERTEX_ARRAY_INDEXED64IV, glGetVertexArrayIndexed64iv) \
@@ -1619,6 +1665,8 @@ enum gpu_gl_cmd {
 #define GPU_CMD_GL_COUNT ((int)(GPU_CMD_GL_SENTINEL - GPU_CMD_GL_FIRST))
 
 
+/* GPU_RETIRED_* slots never name a driver entry point. Keep their enum
+ * constants and positions for compatibility with existing binary encodings. */
 #define GPU_VK_CMD_LIST(X) \
  \
 X(VK_CREATE_INSTANCE, vkCreateInstance) \
@@ -1684,7 +1732,7 @@ X(VK_GET_DEVICE_IMAGE_SPARSE_MEMORY_REQUIREMENTS, vkGetDeviceImageSparseMemoryRe
 X(VK_GET_BUFFER_DEVICE_ADDRESS, vkGetBufferDeviceAddress) \
 X(VK_GET_DEVICE_MEMORY_OPAQUE_CAPTURE_ADDRESS, vkGetDeviceMemoryOpaqueCaptureAddress) \
 X(VK_GET_BUFFER_OPAQUE_CAPTURE_ADDRESS, vkGetBufferOpaqueCaptureAddress) \
-X(VK_GET_PHYSICAL_DEVICE_CALIBRATED_TIMESTAMPS_EXT, vkGetPhysicalDeviceCalibratedTimestampsEXT) \
+X(VK_GET_PHYSICAL_DEVICE_CALIBRATED_TIMESTAMPS_EXT, GPU_RETIRED_VK_GET_PHYSICAL_DEVICE_CALIBRATED_TIMESTAMPS_EXT) \
  \
 X(VK_CREATE_BUFFER, vkCreateBuffer) \
 X(VK_DESTROY_BUFFER, vkDestroyBuffer) \
@@ -1720,7 +1768,7 @@ X(VK_CREATE_FENCE, vkCreateFence) \
 X(VK_DESTROY_FENCE, vkDestroyFence) \
 X(VK_RESET_FENCES, vkResetFences) \
 X(VK_GET_FENCE_STATUS, vkGetFenceStatus) \
-X(VK_SIGNAL_FENCE, vkSignalFence) \
+X(VK_SIGNAL_FENCE, GPU_RETIRED_VK_SIGNAL_FENCE) \
 X(VK_CREATE_SEMAPHORE, vkCreateSemaphore) \
 X(VK_DESTROY_SEMAPHORE, vkDestroySemaphore) \
 X(VK_GET_SEMAPHORE_COUNTER_VALUE, vkGetSemaphoreCounterValue) \
@@ -1874,7 +1922,8 @@ X(VK_SET_DEBUG_UTILS_OBJECT_TAG_EXT, vkSetDebugUtilsObjectTagEXT) \
 X(VK_CREATE_DEBUG_UTILS_MESSENGER_EXT, vkCreateDebugUtilsMessengerEXT) \
 X(VK_DESTROY_DEBUG_UTILS_MESSENGER_EXT, vkDestroyDebugUtilsMessengerEXT) \
 X(VK_SUBMIT_DEBUG_UTILS_MESSAGE_EXT, vkSubmitDebugUtilsMessageEXT) \
-X(VK_DESTROY_SURFACE_KHR, vkDestroySurfaceKHR)
+X(VK_DESTROY_SURFACE_KHR, vkDestroySurfaceKHR) \
+X(VK_WAIT_FOR_FENCES, vkWaitForFences)
 
 enum gpu_vk_cmd {
     GPU_CMD_VK_NONE = GPU_CMD_VK_FIRST - 1,

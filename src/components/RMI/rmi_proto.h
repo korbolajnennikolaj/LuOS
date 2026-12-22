@@ -61,10 +61,12 @@ enum rmi_op {
     RMI_OP_STREAM_READ = 40,
     RMI_OP_STREAM_CLOSE = 41,
     RMI_OP_SHARED_VIEW = 48, /* metadata only; returns a full-width scalar */
+    RMI_OP_GPU_DMA_VIEW = 49,
     RMI_OP__MAX
 };
 
 enum rmi_shared_op { RMI_SHARED_CREATE = 0, RMI_SHARED_RO = 1, RMI_SHARED_RW = 2 };
+enum rmi_gpu_dma_op { RMI_GPU_DMA_ALLOC=0, RMI_GPU_DMA_MAP, RMI_GPU_DMA_BEGIN, RMI_GPU_DMA_END, RMI_GPU_DMA_RELEASE, RMI_GPU_DMA_SIZE, RMI_GPU_DMA_PITCH };
 #define RMI_SHARED_PAGE 4096u
 
 struct rmi_msg {

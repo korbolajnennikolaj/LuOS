@@ -5,6 +5,12 @@
 #include "drivers/GPU/gpu_core.h"
 #include "drivers/GPU/gpu_demo_math.h"
 #include "drivers/GPU/mesa.h"
+#include "drivers/GPU/mesa_sigs.h"
+#include "drivers/GPU/gpu_gl_surface_context.h"
+#include "drivers/GPU/gpu_gl_dma.h"
+/* Optional managed DMA resource provider; host executable unit tests can
+ * omit it, the kernel links the real implementation. */
+extern bool gpu_gl_dmabufs_drop(int owner,int64_t session,bool host_alive) __attribute__((weak));
 #include "drivers/GPU/mesa_gl_defs.h"
 
 #include "components/Memory/heap.h"
@@ -147,6 +153,7 @@ static void gls_delete(struct gls *g, uint16_t op, uint32_t *name) {
 
 static int gls_check(struct gls *g, const char *what) {
     if (gls_res(g, GPU_CMD_GL_GET_ERROR, GLS_A0, NULL, 0, 8)) return GLS_ERR;
+    if (g->epoch && g->rlen<4) {gls_fail(g,"missing GL error result");return GLS_ERR;}
     uint32_t e = gls_ret32(g);
     if (e != 0) {
         snprintf(g->err, sizeof(g->err), "%s: glGetError=0x%x", what, e);
@@ -270,7 +277,7 @@ static int gls_setup_fbo(struct gls *g, uint32_t w, uint32_t h, struct gls_fbo *
     if (gls_one(g, GPU_CMD_GL_TEX_PARAMETERI, GLS_A(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR)))
         return GLS_ERR;
 
-    uint64_t texargs[6] = {GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0};
+    uint64_t texargs[9] = {GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0};
     uint64_t extra[3] = {GL_RGBA, GL_UNSIGNED_BYTE, 0xFFFE};
     if (gpu_cmd_begin(g->cl)) return GLS_ERR;
     if (gls_put(g, GPU_CMD_GL_TEX_IMAGE2D, 9, texargs, extra, sizeof(extra))) return GLS_ERR;
@@ -460,19 +467,15 @@ fail:
     return GLS_ERR;
 }
 
-static int gls_zc_bind(struct gls *g, struct gls_zc *z) {
+static int gls_zc_bind(struct gls *g, gpu_present *pt, struct gls_zc *z) {
+    if (pt->lease_card && gpu_present_zc_acquire(pt, z->slot[z->cur])) {
+        gls_fail(g, "scanout acquire");
+        return GLS_ERR;
+    }
     return gls_put(g, GPU_CMD_GL_BIND_FRAMEBUFFER, GLS_A(GL_FRAMEBUFFER, z->copy ? z->rfbo : z->fbo[z->cur]), NULL, 0);
 }
 
-static int gls_zc_show(struct gls *g, gpu_present *pt, struct gls_zc *z) {
-    if (z->copy) {
-        if (gls_put(g, GPU_CMD_GL_BIND_FRAMEBUFFER, GLS_A(GL_READ_FRAMEBUFFER, z->rfbo), NULL, 0)) return GLS_ERR;
-        if (gls_put(g, GPU_CMD_GL_BIND_FRAMEBUFFER, GLS_A(GL_DRAW_FRAMEBUFFER, z->fbo[z->cur]), NULL, 0))
-            return GLS_ERR;
-        uint64_t blit_tail[4] = {z->w, z->h, GL_COLOR_BUFFER_BIT, GL_NEAREST};
-        if (gls_put(g, GPU_CMD_GL_BLIT_FRAMEBUFFER, GLS_A(0, 0, z->w, z->h, 0, 0), blit_tail, sizeof(blit_tail)))
-            return GLS_ERR;
-    }
+static int gls_zc_finish(struct gls *g, gpu_present *pt, struct gls_zc *z) {
     if (gls_put(g, GPU_CMD_GL_FINISH, GLS_A0, NULL, 0)) return GLS_ERR;
     if (gls_flush(g, GLS_FRAME_TIMEOUT_MS)) return GLS_ERR;
     if (pt->lease_card && gls_check(g, "render/finish")) return GLS_ERR;
@@ -484,6 +487,18 @@ static int gls_zc_show(struct gls *g, gpu_present *pt, struct gls_zc *z) {
     return GLS_OK;
 }
 
+static int gls_zc_show(struct gls *g, gpu_present *pt, struct gls_zc *z) {
+    if (z->copy) {
+        if (gls_put(g, GPU_CMD_GL_BIND_FRAMEBUFFER, GLS_A(GL_READ_FRAMEBUFFER, z->rfbo), NULL, 0)) return GLS_ERR;
+        if (gls_put(g, GPU_CMD_GL_BIND_FRAMEBUFFER, GLS_A(GL_DRAW_FRAMEBUFFER, z->fbo[z->cur]), NULL, 0))
+            return GLS_ERR;
+        uint64_t blit_tail[4] = {z->w, z->h, GL_COLOR_BUFFER_BIT, GL_NEAREST};
+        if (gls_put(g, GPU_CMD_GL_BLIT_FRAMEBUFFER, GLS_A(0, 0, z->w, z->h, 0, 0), blit_tail, sizeof(blit_tail)))
+            return GLS_ERR;
+    }
+    return gls_zc_finish(g, pt, z);
+}
+
 /* Deliberately small native API, not an unrestricted GL command decoder.
  * BO, EGLImage, FB, VBO, shader and DRM file names never leave the kernel. */
 static struct {
@@ -492,9 +507,14 @@ static struct {
     gpu_present pt;
     uint64_t dpy, boot_ctx, private_ctx;
     uint32_t vs, fs, prog, vbo;
+    struct gls_fbo rgba;
+    int rgba_w, rgba_h, next_y;
     int64_t h;
     int pid;
     bool reset_host;
+    bool surface, acquired, scissor, srgb;
+    uint32_t draw_fbo, read_fbo, bound_rb;
+    uint32_t app_fbo[64], app_rb[64];
 } lease;
 static int lease_gate;
 static int64_t lease_serial; /* never wrap or reuse */
@@ -503,16 +523,18 @@ static void enter_lease(void) {
 }
 static void leave_lease(void) { __atomic_store_n(&lease_gate, 0, __ATOMIC_RELEASE); }
 
-/* New, unshared context: prior clients' GL masks, arrays and object names
- * must not affect a native frame. The Mesa host dispatches both calls on
- * its single render thread, just as in the bootstrap sequence. */
+/* A fresh, unshared context isolates native frames from other clients' GL
+ * masks, arrays and object names. The Mesa host dispatches context creation
+ * and binding on its single render thread. */
 static bool lease_context(bool create) {
     struct mesa_dc *d = mesa_dc_new();
     if (!d) return false;
     int a, b;
     if (create) {
         uint32_t end = 0x3038; /* EGL_NONE */
-        uint32_t off = mesa_dc_in(d, &end, sizeof(end));
+        uint32_t off = lease.surface ?
+            mesa_dc_in(d,gpu_gl_surface_context_attrs,sizeof(gpu_gl_surface_context_attrs)) :
+            mesa_dc_in(d,&end,sizeof(end));
         a = mesa_dc_call(d, "eglCreateContext", 4, (uint64_t[]){lease.dpy,0,0,off}, 1u<<3, 0);
         b = mesa_dc_call(d, "eglMakeCurrent", 4, (uint64_t[]){lease.dpy,0,0,0}, 0, 1u<<3);
     } else {
@@ -531,7 +553,11 @@ static int lease_destroy(void) {
     int status = gpu_present_lease_close(&lease.pt);
     if (g->cl >= 0) {
         gpu_cmd_abort(g->cl); /* harmless if there is no unfinished CPU batch */
+        bool host_alive = !lease.reset_host && g->epoch && mesa_ready() && g->epoch == mesa_epoch_get();
+        if (lease.surface && lease.h && gpu_gl_dmabufs_drop &&
+            !gpu_gl_dmabufs_drop(lease.pid,lease.h,host_alive)) lease.reset_host=true;
         if (!lease.reset_host && g->epoch && mesa_ready() && g->epoch == mesa_epoch_get()) {
+            if (lease.rgba.tex || lease.rgba.fbo) gls_free_fbo(g, &lease.rgba);
             gls_zc_free(g, &lease.z);
             gls_one(g, GPU_CMD_GL_USE_PROGRAM, GLS_A(0));
             gls_delete(g, GPU_CMD_GL_DELETE_BUFFERS, &lease.vbo);
@@ -545,6 +571,8 @@ static int lease_destroy(void) {
         gpu_client_close(g->cl);
     }
     if (g->epoch) mesa_unpin_host();
+    memset(&lease.rgba, 0, sizeof(lease.rgba));
+    lease.rgba_w = lease.rgba_h = lease.next_y = 0;
     lease.h = 0;
     __atomic_store_n(&lease.pid, 0, __ATOMIC_RELEASE);
     return status;
@@ -573,7 +601,7 @@ void gpu_scanout_drop(int owner) {
     leave_lease();
 }
 
-int gpu_scanout_open(int owner, int dev, int mon, int64_t *handle, int *mode, int *w, int *h) {
+static int lease_open(int owner, int dev, int mon, bool surface, int64_t *handle, int *mode, int *w, int *h) {
     static const char vs[] = "#version 120\nattribute vec2 pos; attribute vec4 col; varying vec4 c;"
         "void main(){c=col;gl_Position=vec4(pos,0.,1.);}";
     static const char fs[] = "#version 120\nvarying vec4 c; void main(){gl_FragColor=c;}";
@@ -586,6 +614,9 @@ int gpu_scanout_open(int owner, int dev, int mon, int64_t *handle, int *mode, in
     lease.reset_host = false;
     lease.private_ctx = 0;
     lease.prog = lease.vbo = lease.vs = lease.fs = 0;
+    lease.surface=surface;lease.acquired=lease.scissor=lease.srgb=false;
+    lease.draw_fbo=lease.read_fbo=lease.bound_rb=0;
+    memset(lease.app_fbo,0,sizeof(lease.app_fbo));memset(lease.app_rb,0,sizeof(lease.app_rb));
     lease.g.cl = -1;
     __atomic_store_n(&lease.pid, owner, __ATOMIC_RELEASE);
     int rc = gpu_present_lease_open(&lease.pt, dev, mon);
@@ -597,8 +628,27 @@ int gpu_scanout_open(int owner, int dev, int mon, int64_t *handle, int *mode, in
     struct gls *g = &lease.g;
     rc = GPU_ERR_UNSUPPORTED;
     lease.dpy = mc.dpy; lease.boot_ctx = mc.ctx;
-    if (!lease_context(true) || gls_zc_setup(g, &lease.pt, &lease.z) ||
-        gls_shader(g, GL_VERTEX_SHADER, vs, &lease.vs) || gls_shader(g, GL_FRAGMENT_SHADER, fs, &lease.fs) ||
+    if (!lease_context(true)) goto fail;
+    if (surface) {
+        /* Pointer offsets for GL vertex arrays/elements are safe only in a
+         * real core profile (client-memory arrays are forbidden). */
+        if (gls_res(g,GPU_CMD_GL_GET_INTEGERV,GLS_A(GL_CONTEXT_PROFILE_MASK,0),NULL,0,8) ||
+            g->rlen<4 || !(gls_ret32(g)&GL_CONTEXT_CORE_PROFILE_BIT) ||
+            gls_res(g,GPU_CMD_GL_GET_INTEGERV,GLS_A(GL_MAJOR_VERSION,0),NULL,0,8) ||
+            g->rlen<4 || gls_ret32(g)<3) goto fail;
+        bool version3=gls_ret32(g)==3;
+        if (gls_res(g,GPU_CMD_GL_GET_INTEGERV,GLS_A(GL_MINOR_VERSION,0),NULL,0,8) ||
+            g->rlen<4 || (version3&&gls_ret32(g)<3) ||
+            gls_res(g,GPU_CMD_GL_GET_INTEGERV,GLS_A(GL_CONTEXT_FLAGS,0),NULL,0,8) ||
+            g->rlen<4 || !(gls_ret32(g)&GL_CONTEXT_FLAG_ROBUST_ACCESS_BIT) ||
+            gls_res(g,GPU_CMD_GL_GET_INTEGERV,GLS_A(GL_RESET_NOTIFICATION_STRATEGY,0),NULL,0,8) ||
+            g->rlen<4 || gls_ret32(g)!=GL_LOSE_CONTEXT_ON_RESET ||
+            gls_check(g,"GL context")) goto fail;
+    }
+    if (gls_zc_setup(g, &lease.pt, &lease.z)) goto fail;
+    if (surface && (gls_one(g,GPU_CMD_GL_BIND_RENDERBUFFER,GLS_A(GL_RENDERBUFFER,0)) ||
+        gls_one(g,GPU_CMD_GL_BIND_FRAMEBUFFER,GLS_A(GL_FRAMEBUFFER,0)) || gls_check(g,"surface namespace"))) goto fail;
+    if (!surface && (gls_shader(g, GL_VERTEX_SHADER, vs, &lease.vs) || gls_shader(g, GL_FRAGMENT_SHADER, fs, &lease.fs) ||
         gls_program(g, lease.vs, lease.fs, "pos\0col", 2, &lease.prog) ||
         gls_gen(g, GPU_CMD_GL_GEN_BUFFERS, &lease.vbo) ||
         gls_one(g, GPU_CMD_GL_BIND_BUFFER, GLS_A(GL_ARRAY_BUFFER, lease.vbo)) ||
@@ -607,7 +657,7 @@ int gpu_scanout_open(int owner, int dev, int mon, int64_t *handle, int *mode, in
         gls_one(g, GPU_CMD_GL_ENABLE_VERTEX_ATTRIB_ARRAY, GLS_A(1)) ||
         gls_one(g, GPU_CMD_GL_VERTEX_ATTRIB_POINTER, GLS_A(0, 2, GL_SHORT, 1, 8, 0)) ||
         gls_one(g, GPU_CMD_GL_VERTEX_ATTRIB_POINTER, GLS_A(1, 4, GL_UNSIGNED_BYTE, 1, 8, 4)) ||
-        gls_check(g, "scanout pipeline")) goto fail;
+        gls_check(g, "scanout pipeline"))) goto fail;
     lease.h = ++lease_serial;
     if (!task_create_ex("scanout-watch", lease_watch, (void *)(uintptr_t)lease.h, PRIO_DEFAULT, -1, 64*1024)) {
         rc = GPU_ERR_NOMEM; goto fail;
@@ -622,16 +672,217 @@ fail:
     return rc;
 }
 
+int gpu_scanout_open(int owner,int dev,int mon,int64_t *h,int *mode,int *w,int *height) {
+    return lease_open(owner,dev,mon,false,h,mode,w,height);
+}
+int gpu_gl_surface_open(int owner,int dev,int mon,int64_t *h,int *mode,int *w,int *height) {
+    return lease_open(owner,dev,mon,true,h,mode,w,height);
+}
+
+static bool surface_owned(int owner,int64_t h) {
+    return owner>0 && h>0 && lease.pid==owner && lease.h==h && lease.surface;
+}
+static bool surface_alive(void) {
+    return gpu_present_lease_alive(&lease.pt) && mesa_ready() && lease.g.epoch==mesa_epoch_get();
+}
+static int surface_broken(void) {
+    lease.reset_host=true;lease_destroy();return GPU_ERR_DRM;
+}
+static uint32_t surface_default(void) {
+    return lease.z.copy ? lease.z.rfbo : lease.z.fbo[lease.z.cur];
+}
+/* Trusted DMA-backed source operations use exactly the same owner gate as
+ * all surface commands. No private GL/FBO/GBM pointer is an RMI result. */
+int gpu_gl_dma_session_enter(int owner,int64_t session,bool acquired,struct gpu_gl_dma_session_view *out) {
+    if (!out) return GPU_ERR_PARAM;
+    enter_lease();
+    if (!surface_owned(owner,session) || (acquired && !lease.acquired)) {
+        leave_lease();return GPU_ERR_STATE;
+    }
+    if (!surface_alive() || lease.reset_host || !lease.private_ctx) {
+        int r=surface_broken();leave_lease();return r;
+    }
+    struct mesa_card_ctx mc;
+    if (!mesa_card_context(&mc) || mc.dev_idx!=lease.pt.dev_idx || mc.dpy!=lease.dpy) {
+        int r=surface_broken();leave_lease();return r;
+    }
+    *out=(struct gpu_gl_dma_session_view){.owner=owner,.session=session,.epoch=lease.g.epoch,
+        .width=lease.pt.fb_w,.height=lease.pt.fb_h,.target_fbo=acquired?surface_default():0,
+        .gbm=mc.gbm,.dpy=lease.dpy};
+    return GPU_OK;
+}
+void gpu_gl_dma_session_poison(void) {lease.reset_host=true;}
+void gpu_gl_dma_session_leave(void) {
+    if (lease.surface && lease.h && lease.reset_host) (void)lease_destroy();
+    leave_lease();
+}
+static bool surface_name(const uint32_t *names,uint64_t name) {
+    if (!name || name>UINT32_MAX) return false;
+    for (unsigned i=0;i<64;i++) if (names[i]==name) return true;
+    return false;
+}
+static int surface_free_name(const uint32_t *names) {
+    for (int i=0;i<64;i++) if (!names[i]) return i;
+    return -1;
+}
+static void surface_forget(uint32_t *names,uint32_t name) {
+    for (unsigned i=0;i<64;i++) if (names[i]==name) names[i]=0;
+}
+static bool surface_target(uint64_t t) {
+    return t==GL_FRAMEBUFFER || t==GL_READ_FRAMEBUFFER || t==GL_DRAW_FRAMEBUFFER;
+}
+static uint32_t surface_bound(uint64_t t) {
+    return t==GL_READ_FRAMEBUFFER ? lease.read_fbo : lease.draw_fbo;
+}
+
+int gpu_gl_surface_acquire(int owner,int64_t h) {
+    enter_lease();
+    int r=GPU_ERR_STATE;
+    struct gls *g=&lease.g;
+    if (surface_owned(owner,h) && !lease.acquired) {
+        if (!surface_alive() || gpu_cmd_begin(g->cl) || gls_zc_bind(g,&lease.pt,&lease.z) ||
+            gls_flush(g,GLS_FRAME_TIMEOUT_MS) || gls_check(g,"surface acquire")) r=surface_broken();
+        else {lease.draw_fbo=lease.read_fbo=0;lease.acquired=true;r=GPU_OK;}
+    }
+    leave_lease();return r;
+}
+
+int gpu_gl_surface_present(int owner,int64_t h) {
+    enter_lease();
+    int r=GPU_ERR_STATE;
+    struct gls *g=&lease.g;
+    if (surface_owned(owner,h) && lease.acquired) {
+        if (!surface_alive() || gpu_cmd_begin(g->cl) ||
+            (lease.z.copy && lease.scissor && gls_put(g,GPU_CMD_GL_DISABLE,GLS_A(GL_SCISSOR_TEST),NULL,0)) ||
+            (lease.z.copy && lease.srgb && gls_put(g,GPU_CMD_GL_DISABLE,GLS_A(GL_FRAMEBUFFER_SRGB),NULL,0)) ||
+            gls_zc_show(g,&lease.pt,&lease.z) ||
+            (lease.z.copy && lease.scissor && gls_one(g,GPU_CMD_GL_ENABLE,GLS_A(GL_SCISSOR_TEST))) ||
+            (lease.z.copy && lease.srgb && gls_one(g,GPU_CMD_GL_ENABLE,GLS_A(GL_FRAMEBUFFER_SRGB)))) r=surface_broken();
+        else {lease.acquired=false;r=GPU_OK;}
+    }
+    leave_lease();return r;
+}
+
+/* Guard the kernel-owned framebuffer/renderbuffer names. The RMI layer has
+ * already proved the exact typed layout of each command; no public client
+ * ID or unrestricted Mesa method is issued for this private session. */
+int gpu_gl_surface_command(int owner,int64_t h,uint16_t op,uint8_t argc,uint64_t *a,
+    const void *payload,uint16_t plen,uint16_t cap,void *out,uint16_t *out_len) {
+    if (!a || !out || !out_len || op<GPU_CMD_GL_FIRST || op>=GPU_CMD_GL_FIRST+GPU_CMD_GL_COUNT || cap<GPU_RESULT_HDR || cap>4096) return GPU_ERR_PARAM;
+    enter_lease();
+    int r=GPU_ERR_STATE, add=-1;uint32_t *names=NULL,logical=0,deleted=0;
+    struct gls *g=&lease.g;
+    if (!surface_owned(owner,h) || !lease.acquired) goto done;
+    if (!surface_alive()) {r=surface_broken();goto done;}
+    switch(op) {
+    case GPU_CMD_GL_VERTEX_ATTRIB_POINTER:
+    case GPU_CMD_GL_DRAW_ELEMENTS: {
+        /* Do not rely solely on core-profile client-memory prohibition.
+         * Verify an actual local VBO/EBO is bound before passing any offset. */
+        bool indexed=op==GPU_CMD_GL_DRAW_ELEMENTS;
+        uint32_t binding=indexed?GL_ELEMENT_ARRAY_BUFFER_BINDING:GL_ARRAY_BUFFER_BINDING;
+        uint32_t target=indexed?GL_ELEMENT_ARRAY_BUFFER:GL_ARRAY_BUFFER;
+        uint64_t offset=indexed?a[3]:a[5];
+        if (gls_res(g,GPU_CMD_GL_GET_INTEGERV,GLS_A(binding,0),NULL,0,8) || g->rlen<4) {
+            r=surface_broken();goto done;
+        }
+        uint32_t bound=gls_ret32(g);
+        if (gls_check(g,"surface buffer binding")) {r=surface_broken();goto done;}
+        if (!bound) goto invalid;
+        if (gls_res(g,GPU_CMD_GL_GET_BUFFER_PARAMETERI64V,GLS_A(target,GL_BUFFER_SIZE,0),NULL,0,8) ||
+            g->rlen<8) {r=surface_broken();goto done;}
+        uint64_t size=g->r64,need=0;
+        if (indexed) need=a[1]*(a[2]==GL_UNSIGNED_INT?4u:(a[2]==GL_UNSIGNED_SHORT?2u:1u));
+        if (gls_check(g,"surface buffer extent")) {r=surface_broken();goto done;}
+        if (size>INT64_MAX || offset>size || need>size-offset) goto invalid;
+        break;
+    }
+    case GPU_CMD_GL_BIND_FRAMEBUFFER:
+        if (!surface_target(a[0]) || (a[1]&&!surface_name(lease.app_fbo,a[1]))) goto invalid;
+        logical=(uint32_t)a[1];if (!logical) a[1]=surface_default();
+        break;
+    case GPU_CMD_GL_BIND_RENDERBUFFER:
+        if (a[0]!=GL_RENDERBUFFER || (a[1]&&!surface_name(lease.app_rb,a[1]))) goto invalid;
+        break;
+    case GPU_CMD_GL_RENDERBUFFER_STORAGE:
+        if (!surface_name(lease.app_rb,lease.bound_rb)) goto invalid;
+        break;
+    case GPU_CMD_GL_FRAMEBUFFER_RENDERBUFFER:
+        if (!surface_target(a[0]) || !surface_bound(a[0]) ||
+            a[2]!=GL_RENDERBUFFER || (a[3]&&!surface_name(lease.app_rb,a[3]))) goto invalid;
+        break;
+    case GPU_CMD_GL_FRAMEBUFFER_TEXTURE2D:
+        if (!surface_target(a[0]) || !surface_bound(a[0]) || a[2]!=GL_TEXTURE_2D) goto invalid;
+        break;
+    case GPU_CMD_GL_GEN_FRAMEBUFFERS:
+    case GPU_CMD_GL_GEN_RENDERBUFFERS:
+        names=op==GPU_CMD_GL_GEN_FRAMEBUFFERS?lease.app_fbo:lease.app_rb;
+        add=surface_free_name(names);if (add<0) {r=GPU_ERR_BUSY;goto done;}
+        break;
+    case GPU_CMD_GL_DELETE_FRAMEBUFFERS:
+    case GPU_CMD_GL_DELETE_RENDERBUFFERS:
+        names=op==GPU_CMD_GL_DELETE_FRAMEBUFFERS?lease.app_fbo:lease.app_rb;
+        if (plen!=4 || !payload) goto invalid;
+        memcpy(&deleted,payload,4);
+        if (!surface_name(names,deleted)) goto invalid;
+        /* Deleting bound FBO would rebind actual GL 0 rather than our
+         * logical default; require explicit unbind first. */
+        if (op==GPU_CMD_GL_DELETE_FRAMEBUFFERS &&
+            (deleted==lease.read_fbo || deleted==lease.draw_fbo)) goto invalid;
+        break;
+    case GPU_CMD_GL_DRAW_BUFFER:
+    case GPU_CMD_GL_READ_BUFFER:
+        /* COLOR_ATTACHMENT0 is the only supported default-buffer selector.
+         * Translate GL_BACK for ordinary GL applications. */
+        if (!(op==GPU_CMD_GL_DRAW_BUFFER?lease.draw_fbo:lease.read_fbo)) {
+            if (a[0]==GL_BACK) a[0]=GL_COLOR_ATTACHMENT0;
+            if (a[0]!=GL_COLOR_ATTACHMENT0) goto invalid;
+        }
+        break;
+    default:break;
+    }
+    if (gpu_cmd_begin(g->cl) || gpu_cmd_gl(g->cl,op,argc,a,payload,plen,cap) ||
+        gls_flush(g,GLS_FRAME_TIMEOUT_MS) ||
+        gpu_result(g->cl,0,out,cap-GPU_RESULT_HDR,out_len) || *out_len>cap-GPU_RESULT_HDR ||
+        gls_check(g,"surface GL command")) {r=surface_broken();goto done;}
+    const struct mesa_gl_sig *sig=&mesa_gl_sigs[op-GPU_CMD_GL_FIRST];
+    uint16_t expected=sig->out_kind==M_OUT_SRCS?0:cap-GPU_RESULT_HDR;
+    if (*out_len!=expected) {r=surface_broken();goto done;}
+    if (add>=0) {
+        uint32_t name=0;
+        if (*out_len!=4) {r=surface_broken();goto done;}
+        memcpy(&name,out,4);
+        if (!name || surface_name(names,name)) {r=surface_broken();goto done;}
+        names[add]=name;
+    }
+    if (deleted) {
+        surface_forget(names,deleted);
+        if (op==GPU_CMD_GL_DELETE_RENDERBUFFERS && lease.bound_rb==deleted) lease.bound_rb=0;
+    }
+    if (op==GPU_CMD_GL_BIND_RENDERBUFFER) lease.bound_rb=(uint32_t)a[1];
+    if (op==GPU_CMD_GL_BIND_FRAMEBUFFER) {
+        if (a[0]!=GL_DRAW_FRAMEBUFFER) lease.read_fbo=logical;
+        if (a[0]!=GL_READ_FRAMEBUFFER) lease.draw_fbo=logical;
+    }
+    if (op==GPU_CMD_GL_ENABLE || op==GPU_CMD_GL_DISABLE) {
+        if (a[0]==GL_SCISSOR_TEST) lease.scissor=op==GPU_CMD_GL_ENABLE;
+        if (a[0]==GL_FRAMEBUFFER_SRGB) lease.srgb=op==GPU_CMD_GL_ENABLE;
+    }
+    r=GPU_OK;goto done;
+invalid:r=GPU_ERR_PARAM;
+done:leave_lease();return r;
+}
+
 int gpu_scanout_frame(int owner, int64_t handle, uint32_t rgb, const void *v, uint32_t bytes) {
     if (owner <= 0 || handle <= 0 || rgb > 0xffffff || bytes > 12288 || bytes % 24 || (!v && bytes))
         return GPU_ERR_PARAM;
     enter_lease();
     int r = GPU_ERR_STATE;
-    if (owner != lease.pid || handle != lease.h) goto out;
+    if (owner != lease.pid || handle != lease.h || lease.surface) goto out;
     struct gls *g = &lease.g;
     r = GPU_ERR_DRM;
     if (!gpu_present_lease_alive(&lease.pt) || !mesa_ready() || mesa_epoch_get() != g->epoch ||
-        gpu_cmd_begin(g->cl) || gls_zc_bind(g, &lease.z) ||
+        gpu_cmd_begin(g->cl) || gls_zc_bind(g, &lease.pt, &lease.z) ||
         gls_put(g, GPU_CMD_GL_CLEAR_COLOR, GLS_A(f32b(((rgb>>16)&255)/255.f), f32b(((rgb>>8)&255)/255.f),
                        f32b((rgb&255)/255.f), f32b(1.f)), NULL, 0) ||
         gls_put(g, GPU_CMD_GL_CLEAR, GLS_A(GL_COLOR_BUFFER_BIT), NULL, 0)) goto broken;
@@ -646,6 +897,72 @@ broken:
 out:
     leave_lease();
     return r;
+}
+
+/* Generic CPU producer. A small Mesa wire payload is reused only while
+ * holding the lease gate (never copy a whole frame into kernel memory). */
+#define RGBA_CHUNK 16384u
+static struct { uint64_t tail[3]; uint8_t px[RGBA_CHUNK]; } rgba_msg;
+int gpu_scanout_rgba_rows(int owner, int64_t h, int w, int height, int y, const void *rgba, uint32_t bytes) {
+    if (owner<=0 || h<=0 || !rgba || w<1 || w>2048 || height<1 || height>2048 ||
+        y<0 || y>=height || !bytes || bytes>RGBA_CHUNK || bytes%(4u*(unsigned)w)) return GPU_ERR_PARAM;
+    int rows=(int)(bytes/(4u*(unsigned)w));
+    if (rows>height-y) return GPU_ERR_PARAM;
+    enter_lease();
+    int r=GPU_ERR_STATE;
+    if (lease.pid!=owner || lease.h!=h || lease.surface) goto out;
+    struct gls *g=&lease.g;
+    if (!gpu_present_lease_alive(&lease.pt) || !mesa_ready() || mesa_epoch_get()!=g->epoch) goto broken;
+    /* Row zero explicitly begins or abandons a transaction. No stale strips. */
+    if (y && (w!=lease.rgba_w || height!=lease.rgba_h || y!=lease.next_y)) {r=GPU_ERR_PARAM; goto out;}
+    if (!y) {
+        lease.next_y=0;
+        if (w!=lease.rgba_w || height!=lease.rgba_h) {
+            if (lease.rgba.tex || lease.rgba.fbo) gls_free_fbo(g,&lease.rgba);
+            if (gls_setup_fbo(g,w,height,&lease.rgba)) goto broken;
+            lease.rgba_w=w; lease.rgba_h=height;
+        }
+    }
+    rgba_msg.tail[0]=GL_RGBA; rgba_msg.tail[1]=GL_UNSIGNED_BYTE; rgba_msg.tail[2]=0;
+    memcpy(rgba_msg.px,rgba,bytes);
+    uint64_t a[9]={GL_TEXTURE_2D,0,0,(uint32_t)y,(uint32_t)w,(uint32_t)rows};
+    if (gpu_cmd_begin(g->cl) || gls_put(g,GPU_CMD_GL_BIND_TEXTURE,GLS_A(GL_TEXTURE_2D,lease.rgba.tex),NULL,0) ||
+        gls_put(g,GPU_CMD_GL_TEX_SUB_IMAGE2D,9,a,&rgba_msg,bytes+sizeof(rgba_msg.tail)) ||
+        gls_flush(g,GLS_TIMEOUT_MS)) goto broken;
+    lease.next_y=y+rows; r=GPU_OK; goto out;
+broken:
+    lease.reset_host=true; lease_destroy(); r=GPU_ERR_DRM;
+out:
+    leave_lease(); return r;
+}
+int gpu_scanout_rgba_show(int owner,int64_t h) {
+    if (owner<=0 || h<=0) return GPU_ERR_PARAM;
+    enter_lease();
+    int r=GPU_ERR_STATE;
+    if (lease.pid!=owner || lease.h!=h || lease.surface) goto out;
+    struct gls *g=&lease.g; struct gls_zc *z=&lease.z; gpu_present *pt=&lease.pt;
+    if (!gpu_present_lease_alive(pt) || !mesa_ready() || mesa_epoch_get()!=g->epoch) goto broken;
+    if (!lease.rgba_h || lease.next_y!=lease.rgba_h) {r=GPU_ERR_PARAM;goto out;}
+    uint32_t w=lease.rgba_w,ht=lease.rgba_h;
+    uint32_t dw=z->w,dh=(uint32_t)((uint64_t)dw*ht/w);
+    if (dh>z->h) {dh=z->h;dw=(uint32_t)((uint64_t)dh*w/ht);}
+    if (!dw || !dh) {r=GPU_ERR_PARAM;goto out;}
+    uint32_t x=(z->w-dw)/2,y=(z->h-dh)/2;
+    /* Sampling top-first input requires one Y inversion. Destination is the
+     * ACQUIRED scanout slot on both direct and nouveau blit paths. */
+    uint64_t blit[4]={x+dw,y,GL_COLOR_BUFFER_BIT,GL_NEAREST};
+    if (gpu_present_zc_acquire(pt,z->slot[z->cur]) || gpu_cmd_begin(g->cl) ||
+        gls_put(g,GPU_CMD_GL_BIND_FRAMEBUFFER,GLS_A(GL_DRAW_FRAMEBUFFER,z->fbo[z->cur]),NULL,0) ||
+        gls_put(g,GPU_CMD_GL_CLEAR_COLOR,GLS_A(0,0,0,f32b(1.f)),NULL,0) ||
+        gls_put(g,GPU_CMD_GL_CLEAR,GLS_A(GL_COLOR_BUFFER_BIT),NULL,0) ||
+        gls_put(g,GPU_CMD_GL_BIND_FRAMEBUFFER,GLS_A(GL_READ_FRAMEBUFFER,lease.rgba.fbo),NULL,0) ||
+        gls_put(g,GPU_CMD_GL_BLIT_FRAMEBUFFER,GLS_A(0,0,w,ht,x,y+dh),blit,sizeof(blit)) ||
+        gls_zc_finish(g,pt,z)) goto broken;
+    lease.next_y=0; r=GPU_OK;goto out;
+broken:
+    lease.reset_host=true; lease_destroy(); r=GPU_ERR_DRM;
+out:
+    leave_lease();return r;
 }
 
 int gpu_scanout_close(int owner, int64_t handle) {
@@ -753,7 +1070,7 @@ int gpu_gl_cube_run(const gpu_cube_opts *opts, uint32_t *frames_out, uint32_t *f
         dm_cube_mvp(mvp, (float)((now - t0) / 1000.0), pt.width, pt.height, 0);
 
         if (gpu_cmd_begin(g.cl)) break;
-        int r = zc.n ? gls_zc_bind(&g, &zc) : GLS_OK;
+        int r = zc.n ? gls_zc_bind(&g, &pt, &zc) : GLS_OK;
         r |= gls_put(&g, GPU_CMD_GL_CLEAR, GLS_A(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT), NULL, 0);
         r |= gls_put(&g, GPU_CMD_GL_UNIFORM_MATRIX4FV, GLS_A((uint32_t)mvp_loc, 1, 0, 0), mvp, sizeof(mvp));
         r |= gls_put(&g, GPU_CMD_GL_DRAW_ARRAYS, GLS_A(GL_TRIANGLES, 0, DEMO_CUBE_VERTS), NULL, 0);
@@ -1012,7 +1329,7 @@ int gpu_glxgears_run(const gpu_cube_opts *opts, uint32_t *frames_out, uint32_t *
         dm_mul(view, view, ry);
 
         if (gpu_cmd_begin(g.cl)) break;
-        int r = zc.n ? gls_zc_bind(&g, &zc) : GLS_OK;
+        int r = zc.n ? gls_zc_bind(&g, &pt, &zc) : GLS_OK;
         r |= gls_put(&g, GPU_CMD_GL_CLEAR, GLS_A(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT), NULL, 0);
         for (int gi = 0; gi < 3 && !r; gi++) {
             float mv[16], tr[16], rz[16];

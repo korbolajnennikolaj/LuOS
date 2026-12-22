@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 korbolajnennikolaj
 
+#include "drivers/GPU/gpu_dmaview.h"
 #include "rmi_internal.h"
 #include "components/Interruptions/isr.h"
 #include "components/Memory/heap.h"
@@ -543,7 +544,7 @@ static int handle(struct process *p, struct rmi_msg *m, uint8_t *buf) {
                 break;
             }
             int mr = mm_unmap(&p->mm, addr, len);
-            if (mr) r = RMI_ERR_INVAL;
+            if (mr) r = mr == -LX_EBUSY ? RMI_ERR_BUSY : RMI_ERR_INVAL;
             break;
         }
 
@@ -594,6 +595,7 @@ long rmi_doorbell(struct registers *r) {
     struct rmi_msg m;
     if (copy_from_user(&m, r->rdi, sizeof(m))) return RMI_ERR_INVAL;
     if (m.ver != RMI_MSG_VERSION) return RMI_ERR_INVAL;
+    if (m.op == RMI_OP_GPU_DMA_VIEW) return gpu_dmaview_dispatch(p, &m);
     if (m.op == RMI_OP_SHARED_VIEW) return rmi_shared_dispatch(p, &m);
     if (m.op >= RMI_OP_STREAM_CREATE && m.op <= RMI_OP_STREAM_CLOSE)
         return rmi_stream_dispatch(p, &m);

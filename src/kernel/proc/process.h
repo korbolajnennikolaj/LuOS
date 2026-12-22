@@ -39,7 +39,7 @@ static inline void kmutex_init(struct kmutex *m) { spin_lock_init(&m->lock); }
 void kmutex_lock(struct kmutex *m);
 static inline void kmutex_unlock(struct kmutex *m) { spin_unlock(&m->lock); }
 
-enum vma_kind { VMA_ANON = 0, VMA_FILE = 1, VMA_DEVICE = 2, VMA_SHARED = 3 };
+enum vma_kind { VMA_ANON = 0, VMA_FILE = 1, VMA_DEVICE = 2, VMA_SHARED = 3, VMA_DEVICE_PENDING = 4 };
 
 struct vma {
     uint64_t start;
@@ -52,6 +52,7 @@ struct vma {
     uint64_t file_off;
     uint64_t file_bytes;
     void *dev_ctx;
+    unsigned retained_faults; /* protects a retained device ctx during faults */
 };
 
 struct mm_device_hooks {
@@ -63,6 +64,12 @@ extern const struct mm_device_hooks *mm_device_hooks;
 struct mm;
 int mm_map_device(struct mm *mm, uint64_t addr, uint64_t len, uint32_t prot, uint32_t flags, void *dev_ctx,
                   uint64_t *out_addr);
+/* Retained DMA views reserve a protected DEVICE_PENDING VMA before invoking
+ * the driver. Commit in place (never unmap/free eagerly mapped device PFNs).
+ * Passing a NULL ctx aborts and drops the VMA charge. */
+int mm_prepare_device_ref(struct mm *mm,uint64_t len,struct ufile *file,uint64_t *out_addr);
+int mm_finish_device_ref(struct mm *mm,uint64_t addr,uint64_t len,uint32_t prot,
+                         struct ufile *file,void *ctx);
 int mm_reserve_range(struct mm *mm, uint64_t addr, uint64_t len, uint32_t flags, uint64_t *out_addr);
 
 struct mm {

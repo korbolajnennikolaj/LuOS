@@ -460,7 +460,9 @@ int main(void) {
                 if (mesa_trace_all && f < 12)
                     dprintf(2, "mesa-fix[%u] where=%u target=%08x kind=%u\n",
                             f, fx->where, fx->target, fx->target >> 31);
-                if (fx->target >> 31) {
+                if ((c->rsv & 0x40000000u) && fx->target == 0x7fffffffu) {
+                    uint64_t zero = 0; memcpy(blob + fx->where, &zero, 8);
+                } else if (fx->target >> 31) {
                     uint32_t count = fx->target & 0x7FFFFFFFu;
                     if (count > 4096) count = 4096;
                     if (fxheapn >= MESA_FIX_HEAP) {
@@ -517,6 +519,7 @@ int main(void) {
                             *(uint32_t *)(uintptr_t)(argv[1] + 28));
             }
             unsigned long r = call();
+
             if (mesa_trace_all && strstr(name, "Enumerate") && argc_ge(c, 2) && argv[1])
                 dprintf(2, "mesa-vk-count post *a1=%llu\n",
                         (unsigned long long)*(uint32_t *)(uintptr_t)argv[1]);
@@ -540,10 +543,18 @@ int main(void) {
         }
 
         uint16_t outn = 0;
+        uint32_t graph_fixbase = 0;
         outbuf = done_buf + sizeof(*dh) + (size_t)retcount * 8;
         size_t outcap = sizeof(done_buf) - (size_t)(outbuf - done_buf);
         for (int ci = 0; ci < hdr->calls && outn < 192; ci++) {
             struct mesa_call *c = &calls[ci];
+            /* Scrub graph pointers before publishing even after a failed
+             * trampoline or a missing function. Nulls were recorded too. */
+            if(c->rsv & 0x40000000u) {
+                uint64_t zero=0;
+                for(uint16_t j=0;j<c->nfix;++j)memcpy(blob+fix[graph_fixbase+j].where,&zero,8);
+            }
+            graph_fixbase+=c->nfix;
             for (uint16_t k = 0; k < c->nout && outn < 192; k++) {
                 struct mesa_out *o = &outs[outn];
                 uint8_t *src = blob + o->off;

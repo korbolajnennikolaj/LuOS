@@ -177,6 +177,7 @@ struct mesa_card_ctx {
 };
 bool mesa_card_context(struct mesa_card_ctx *out);
 void *mesa_host_drm_file(int fd);
+void *mesa_pinned_file_ref(int fd,uint32_t epoch);
 const char *mesa_renderer(void);
 
 #endif

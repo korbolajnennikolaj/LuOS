@@ -39,6 +39,9 @@ struct ufile {
     uint64_t ino;
     struct kmutex lock;
     void *priv;
+    /* Optional retained LX wrapper: owns release of the original LX file. */
+    void (*retained_release)(void *lx, void *cookie);
+    void *retained_cookie;
     char path[PROC_PATH_MAX];
 };
 
@@ -76,6 +79,10 @@ int vfs_devnode_count(void);
 const char *vfs_devnode_path(int index);
 
 struct ufile *vfs_wrap_lx_file(void *lx_file, uint32_t flags);
+/* Callback takes ownership of the LX ref when the last wrapper ref drops.
+ * Device VMAs retain this wrapper until a whole mapping is unmapped. */
+struct ufile *vfs_wrap_lx_file_retained(void *lx_file, uint32_t flags,
+        void (*release)(void *lx, void *cookie), void *cookie);
 void *vfs_ufile_lx(struct ufile *f);
 extern struct ufile vfs_reserved_fd;
 

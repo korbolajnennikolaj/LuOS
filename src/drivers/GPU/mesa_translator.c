@@ -424,8 +424,41 @@ static bool mesa_vk_walk(struct mesa_build *b, const uint8_t *payload, uint32_t 
     return true;
 }
 
+/* Graph v1 is a separate, validated ABI. The old raw and typed batch formats
+ * retain their existing layouts and behavior. */
+#include "../../../userspace/rmi/libc/include/rmi/vk_graph_wire.h"
+static bool mesa_compile_vk_graph(struct mesa_build *b, uint16_t ci, gpu_cmd_rec *rec,
+                                  const uint8_t *payload, uint32_t plen, uint16_t result_cap) {
+    const char *name=gpu_cmd_name(GPU_API_VULKAN,rec->opcode);
+    const struct vg_command *cmd=name?vg_command_find(name):NULL;
+    struct vg_plan plan;
+    if(!vg_validate(cmd,rec->args,rec->argc,payload,plen,&plan))return false;
+    uint32_t data_len=plen-8;
+    if(data_len+GPU_RESULT_HDR+(cmd->has_ret?8u:0u)>result_cap)return false;
+    uint32_t name_off=mb_put(b,name,(uint32_t)strlen(name)+1);
+    uint32_t base=mb_blob8(b,payload+8,data_len);
+    struct mesa_call *c=mb_call(b);if(!c || b->overflow)return false;
+    c->name_off=name_off;c->argc=cmd->argc;c->rsv=VG_GRAPH_FLAG;
+    uint16_t f0=b->fix_n;
+    for(unsigned i=0;i<cmd->argc;++i){
+        uint64_t a=rec->args[i];
+        if(cmd->a[i].kind==VG_SCALAR)c->args[i]=a;
+        else{c->args[i]=a?base+(uint32_t)a:0xfffe;c->fmask|=MESA_ACLS_PTR<<(2*i);}
+    }
+    for(unsigned i=0;i<plan.nf;++i){const struct vg_fix *f=plan.f+i;
+        if(!mb_fix(b,base+f->where,f->target?base+f->target:VG_NULL_FIX,MESA_FIX_BLOB))return false;
+    }
+    c->nfix=(uint16_t)(b->fix_n-f0);
+    struct mesa_outslot *out=b->slots+ci;
+    out->cmd_index=ci;out->result_off=rec->result_off;out->has_ret=cmd->has_ret;
+    out->nout=1;out->out_len[0]=(uint16_t)data_len;out->out_at[0]=mb_out(b,base,data_len,0xffff);
+    return !b->overflow;
+}
+
 static bool mesa_compile_vk(struct mesa_build *b, uint16_t cmd_index, gpu_cmd_rec *rec,
                             const uint8_t *payload, uint32_t payload_len, uint16_t result_cap) {
+    if(payload_len>=8 && vg_get(payload,4)==VG_MAGIC)
+        return mesa_compile_vk_graph(b,cmd_index,rec,payload,payload_len,result_cap);
     const struct mesa_vk_sig *sig = &mesa_vk_sigs[rec->opcode - GPU_CMD_VK_FIRST];
     if (!sig->argc || sig->argc > MESA_FMASK_ARGS) return false;
 
@@ -461,7 +494,13 @@ static bool mesa_compile_vk(struct mesa_build *b, uint16_t cmd_index, gpu_cmd_re
     os->has_ret = sig->has_ret;
     os->nout = 0;
     int count_area_arg = -1;
-    uint32_t count_area = 0;
+    uint32_t count_area = 0, typed_out_bytes = 0;
+    if (rec->opcode == GPU_CMD_VK_WAIT_FOR_FENCES) {
+        if (rec->argc != 5 || !rec->args[1] || rec->args[1] > GPU_BATCH_PAYLOAD / 8 ||
+            rec->args[2] >= payload_len - data_off ||
+            rec->args[1] * 8 > payload_len - data_off - rec->args[2] ||
+            rec->args[3] > 1 || rec->args[4] > MESA_VK_FENCE_WAIT_MAX_NS) return false;
+    }
 
     for (int i = 0; i < sig->argc && i < (int)(sizeof(sig->a) / sizeof(sig->a[0])); i++) {
         const struct mesa_vk_arg *a = &sig->a[i];
@@ -490,11 +529,66 @@ static bool mesa_compile_vk(struct mesa_build *b, uint16_t cmd_index, gpu_cmd_re
             } else {
             if (val > 0xFFFF) return false;
             if (val >= payload_len - data_off || payload_len <= data_off) return false;
+            if (base_kind == M_VA_PSCALAR_IN && a->fixed_len) {
+                uint64_t n = a->count_arg == MESA_SIG_NONE ? 1 : rec->args[a->count_arg];
+                if (n > (payload_len - data_off - val) / a->fixed_len) return false;
+            }
             c->args[i] = vk_data_base + (uint32_t)val;
             c->fmask |= MESA_ACLS_PTR << (2 * i);
             }
         } else if (base_kind == M_VA_POUT_HANDLE || base_kind == M_VA_POUT_STRUCT ||
                    base_kind == M_VA_PSCALAR_OUT) {
+            if (val & MESA_VK_TYPED_OUT) {
+                uint32_t off = (uint32_t)val;
+                uint32_t len = (uint32_t)((val & ~MESA_VK_TYPED_OUT) >> 32);
+                uint32_t elem = base_kind == M_VA_POUT_STRUCT && a->strct ? mesa_vk_structs[a->strct].size :
+                                base_kind == M_VA_PSCALAR_OUT ? (a->fixed_len ? a->fixed_len : 4) : 8;
+                uint32_t data_len = payload_len - data_off;
+                if (!elem || len < elem || len > MESA_OUT_AREA_MAX || off > data_len || len > data_len - off ||
+                    os->nout >= 2 || typed_out_bytes + len + GPU_RESULT_HDR + (sig->has_ret ? 8 : 0) > result_cap)
+                    return false;
+                uint64_t count = 1;
+                if (base_kind != M_VA_PSCALAR_OUT && a->count_arg != MESA_SIG_NONE) {
+                    if (a->count_arg >= i) return false;
+                    count = rec->args[a->count_arg];
+                } else if (base_kind != M_VA_PSCALAR_OUT && count_area_arg == i - 1 && count_area_arg >= 0) {
+                    uint32_t n = 0;
+                    memcpy(&n, b->blob + count_area, 4);
+                    count = n;
+                } else if (base_kind == M_VA_POUT_HANDLE && i == 2 &&
+                           (rec->opcode == GPU_CMD_VK_ALLOCATE_COMMAND_BUFFERS || rec->opcode == GPU_CMD_VK_ALLOCATE_DESCRIPTOR_SETS)) {
+                    uint64_t info = rec->args[1];
+                    uint32_t n = 0;
+                    if (info > data_len || data_len - info < 32) return false;
+                    memcpy(&n, payload + data_off + (uint32_t)info + (rec->opcode == GPU_CMD_VK_ALLOCATE_COMMAND_BUFFERS ? 28 : 24), 4);
+                    count = n;
+                }
+                if (count > MESA_OUT_AREA_MAX / elem || len != elem * (uint32_t)(count ? count : 1)) return false;
+                mb_align(b, 8);
+                uint32_t area = mb_put(b, payload + data_off + off, len);
+                if (b->overflow) return false;
+                if (base_kind == M_VA_POUT_STRUCT && a->strct) {
+                    const struct mesa_vk_struct *st = &mesa_vk_structs[a->strct];
+                    for (uint32_t at = 0; at < len; at += elem) {
+                        for (uint16_t j = 0; j < st->nfld; ++j) {
+                            const struct mesa_vk_fld *f = &st->flds[j];
+                            if (f->kind == M_VF_PTR) {
+                                uint64_t ptr = 0;
+                                if ((uint32_t)f->off + 8 > elem) return false;
+                                memcpy(&ptr, b->blob + area + at + f->off, 8);
+                                if (ptr) return false;
+                            }
+                        }
+                    }
+                }
+                c->args[i] = area;
+                c->fmask |= MESA_ACLS_PTR << (2 * i);
+                if (base_kind == M_VA_PSCALAR_OUT) { count_area_arg = i; count_area = area; }
+                os->out_len[os->nout] = len;
+                os->out_at[os->nout++] = mb_out(b, area, len, 0xFFFF);
+                typed_out_bytes += len;
+                continue;
+            }
             if (val == 0xFFFE || val == 0xFFFF) {
                 c->args[i] = val;
                 c->fmask |= MESA_ACLS_PTR << (2 * i);
@@ -510,7 +604,7 @@ static bool mesa_compile_vk(struct mesa_build *b, uint16_t cmd_index, gpu_cmd_re
             } else if (base_kind == M_VA_POUT_HANDLE) {
                 elem = 8;
             } else if (base_kind == M_VA_PSCALAR_OUT) {
-                out_len = 4;
+                out_len = a->fixed_len ? a->fixed_len : 4;
             }
             if (elem && a->count_arg == MESA_SIG_NONE && count_area_arg == i - 1) {
                 uint32_t n = 0;
@@ -1550,9 +1644,10 @@ bool mesa_card_context(struct mesa_card_ctx *out) {
     return out->drm_fd >= 0 && out->gbm && out->dpy && out->ctx;
 }
 
-void *mesa_host_drm_file(int fd) {
+static void *mesa_file_ref(int fd,uint32_t epoch) {
     uint64_t flags = spin_lock_irqsave(&mesa_host_proc_lock);
     struct process *p = mesa_host_proc;
+    if (epoch && (!host_pinned || epoch!=mesa_epoch || !mesa_ready())) p=NULL;
     if (p) __atomic_add_fetch(&p->refs, 1, __ATOMIC_ACQ_REL);
     spin_unlock_irqrestore(&mesa_host_proc_lock, flags);
     if (!p) return NULL;
@@ -1561,4 +1656,8 @@ void *mesa_host_drm_file(int fd) {
     if (f) ufile_put(f);
     proc_put(p);
     return lx;
+}
+void *mesa_host_drm_file(int fd) { return mesa_file_ref(fd,0); }
+void *mesa_pinned_file_ref(int fd,uint32_t epoch) {
+    return fd>=0 && epoch ? mesa_file_ref(fd,epoch) : NULL;
 }

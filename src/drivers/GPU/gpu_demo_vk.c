@@ -28,6 +28,7 @@
 #endif
 
 struct vks {
+    uint32_t timeout_ms;
     int cl;
     char err[160];
     uint8_t rbuf[720];
@@ -54,10 +55,11 @@ static int vks_one(struct vks *v, uint16_t op, uint8_t argc, const uint64_t *arg
     else
         enc = gpu_cmd_gl(v->cl, op, argc, args, payload, (uint16_t)payload_len, cap ? cap + 8 : 0);
     if (enc) {
+        gpu_cmd_abort(v->cl);
         if (!v->err[0]) snprintf(v->err, sizeof(v->err), "encode op 0x%x: %d", op, enc);
         return 1;
     }
-    if (vks_flush(v, 180000)) {
+    if (vks_flush(v,v->timeout_ms ? v->timeout_ms : 180000)) {
         size_t n = strlen(v->err);
         if (n + 16 < sizeof(v->err)) snprintf(v->err + n, sizeof(v->err) - n, " (op 0x%x)", op);
         return 1;
@@ -78,6 +80,19 @@ static uint64_t vks_r64(struct vks *v) {
     uint64_t r = 0;
     memcpy(&r, v->rbuf, 8);
     return r;
+}
+
+/* Transport completion does not imply VK_SUCCESS. Read the actual scalar
+ * from operations whose completion controls DMA-buf visibility. */
+static int vks_vkresult(struct vks *v, uint16_t op, uint8_t argc, const uint64_t *args,
+                       const void *payload, uint32_t payload_len) {
+    if (vks_one(v, op, argc, args, payload, payload_len, 8)) return 1;
+    if (v->rlen != 8 || (int32_t)vks_r64(v) != 0 /* VK_SUCCESS */) {
+        snprintf(v->err, sizeof(v->err), "Vulkan op 0x%x failed (VkResult %d, bytes %u)",
+                 op, (int32_t)vks_r64(v), v->rlen);
+        return 1;
+    }
+    return 0;
 }
 
 static bool vks_abort(void) {
@@ -200,7 +215,7 @@ static int vk_make_image(struct vks *v, uint8_t *pkbuf, uint32_t pkcap, uint64_t
         snprintf(v->err, sizeof(v->err), "vkAllocateMemory(image) failed");
         return 1;
     }
-    if (vks_one(v, GPU_CMD_VK_BIND_IMAGE_MEMORY, 4, (uint64_t[]){dev, *image, *mem, 0}, NULL, 0, 0))
+    if (vks_vkresult(v, GPU_CMD_VK_BIND_IMAGE_MEMORY, 4, (uint64_t[]){dev, *image, *mem, 0}, NULL, 0))
         return 1;
 
     vkp_init(&pk, pkbuf, pkcap);
@@ -409,7 +424,7 @@ static int vkz_images(struct vks *v, uint8_t *pkbuf, uint32_t pkcap, const struc
             snprintf(v->err, sizeof(v->err), "exportable memory (VkResult %d)", res);
             goto fail;
         }
-        if (vks_one(v, GPU_CMD_VK_BIND_IMAGE_MEMORY, 4, (uint64_t[]){dev, z->image[i], z->mem[i], 0}, NULL, 0, 0))
+        if (vks_vkresult(v, GPU_CMD_VK_BIND_IMAGE_MEMORY, 4, (uint64_t[]){dev, z->image[i], z->mem[i], 0}, NULL, 0))
             VKZ_FAIL("vkBindImageMemory");
 
         vkp_init(&pk, pkbuf, pkcap);
@@ -422,7 +437,9 @@ static int vkz_images(struct vks *v, uint8_t *pkbuf, uint32_t pkcap, const struc
                     len, sizeof(lay)))
             VKZ_FAIL("subresource layout");
         memcpy(&lay, v->rbuf, sizeof(lay));
-        if (!lay.rowPitch || lay.offset) VKZ_FAIL("row pitch");
+        if (!lay.rowPitch || !lay.size || lay.offset > reqs.size ||
+            lay.size > reqs.size - lay.offset || z->h > lay.size / lay.rowPitch)
+            VKZ_FAIL("linear subresource layout");
 
         vkp_init(&pk, pkbuf, pkcap);
         uint32_t ivci_off;
@@ -445,7 +462,7 @@ static int vkz_images(struct vks *v, uint8_t *pkbuf, uint32_t pkcap, const struc
         if (vkz_export(v, node, dev, z->mem[i], &getfd, &gem)) goto fail;
         if (!host) host = mesa_host_drm_file(node);
         if (!host) VKZ_FAIL("renderer DRM file");
-        z->slot[i] = gpu_present_zc_add(pt, host, gem, (uint32_t)lay.rowPitch);
+        z->slot[i] = gpu_present_zc_add_linear(pt, host, gem, lay.rowPitch, lay.offset, reqs.size);
         if (z->slot[i] < 0) VKZ_FAIL("KMS framebuffer");
     }
     if (host) lkpi_file_put(host);
@@ -782,8 +799,8 @@ int gpu_vk_run_crc(const gpu_cube_opts *opts, uint32_t *frames_out, uint32_t *fp
         z.copy = zd && strcmp(zd->driver, "nouveau") == 0;
         if (vkz_images(&v, pkbuf, sizeof(pkbuf), &mc, r.dev, &mprops, &pt, &z)) {
             LOG_WARNING("vkkmv: scanout images unavailable (%s), using the CPU copy path", v.err);
-            vkz_destroy(&v, r.dev, &z);
             gpu_present_zc_reset(&pt);
+            vkz_destroy(&v, r.dev, &z);
             v.err[0] = '\0';
         } else {
             pt.width = z.w;
@@ -806,8 +823,8 @@ int gpu_vk_run_crc(const gpu_cube_opts *opts, uint32_t *frames_out, uint32_t *fp
     } else if (!rc && z.w) {
         if (vkz_pass_fbs(&v, pkbuf, sizeof(pkbuf), r.dev, r.dview, &z)) {
             LOG_WARNING("vkkmv: scanout framebuffers unavailable (%s), using the CPU copy path", v.err);
-            vkz_destroy(&v, r.dev, &z);
             gpu_present_zc_reset(&pt);
+            vkz_destroy(&v, r.dev, &z);
             v.err[0] = '\0';
             pt.width = saved_w;
             pt.height = saved_h;
@@ -1252,52 +1269,60 @@ int gpu_vk_run_crc(const gpu_cube_opts *opts, uint32_t *frames_out, uint32_t *fp
             }
             uint32_t slen = vkp_finish(&spk);
 
-            if (gpu_cmd_begin(v.cl)) break;
-            gpu_cmd_vk(v.cl, GPU_CMD_VK_RESET_COMMAND_BUFFER, 3,
-                       (uint64_t[]){r.cmdbuf, 0, 0}, NULL, 0, 0);
-            gpu_cmd_vk(v.cl, GPU_CMD_VK_BEGIN_COMMAND_BUFFER, 2,
-                       (uint64_t[]){r.cmdbuf, binfo_off}, pkbuf, plen, 0);
-            gpu_cmd_vk(v.cl, GPU_CMD_VK_CMD_BEGIN_RENDER_PASS, 3,
+            if (vks_vkresult(&v, GPU_CMD_VK_RESET_COMMAND_BUFFER, 3,
+                             (uint64_t[]){r.cmdbuf, 0, 0}, NULL, 0) ||
+                vks_vkresult(&v, GPU_CMD_VK_BEGIN_COMMAND_BUFFER, 2,
+                             (uint64_t[]){r.cmdbuf, binfo_off}, pkbuf, plen)) break;
+            if (gpu_cmd_begin(v.cl)) { snprintf(v.err, sizeof(v.err), "frame batch begin"); break; }
+            /* A failure while building a frame must never submit a partial list. */
+#define VK_FRAME_CMD(...) do { \
+                if (gpu_cmd_vk(v.cl, __VA_ARGS__)) { \
+                    gpu_cmd_abort(v.cl); \
+                    snprintf(v.err, sizeof(v.err), "frame batch encode"); \
+                    goto frame_failed; \
+                } \
+            } while (0)
+            VK_FRAME_CMD(GPU_CMD_VK_CMD_BEGIN_RENDER_PASS, 3,
                        (uint64_t[]){r.cmdbuf, rp_off, 0}, pkbuf, plen, 0);
-            gpu_cmd_vk(v.cl, GPU_CMD_VK_CMD_BIND_PIPELINE, 3,
+            VK_FRAME_CMD(GPU_CMD_VK_CMD_BIND_PIPELINE, 3,
                        (uint64_t[]){r.cmdbuf, VK_PIPELINE_BIND_POINT_GRAPHICS, r.pipeline}, NULL, 0, 0);
-            gpu_cmd_vk(v.cl, GPU_CMD_VK_CMD_BIND_VERTEX_BUFFERS, 5,
+            VK_FRAME_CMD(GPU_CMD_VK_CMD_BIND_VERTEX_BUFFERS, 5,
                        (uint64_t[]){r.cmdbuf, 0, 1, vb_off, vo_off}, pkbuf, plen, 0);
-            gpu_cmd_vk(v.cl, GPU_CMD_VK_CMD_PUSH_CONSTANTS, 6,
+            VK_FRAME_CMD(GPU_CMD_VK_CMD_PUSH_CONSTANTS, 6,
                        (uint64_t[]){r.cmdbuf, r.layout, VK_SHADER_STAGE_VERTEX_BIT, 0, 64, mvp_off},
                        pkbuf, plen, 0);
-            gpu_cmd_vk(v.cl, GPU_CMD_VK_CMD_DRAW, 5,
+            VK_FRAME_CMD(GPU_CMD_VK_CMD_DRAW, 5,
                        (uint64_t[]){r.cmdbuf, DEMO_CUBE_VERTS, 1, 0, 0}, NULL, 0, 0);
-            gpu_cmd_vk(v.cl, GPU_CMD_VK_CMD_END_RENDER_PASS, 1,
+            VK_FRAME_CMD(GPU_CMD_VK_CMD_END_RENDER_PASS, 1,
                        (uint64_t[]){r.cmdbuf}, NULL, 0, 0);
 
             if (z.n && z.copy) {
-                gpu_cmd_vk(v.cl, GPU_CMD_VK_CMD_PIPELINE_BARRIER, 10,
+                VK_FRAME_CMD(GPU_CMD_VK_CMD_PIPELINE_BARRIER, 10,
                            (uint64_t[]){r.cmdbuf, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
                                         0, 0xFFFE, 0, 0xFFFE, 1, zbar_off},
                            pkbuf, plen, 0);
-                gpu_cmd_vk(v.cl, GPU_CMD_VK_CMD_COPY_IMAGE, 7,
+                VK_FRAME_CMD(GPU_CMD_VK_CMD_COPY_IMAGE, 7,
                            (uint64_t[]){r.cmdbuf, r.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, z.image[z.cur],
                                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, zcopy_off},
                            pkbuf, plen, 0);
             }
             if (!z.n)
-                gpu_cmd_vk(v.cl, GPU_CMD_VK_CMD_COPY_IMAGE_TO_BUFFER, 6,
+                VK_FRAME_CMD(GPU_CMD_VK_CMD_COPY_IMAGE_TO_BUFFER, 6,
                        (uint64_t[]){r.cmdbuf, r.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, r.cbuf, 1, copy_off}, pkbuf, plen, 0);
-            gpu_cmd_vk(v.cl, GPU_CMD_VK_END_COMMAND_BUFFER, 1,
-                       (uint64_t[]){r.cmdbuf}, NULL, 0, 0);
-            gpu_cmd_vk(v.cl, GPU_CMD_VK_QUEUE_SUBMIT, 4,
-                       (uint64_t[]){r.queue, 1, si_off, 0}, spkbuf, slen, 0);
-            gpu_cmd_vk(v.cl, GPU_CMD_VK_QUEUE_WAIT_IDLE, 1, (uint64_t[]){r.queue}, NULL, 0, 0);
-            if (!cmem_coherent && !z.n)
-                gpu_cmd_vk(v.cl, GPU_CMD_VK_INVALIDATE_MAPPED_MEMORY_RANGES, 3,
-                           (uint64_t[]){r.dev, 1, inv_off}, spkbuf, slen, 0);
-            if (!z.n && gpu_cmd_gl(v.cl, GPU_CMD_MESA_TRACK_PIX, 3,
-                                   (uint64_t[]){0, 0, (uint64_t)pt.width * pt.height * 4}, NULL, 0, 0)) {
-                snprintf(v.err, sizeof(v.err), "frame batch overflow");
-                break;
-            }
+
+#undef VK_FRAME_CMD
             if (vks_flush(&v, 180000)) break;
+            if (vks_vkresult(&v, GPU_CMD_VK_END_COMMAND_BUFFER, 1,
+                             (uint64_t[]){r.cmdbuf}, NULL, 0) ||
+                vks_vkresult(&v, GPU_CMD_VK_QUEUE_SUBMIT, 4,
+                             (uint64_t[]){r.queue, 1, si_off, 0}, spkbuf, slen) ||
+                vks_vkresult(&v, GPU_CMD_VK_QUEUE_WAIT_IDLE, 1,
+                             (uint64_t[]){r.queue}, NULL, 0)) break;
+            if (!cmem_coherent && !z.n &&
+                vks_vkresult(&v, GPU_CMD_VK_INVALIDATE_MAPPED_MEMORY_RANGES, 3,
+                             (uint64_t[]){r.dev, 1, inv_off}, spkbuf, slen)) break;
+            if (!z.n && vks_one(&v, GPU_CMD_MESA_TRACK_PIX, 3,
+                                (uint64_t[]){0, 0, (uint64_t)pt.width * pt.height * 4}, NULL, 0, 0)) break;
             if (z.n) {
                 if (gpu_present_zc_show(&pt, z.slot[z.cur])) {
                     snprintf(v.err, sizeof(v.err), "scanout flip");
@@ -1317,10 +1342,11 @@ int gpu_vk_run_crc(const gpu_cube_opts *opts, uint32_t *frames_out, uint32_t *fp
         }
     }
 
+frame_failed: ;
     uint64_t elapsed = vk_msnow() - t0;
     if (!rc && v.err[0]) {
         LOG_WARNING("vkkmv(Vulkan): frame %u failed: %s", frames, v.err);
-        if (!frames) rc = 1;
+        rc = 1;
     }
     gpu_present_zc_reset(&pt);
     vkz_destroy(&v, r.dev, &z);
@@ -1361,3 +1387,5 @@ int gpu_shader_test_vk(uint32_t *crc_out, char *note, int note_cap) {
     }
     return r ? r : GPU_ERR_STATE;
 }
+
+#include "gpu_vk_session.inc"

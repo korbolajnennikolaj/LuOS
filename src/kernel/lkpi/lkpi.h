@@ -63,6 +63,9 @@ long lkpi_gpu_gem_vunmap(void *map_token);
 void lkpi_file_put(void *lx);
 void lkpi_file_get(void *lx);
 int lkpi_gpu_flip_poll(void *handle, unsigned int crtc_id, unsigned long long cookie);
+int lkpi_gpu_dmabuf_export(void *card,unsigned int gem,void **out);
+int lkpi_dma_view_size(void *file,unsigned long long *bytes);
+int lkpi_dma_view_sync(void *file,int access,int begin);
 long lkpi_gpu_gem_share(void *dst_handle, void *src_file, unsigned int src_gem, unsigned int *dst_gem);
 long lkpi_gpu_take_master(void *handle);
 

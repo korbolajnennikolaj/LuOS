@@ -1,0 +1,137 @@
+// SPDX-License-Identifier: MIT
+/* Included by rmi_space_gpu.c after arg_next/gl_build. This is a strict,
+ * positive subset of the existing GL protocol, not a raw Mesa call gateway. */
+struct surf_arg {
+    uint8_t type;
+    uint64_t value;
+    const uint8_t *data;
+    uint32_t len;
+};
+static bool surf_string(const struct surf_arg *a,uint32_t max) {
+    return a->type==RMI_GPU_ARG_BYTES && a->len && a->len<=max &&
+        memchr(a->data,0,a->len)==a->data+a->len-1;
+}
+static bool surf_buffer_target(uint64_t t) {
+    return t==GL_ARRAY_BUFFER || t==GL_ELEMENT_ARRAY_BUFFER || t==GL_COPY_WRITE_BUFFER || t==GL_COPY_READ_BUFFER;
+}
+static bool surf_out(const struct surf_arg *a,uint32_t n) {
+    return a->type==RMI_GPU_ARG_OUT && a->len==n;
+}
+static bool surf_bytes(const struct surf_arg *a,uint64_t n) {
+    return a->type==RMI_GPU_ARG_BYTES && a->len==n && n>0;
+}
+static bool surf_range(uint64_t offset,uint64_t count) {
+    return offset<=INT64_MAX && count<=INT64_MAX-offset;
+}
+static int surf_validate(uint16_t op,const struct mesa_gl_sig *sig,const uint8_t *p,uint32_t n) {
+    struct surf_arg a[16]={0};
+    struct rmi_argbuf b={p,n,0};
+    if (sig->argc>16 || n>GPU_BATCH_PAYLOAD+144 || (!p&&n)) return RMI_ERR_INVAL;
+    for (unsigned i=0;i<sig->argc;i++) {
+        if (b.pos>=b.len || arg_next(&b,&a[i].type,&a[i].value,&a[i].data,&a[i].len))
+            return RMI_ERR_INVAL;
+        switch(sig->types[i]) {
+        case M_T_I: if (a[i].type!=RMI_GPU_ARG_INT) return RMI_ERR_INVAL;break;
+        case M_T_F: if (a[i].type!=RMI_GPU_ARG_FLOAT) return RMI_ERR_INVAL;break;
+        case M_T_D: if (a[i].type!=RMI_GPU_ARG_DOUBLE) return RMI_ERR_INVAL;break;
+        case M_T_P:
+            if (a[i].type!=RMI_GPU_ARG_BYTES && a[i].type!=RMI_GPU_ARG_NULL &&
+                a[i].type!=RMI_GPU_ARG_OUT) return RMI_ERR_INVAL;
+            break;
+        default:return RMI_ERR_NOIMPL;
+        }
+    }
+    if (b.pos!=b.len) return RMI_ERR_INVAL;
+#define V(i) a[i].value
+#define REQUIRE(x) return (x)?RMI_OK:RMI_ERR_INVAL
+    switch(op) {
+    /* Pure scalar operations. None accepts a host pointer, imports an
+     * external object, enumerates private GL names, or changes pixel packing. */
+    case GPU_CMD_GL_CLEAR_COLOR: case GPU_CMD_GL_CLEAR: case GPU_CMD_GL_CLEAR_DEPTH:
+    case GPU_CMD_GL_VIEWPORT: case GPU_CMD_GL_SCISSOR:
+    case GPU_CMD_GL_BLEND_FUNC: case GPU_CMD_GL_BLEND_EQUATION:
+    case GPU_CMD_GL_DEPTH_FUNC: case GPU_CMD_GL_DEPTH_MASK: case GPU_CMD_GL_COLOR_MASK:
+    case GPU_CMD_GL_CULL_FACE: case GPU_CMD_GL_FRONT_FACE:
+    case GPU_CMD_GL_CREATE_PROGRAM: case GPU_CMD_GL_CREATE_SHADER:
+    case GPU_CMD_GL_COMPILE_SHADER: case GPU_CMD_GL_ATTACH_SHADER:
+    case GPU_CMD_GL_LINK_PROGRAM: case GPU_CMD_GL_USE_PROGRAM:
+    case GPU_CMD_GL_DELETE_SHADER: case GPU_CMD_GL_DELETE_PROGRAM:
+    case GPU_CMD_GL_UNIFORM1F: case GPU_CMD_GL_UNIFORM2F: case GPU_CMD_GL_UNIFORM3F: case GPU_CMD_GL_UNIFORM4F:
+    case GPU_CMD_GL_UNIFORM1I: case GPU_CMD_GL_UNIFORM2I: case GPU_CMD_GL_UNIFORM3I: case GPU_CMD_GL_UNIFORM4I:
+    case GPU_CMD_GL_BIND_VERTEX_ARRAY: case GPU_CMD_GL_ENABLE_VERTEX_ATTRIB_ARRAY:
+    case GPU_CMD_GL_DISABLE_VERTEX_ATTRIB_ARRAY: case GPU_CMD_GL_ACTIVE_TEXTURE:
+    case GPU_CMD_GL_BIND_TEXTURE: case GPU_CMD_GL_TEX_PARAMETERI:
+    case GPU_CMD_GL_BIND_FRAMEBUFFER: case GPU_CMD_GL_BIND_RENDERBUFFER:
+    case GPU_CMD_GL_FRAMEBUFFER_RENDERBUFFER: case GPU_CMD_GL_FRAMEBUFFER_TEXTURE2D:
+    case GPU_CMD_GL_CHECK_FRAMEBUFFER_STATUS: case GPU_CMD_GL_READ_BUFFER: case GPU_CMD_GL_DRAW_BUFFER:
+    case GPU_CMD_GL_BLIT_FRAMEBUFFER: case GPU_CMD_GL_GET_ERROR: case GPU_CMD_GL_FINISH:
+        return RMI_OK;
+    case GPU_CMD_GL_ENABLE: case GPU_CMD_GL_DISABLE:
+        REQUIRE(V(0)==GL_DEPTH_TEST || V(0)==GL_BLEND || V(0)==GL_CULL_FACE ||
+            V(0)==GL_SCISSOR_TEST || V(0)==GL_FRAMEBUFFER_SRGB || V(0)==GL_DITHER);
+    case GPU_CMD_GL_GEN_BUFFERS: case GPU_CMD_GL_GEN_TEXTURES: case GPU_CMD_GL_GEN_VERTEX_ARRAYS:
+    case GPU_CMD_GL_GEN_FRAMEBUFFERS: case GPU_CMD_GL_GEN_RENDERBUFFERS:
+        REQUIRE(V(0)==1 && surf_out(&a[1],4));
+    case GPU_CMD_GL_DELETE_BUFFERS: case GPU_CMD_GL_DELETE_TEXTURES: case GPU_CMD_GL_DELETE_VERTEX_ARRAYS:
+    case GPU_CMD_GL_DELETE_FRAMEBUFFERS: case GPU_CMD_GL_DELETE_RENDERBUFFERS:
+        REQUIRE(V(0)==1 && surf_bytes(&a[1],4));
+    case GPU_CMD_GL_BIND_BUFFER:
+        REQUIRE(surf_buffer_target(V(0)) && V(1)<=UINT32_MAX);
+    case GPU_CMD_GL_BUFFER_DATA:
+        REQUIRE(surf_buffer_target(V(0)) && V(1)>0 && V(1)<=256ull*1024*1024 &&
+            (a[2].type==RMI_GPU_ARG_NULL || surf_bytes(&a[2],V(1))));
+    case GPU_CMD_GL_BUFFER_SUB_DATA:
+        REQUIRE(surf_buffer_target(V(0)) && surf_range(V(1),V(2)) && surf_bytes(&a[3],V(2)));
+    case GPU_CMD_GL_GET_BUFFER_SUB_DATA:
+        REQUIRE(surf_buffer_target(V(0)) && surf_range(V(1),V(2)) &&
+            V(2)>0 && V(2)<=4080 && surf_out(&a[3],(uint32_t)V(2)));
+    case GPU_CMD_GL_GET_INTEGERV:
+        REQUIRE((V(0)==GL_COPY_WRITE_BUFFER_BINDING || V(0)==GL_COPY_READ_BUFFER_BINDING ||
+                 V(0)==GL_MAJOR_VERSION || V(0)==GL_MINOR_VERSION ||
+                 V(0)==GL_MAX_TEXTURE_SIZE) && surf_out(&a[1],4));
+    case GPU_CMD_GL_GET_SHADERIV:
+        REQUIRE((V(1)==GL_COMPILE_STATUS || V(1)==GL_INFO_LOG_LENGTH) && surf_out(&a[2],4));
+    case GPU_CMD_GL_GET_PROGRAMIV:
+        REQUIRE((V(1)==GL_LINK_STATUS || V(1)==GL_INFO_LOG_LENGTH) && surf_out(&a[2],4));
+    case GPU_CMD_GL_GET_UNIFORM_LOCATION:
+    case GPU_CMD_GL_GET_ATTRIB_LOCATION:
+        REQUIRE(surf_string(&a[1],256));
+    case GPU_CMD_GL_BIND_ATTRIB_LOCATION:
+        REQUIRE(surf_string(&a[2],256));
+    case GPU_CMD_GL_SHADER_SOURCE: {
+        /* Same offsets-in-bytes encoding as existing LuOS shaders: one
+         * NUL-terminated source, table offset 8, no foreign lengths pointer. */
+        uint32_t off=0,padding=1;
+        if (V(1)!=1 || a[2].type!=RMI_GPU_ARG_BYTES || a[2].len<9 ||
+            a[2].len>16384 || a[3].type!=RMI_GPU_ARG_NULL) return RMI_ERR_INVAL;
+        memcpy(&off,a[2].data,4);memcpy(&padding,a[2].data+4,4);
+        REQUIRE(off==8 && !padding &&
+            memchr(a[2].data+8,0,a[2].len-8)==a[2].data+a[2].len-1);
+    }
+    case GPU_CMD_GL_UNIFORM_MATRIX4FV:
+        REQUIRE(V(1)>0 && V(1)<=256 && V(2)<=1 && surf_bytes(&a[3],V(1)*64));
+    case GPU_CMD_GL_VERTEX_ATTRIB_POINTER:
+        /* Verify core context before admitting any commands; pointer is
+         * an integer VBO offset, not a client-memory or host pointer. */
+        REQUIRE(V(0)<16 && V(1)>=1 && V(1)<=4 && V(3)<=1 && V(4)<=INT32_MAX && V(5)<=INT64_MAX);
+    case GPU_CMD_GL_DRAW_ARRAYS:
+        REQUIRE(V(1)<=INT32_MAX && V(2)<=16ull*1024*1024);
+    case GPU_CMD_GL_DRAW_ELEMENTS:
+        REQUIRE(V(1)<=16ull*1024*1024 &&
+            (V(2)==GL_UNSIGNED_BYTE || V(2)==GL_UNSIGNED_SHORT || V(2)==GL_UNSIGNED_INT) && V(3)<=INT64_MAX);
+    case GPU_CMD_GL_RENDERBUFFER_STORAGE:
+        REQUIRE(V(0)==GL_RENDERBUFFER && V(2)>0 && V(2)<=8192 && V(3)>0 && V(3)<=8192);
+    case GPU_CMD_GL_TEX_IMAGE2D:
+        REQUIRE(V(0)==GL_TEXTURE_2D && V(1)<=15 && (V(2)==GL_RGBA8 || V(2)==GL_RGBA) &&
+            V(3)>0 && V(3)<=8192 && V(4)>0 && V(4)<=8192 && V(5)==0 &&
+            V(6)==GL_RGBA && V(7)==GL_UNSIGNED_BYTE &&
+            (a[8].type==RMI_GPU_ARG_NULL || surf_bytes(&a[8],V(3)*V(4)*4)));
+    case GPU_CMD_GL_TEX_SUB_IMAGE2D:
+        REQUIRE(V(0)==GL_TEXTURE_2D && V(1)<=15 && V(2)<=8192 && V(3)<=8192 &&
+            V(4)>0 && V(4)<=8192 && V(5)>0 && V(5)<=8192 &&
+            V(6)==GL_RGBA && V(7)==GL_UNSIGNED_BYTE && surf_bytes(&a[8],V(4)*V(5)*4));
+    default:return RMI_ERR_NOIMPL;
+    }
+#undef V
+#undef REQUIRE
+}

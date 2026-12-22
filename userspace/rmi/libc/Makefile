@@ -17,16 +17,20 @@ CFLAGS  = -m64 -ffreestanding -fno-builtin -fno-stack-protector -fno-pie -fno-pi
           -fno-asynchronous-unwind-tables -fno-unwind-tables \
           -DRMI_HAVE_LIBC -O2 -Wall -Wextra -Iinclude -I../../../src/components/RMI -I.
 
-OBJS = rmi_user.o rmi_start.o rmi_libc.o rmi_math.o rmi_ctype.o rmi_process.o rmi_scheduler.o rmi_stream.o
+OBJS = rmi_user.o rmi_start.o rmi_libc.o rmi_math.o rmi_ctype.o rmi_process.o rmi_scheduler.o rmi_stream.o rmi_gpu_upload.o
+
+OBJS += rmi_vk_graph.o
 
 all: librmi.a
 
 librmi.a: $(OBJS)
 	$(AR) rcs $@ $^
 
-%.o: %.c rmi_sys.h rmi_libc.h include/rmi/process.h include/rmi/scheduler.h include/rmi/stream.h \
+%.o: %.c rmi_sys.h rmi_libc.h include/rmi/process.h include/rmi/scheduler.h include/rmi/stream.h include/rmi/gpu_upload.h \
         ../../../src/components/RMI/rmi.h ../../../src/components/RMI/rmi_proto.h
 	$(CC) $(CFLAGS) -c $< -o $@
+
+rmi_vk_graph.o: include/rmi/vk_graph.h include/rmi/vk_graph_wire.h include/rmi/vk_graph_schema.h include/rmi/vk_graph_call.h
 
 clean:
 	rm -f $(OBJS) librmi.a

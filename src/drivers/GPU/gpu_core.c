@@ -43,6 +43,7 @@
 #include "gpu_core.h"
 
 #include "components/drivers.h"
+#include "components/firmware.h"
 #include "components/logger.h"
 #include "components/Memory/heap.h"
 #include "kernel/lkpi/lkpi.h"
@@ -85,15 +86,21 @@ static const char *gpu_drm_names[GPU_CMD_DRM_LAST - GPU_CMD_DRM_FIRST] = {
     "glDrmSetMaster", "glDrmModeGetResources", "glDrmIoctl",
 };
 
+/* Retired opcode positions remain reserved but are no longer advertised
+ * as plausible runtime entry points. */
+static const char *gpu_active_cmd_name(const char *name) {
+    return name && strncmp(name, "GPU_RETIRED_", 12) == 0 ? NULL : name;
+}
+
 const char *gpu_cmd_name(uint8_t api, uint16_t opcode) {
     if (api == GPU_API_OPENGL || api == GPU_API_OPENGL_ES) {
         int i = opcode - GPU_CMD_GL_FIRST;
-        if (i >= 0 && i < GPU_CMD_GL_COUNT) return gpu_gl_names[i] ? gpu_gl_names[i] : "?";
+        if (i >= 0 && i < GPU_CMD_GL_COUNT) return gpu_active_cmd_name(gpu_gl_names[i]);
         return NULL;
     }
     if (api == GPU_API_VULKAN) {
         int i = opcode - GPU_CMD_VK_FIRST;
-        if (i >= 0 && i < GPU_CMD_VK_COUNT) return gpu_vk_names[i] ? gpu_vk_names[i] : "?";
+        if (i >= 0 && i < GPU_CMD_VK_COUNT) return gpu_active_cmd_name(gpu_vk_names[i]);
         return NULL;
     }
     if (api == GPU_API_NONE) {
@@ -161,7 +168,6 @@ static uint64_t gpu_now_ms(void) {
 }
 
 #define GPU_PROBE_TIMEOUT_MS 20000
-#define GPU_PROBE_STALE_MS 30000
 #define GPU_ENUM_TIMEOUT_MS 3000
 
 enum { GPU_PROBE_REINIT = 0, GPU_PROBE_RESTART, GPU_PROBE_BIND, GPU_PROBE_UNBIND };
@@ -173,17 +179,17 @@ typedef struct gpu_probe_job {
     char pci_name[16];
     int r_unbound;
     int r_bound;
-    uint32_t epoch;
 } gpu_probe_job;
 
 static gpu_probe_job gpu_probe;
 static volatile int gpu_probe_live;
-static volatile uint32_t gpu_probe_epoch;
-static uint64_t gpu_probe_started_ms;
+/* Serialize firmware selection, the probe, and completion processing. A timed
+ * out probe remains live until its worker returns: never start a second driver
+ * probe merely because the first one stopped responding. */
+static volatile int gpu_probe_control;
 
 static void gpu_probe_task(void *arg) {
     gpu_probe_job *j = arg;
-    uint32_t my_epoch = j->epoch;
     int mode = j->mode;
     char pci_name[16];
     memcpy(pci_name, j->pci_name, sizeof(pci_name));
@@ -196,52 +202,82 @@ static void gpu_probe_task(void *arg) {
     default:                result = lkpi_gpu_unbind_one(pci_name); break;
     }
     if (limine_video_is_headless()) limine_video_restore_firmware();
-    if (my_epoch != __atomic_load_n(&gpu_probe_epoch, __ATOMIC_ACQUIRE)) return;
     j->result = result;
     j->r_unbound = r_unbound;
     j->r_bound = r_bound;
-    j->done = 1;
-    scheduler_wake_all((void *)&j->done);
+    __atomic_store_n(&j->done, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&gpu_probe_live, 0, __ATOMIC_RELEASE);
+    scheduler_wake_all((void *)&j->done);
 }
 
-static int gpu_probe_run(int mode, const char *pci_name, int timeout_ms) {
-    if (__atomic_exchange_n(&gpu_probe_live, 1, __ATOMIC_ACQ_REL)) {
-        uint64_t now = gpu_now_ms();
-        if (now && gpu_probe_started_ms && now - gpu_probe_started_ms > GPU_PROBE_STALE_MS) {
-            LOG_WARNING("gpu core: the previous driver probe has been silent for over %d ms "
-                        "(a wedged driver?); taking the probe lock back",
-                        GPU_PROBE_STALE_MS);
-            __atomic_add_fetch(&gpu_probe_epoch, 1, __ATOMIC_ACQ_REL);
-            __atomic_store_n(&gpu_probe_live, 0, __ATOMIC_RELEASE);
-            if (__atomic_exchange_n(&gpu_probe_live, 1, __ATOMIC_ACQ_REL)) {
-                LOG_WARNING("gpu core: a driver probe is still in flight, command skipped");
-                return GPU_ERR_BUSY;
-            }
-        } else {
-            LOG_WARNING("gpu core: a driver probe is still in flight (a stuck driver?), command skipped");
+static int gpu_probe_run(int mode, const char *pci_name, int timeout_ms,
+                         const char *firmware_path, int *firmware_error,
+                         int *unbound, int *bound) {
+    if (firmware_error) *firmware_error = FIRMWARE_OK;
+    if (unbound) *unbound = 0;
+    if (bound) *bound = 0;
+    if (firmware_path && (!firmware_path[0] ||
+            strnlen(firmware_path, FIRMWARE_PATH_MAX) == FIRMWARE_PATH_MAX)) {
+        if (firmware_error) *firmware_error = FIRMWARE_ERR_PARAM;
+        return GPU_ERR_FIRMWARE;
+    }
+    if (__atomic_exchange_n(&gpu_probe_control, 1, __ATOMIC_ACQ_REL)) return GPU_ERR_BUSY;
+    if (__atomic_load_n(&gpu_probe_live, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&gpu_probe_control, 0, __ATOMIC_RELEASE);
+        return GPU_ERR_BUSY;
+    }
+    /* The ordinary init operation must not revoke a running render session.
+     * client_open_impl checks the same gate under gpu_client_lock. */
+    if (mode == GPU_PROBE_REINIT) {
+        uint64_t flags = spin_lock_irqsave(&gpu_client_lock);
+        bool used = false;
+        for (int i = 0; i <= GPU_MAX_CLIENTS; ++i) used |= gpu_clients[i].used;
+        spin_unlock_irqrestore(&gpu_client_lock, flags);
+        if (used) {
+            __atomic_store_n(&gpu_probe_control, 0, __ATOMIC_RELEASE);
             return GPU_ERR_BUSY;
         }
     }
+    if (firmware_path) {
+        int fw = firmware_set_source(firmware_path);
+        if (fw != FIRMWARE_OK) {
+            if (firmware_error) *firmware_error = fw;
+            __atomic_store_n(&gpu_probe_control, 0, __ATOMIC_RELEASE);
+            return GPU_ERR_FIRMWARE;
+        }
+    }
+    gpu_vk_scanout_drop(0);
     gpu_scanout_drop(0); /* retire lease before bind/reinit can replace the device */
     memset((void *)&gpu_probe, 0, sizeof(gpu_probe));
     gpu_probe.mode = mode;
-    gpu_probe.epoch = __atomic_load_n(&gpu_probe_epoch, __ATOMIC_ACQUIRE);
     if (pci_name) strncpy(gpu_probe.pci_name, pci_name, sizeof(gpu_probe.pci_name) - 1);
-    uint64_t started = gpu_now_ms();
-    if (started) gpu_probe_started_ms = started;
+    __atomic_store_n(&gpu_probe_live, 1, __ATOMIC_RELEASE);
+    int r;
     if (!task_create("gpu-probe", gpu_probe_task, &gpu_probe, PRIO_DEFAULT)) {
         gpu_probe_task(&gpu_probe);
-        return gpu_probe.result;
+        r = gpu_probe.result;
+    } else if (scheduler_wait((void *)&gpu_probe.done, &gpu_probe.done, timeout_ms) == 0) {
+        r = gpu_probe.result;
+    } else {
+        LOG_ERROR("gpu core: the driver probe did not return within %d ms (the driver is stuck on this "
+                  "hardware); the shell stays alive and the probe task keeps running in the background",
+                  timeout_ms);
+        static const char *const hung[] = {"gpu-probe", "drm-console", "kworker", "card", "irq/", "lkpi-cpu", NULL};
+        scheduler_dump_stacks(hung);
+        r = GPU_ERR_TIMEOUT;
     }
-    if (scheduler_wait((void *)&gpu_probe.done, &gpu_probe.done, timeout_ms) == 0)
-        return gpu_probe.result;
-    LOG_ERROR("gpu core: the driver probe did not return within %d ms (the driver is stuck on this "
-              "hardware); the shell stays alive and the probe task keeps running in the background",
-              timeout_ms);
-    static const char *const hung[] = {"gpu-probe", "drm-console", "kworker", "card", "irq/", "lkpi-cpu", NULL};
-    scheduler_dump_stacks(hung);
-    return GPU_ERR_TIMEOUT;
+    if (r != GPU_ERR_TIMEOUT) {
+        if (unbound) *unbound = gpu_probe.r_unbound;
+        if (bound) *bound = gpu_probe.r_bound;
+        gpu_core_refresh();
+        if (mode == GPU_PROBE_REINIT && r > 0) gpu_stack_on = true;
+        if (mode == GPU_PROBE_RESTART && r >= 0 && gpu_probe.r_bound > 0) gpu_stack_on = true;
+        if (mode == GPU_PROBE_BIND && r == 0) gpu_stack_on = true;
+        if ((mode == GPU_PROBE_REINIT || mode == GPU_PROBE_RESTART) && r >= 0 && gpu_stack_started())
+            mesa_prime_refresh();
+    }
+    __atomic_store_n(&gpu_probe_control, 0, __ATOMIC_RELEASE);
+    return r;
 }
 
 
@@ -448,34 +484,28 @@ const struct gpu_device *gpu_find_card(const char *card_name) {
 }
 
 
+int gpu_init_with_firmware(const char *path, int *firmware_error) {
+    return gpu_probe_run(GPU_PROBE_REINIT, NULL, GPU_PROBE_TIMEOUT_MS, path, firmware_error, NULL, NULL);
+}
+
 int gpu_start_stack(void) {
-    int bound = gpu_probe_run(GPU_PROBE_REINIT, NULL, GPU_PROBE_TIMEOUT_MS);
-    gpu_core_refresh();
-    if (bound > 0) gpu_stack_on = true;
-    return bound;
+    return gpu_init_with_firmware(NULL, NULL);
+}
+
+int gpu_restart_stack_with_firmware(const char *path, int *firmware_error, int *unbound, int *bound) {
+    return gpu_probe_run(GPU_PROBE_RESTART, NULL, GPU_PROBE_TIMEOUT_MS, path, firmware_error, unbound, bound);
 }
 
 int gpu_restart_stack(int *unbound, int *bound) {
-    if (unbound) *unbound = 0;
-    if (bound) *bound = 0;
-    int r = gpu_probe_run(GPU_PROBE_RESTART, NULL, GPU_PROBE_TIMEOUT_MS);
-    if (r != GPU_ERR_TIMEOUT && r != GPU_ERR_BUSY) {
-        if (unbound) *unbound = gpu_probe.r_unbound;
-        if (bound) *bound = gpu_probe.r_bound;
-    }
-    gpu_core_refresh();
-    if (r >= 0 && bound && *bound > 0) gpu_stack_on = true;
-    return r;
+    return gpu_restart_stack_with_firmware(NULL, NULL, unbound, bound);
 }
 
 int gpu_bind_device(int dev_idx) {
     struct gpu_device *d = core_dev(dev_idx);
     if (!d) return GPU_ERR_NODEV;
     if (!d->pci_name[0]) return GPU_ERR_PARAM;
-    int r = gpu_probe_run(GPU_PROBE_BIND, d->pci_name, GPU_PROBE_TIMEOUT_MS);
-    gpu_core_refresh();
+    int r = gpu_probe_run(GPU_PROBE_BIND, d->pci_name, GPU_PROBE_TIMEOUT_MS, NULL, NULL, NULL, NULL);
     if (r == GPU_ERR_TIMEOUT || r == GPU_ERR_BUSY) return r;
-    if (r == 0) gpu_stack_on = true;
     return r < 0 ? GPU_ERR_NO_DRIVER : GPU_OK;
 }
 
@@ -483,8 +513,7 @@ int gpu_unbind_device(int dev_idx) {
     struct gpu_device *d = core_dev(dev_idx);
     if (!d) return GPU_ERR_NODEV;
     if (!d->pci_name[0]) return GPU_ERR_PARAM;
-    int r = gpu_probe_run(GPU_PROBE_UNBIND, d->pci_name, GPU_PROBE_TIMEOUT_MS);
-    gpu_core_refresh();
+    int r = gpu_probe_run(GPU_PROBE_UNBIND, d->pci_name, GPU_PROBE_TIMEOUT_MS, NULL, NULL, NULL, NULL);
     if (r == GPU_ERR_TIMEOUT || r == GPU_ERR_BUSY) return r;
     return r < 0 ? GPU_ERR_PARAM : GPU_OK;
 }
@@ -1526,11 +1555,20 @@ static bool lease_route(gpu_present *p) {
     return found;
 }
 
+static bool lease_same_mode(const gpu_drm_modeinfo_uapi *a, const gpu_drm_modeinfo_uapi *b) {
+    return a->clock == b->clock && a->hdisplay == b->hdisplay &&
+        a->hsync_start == b->hsync_start && a->hsync_end == b->hsync_end &&
+        a->htotal == b->htotal && a->hskew == b->hskew &&
+        a->vdisplay == b->vdisplay && a->vsync_start == b->vsync_start &&
+        a->vsync_end == b->vsync_end && a->vtotal == b->vtotal &&
+        a->vscan == b->vscan && a->flags == b->flags;
+}
+
 int gpu_present_lease_alive(gpu_present *p) {
     if (!p->lease_card || !lease_route(p)) return 0;
     gpu_drm_crtc_uapi c = {.crtc_id = p->crtc_id};
     if (lkpi_gpu_ioctl(p->lease_card, GPU_DRM_IOC_GETCRTC, &c) || !c.mode_valid || c.x || c.y ||
-        c.mode.hdisplay != p->fb_w || c.mode.vdisplay != p->fb_h) return 0;
+        !lease_same_mode(&c.mode, &p->lease_mode)) return 0;
     return c.fb_id == p->lease_front || (p->lease_pending && c.fb_id == p->lease_pending);
 }
 
@@ -1551,12 +1589,17 @@ int gpu_present_lease_open(gpu_present *p, int dev, int mon) {
     if (!p->fb_w || !p->fb_h || p->fb_w > 4096 || p->fb_h > 2160) return GPU_ERR_UNSUPPORTED;
     if (lkpi_gpu_open_dev(d->primary_devt, 2 | 04000 /* RDWR | NONBLOCK */, &p->lease_card))
         return GPU_ERR_DRM;
-    /* Unlike the shell demo never evict a master, change a mode, or release a console hold. */
-    if (lkpi_gpu_ioctl(p->lease_card, GPU_DRM_IO(0x1e), NULL) || !gpu_present_lease_alive(p)) {
+    /* A native lease must not evict a DRM master, change a mode, or release a console hold. */
+    gpu_drm_crtc_uapi c = {.crtc_id = p->crtc_id};
+    if (lkpi_gpu_ioctl(p->lease_card, GPU_DRM_IO(0x1e), NULL) ||
+        lkpi_gpu_ioctl(p->lease_card, GPU_DRM_IOC_GETCRTC, &c) || !c.mode_valid || c.x || c.y ||
+        c.fb_id != p->lease_orig || c.mode.hdisplay != p->fb_w || c.mode.vdisplay != p->fb_h ||
+        !lease_route(p)) {
         lkpi_gpu_close_dev(p->lease_card);
         p->lease_card = NULL;
         return GPU_ERR_BUSY;
     }
+    p->lease_mode = c.mode;
     p->kms = true;
     return GPU_OK;
 }
@@ -1575,7 +1618,7 @@ static int lease_wait(gpu_present *p) {
     return GPU_ERR_TIMEOUT;
 }
 static int lease_flip(gpu_present *p, uint32_t fb) {
-    if (p->lease_pending || !gpu_present_lease_alive(p)) return GPU_ERR_STATE;
+    if (p->lease_pending || p->lease_cookie == UINT64_MAX || !gpu_present_lease_alive(p)) return GPU_ERR_STATE;
     gpu_drm_page_flip_uapi flip = {.crtc_id = p->crtc_id, .fb_id = fb,
         .flags = GPU_DRM_PAGE_FLIP_EVENT, .user_data = ++p->lease_cookie};
     if (lkpi_gpu_ioctl(p->lease_card, GPU_DRM_IOC_PAGE_FLIP, &flip)) return GPU_ERR_DRM;
@@ -1612,7 +1655,10 @@ int gpu_present_lease_close(gpu_present *p) {
 }
 
 int gpu_present_zc_add(gpu_present *p, void *host_file, uint32_t host_gem, uint32_t pitch) {
-    if (!p->kms || p->zc_count >= GPU_ZC_MAX || !host_file || !pitch) return GPU_ERR_PARAM;
+    if (!p || !p->kms || p->zc_count >= GPU_ZC_MAX || !host_file || !pitch) return GPU_ERR_PARAM;
+    if (p->lease_card && (p->lease_faulted || p->lease_acquired ||
+        p->lease_pending || p->lease_front != p->lease_orig || pitch < p->fb_w * 4u || pitch % 4u))
+        return GPU_ERR_PARAM;
     void *card = p->lease_card ? p->lease_card : gpu_card_get(p->dev_idx);
     if (!card) return GPU_ERR_NODEV;
     unsigned int gem = 0;
@@ -1621,6 +1667,12 @@ int gpu_present_zc_add(gpu_present *p, void *host_file, uint32_t host_gem, uint3
     if (r) {
         LOG_WARNING("present: cannot take the renderer's buffer %u (%ld)", host_gem, r);
         return GPU_ERR_DRM;
+    }
+    /* PRIME may return an already-existing GEM handle for the same object.
+     * Do not turn two slots into aliases or close the first slot's handle. */
+    if (p->lease_card) {
+        for (int i = 0; i < p->zc_count; ++i)
+            if (p->zc_gem[i] == gem) return GPU_ERR_PARAM;
     }
     gpu_drm_fb_cmd_uapi fb;
     memset(&fb, 0, sizeof(fb));
@@ -1643,9 +1695,79 @@ int gpu_present_zc_add(gpu_present *p, void *host_file, uint32_t host_gem, uint3
     return p->zc_count++;
 }
 
+/* Keep the explicit layout from allocation to the KMS framebuffer. Never
+ * reinterpret an unsupported modifier or silently truncate a VkDeviceSize. */
+int gpu_present_zc_add_linear(gpu_present *p, void *host_file, uint32_t host_gem,
+                             uint64_t pitch, uint64_t offset, uint64_t allocation_size) {
+    if (!p || !p->kms || p->zc_count < 0 || p->zc_count >= GPU_ZC_MAX ||
+        !host_file || !host_gem || !p->fb_w || !p->fb_h ||
+        pitch > UINT32_MAX || offset > UINT32_MAX || pitch < (uint64_t)p->fb_w * 4 ||
+        offset > allocation_size || pitch > (allocation_size - offset) / p->fb_h)
+        return GPU_ERR_PARAM;
+
+    if (p->lease_card && (p->lease_faulted || p->lease_acquired ||
+        p->lease_pending || p->lease_front != p->lease_orig)) return GPU_ERR_STATE;
+
+    void *card = p->lease_card ? p->lease_card : gpu_card_get(p->dev_idx);
+    if (!card) return GPU_ERR_NODEV;
+
+    gpu_drm_get_cap_uapi cap = {.capability = GPU_DRM_CAP_ADDFB2_MODIFIERS};
+    int result = GPU_ERR_UNSUPPORTED;
+    if (lkpi_gpu_ioctl(card, GPU_DRM_IOWR(0x0c, gpu_drm_get_cap_uapi), &cap) || !cap.value)
+        goto done;
+
+    unsigned int gem = 0;
+    result = GPU_ERR_DRM;
+    if (lkpi_gpu_gem_share(card, host_file, host_gem, &gem) || !gem) goto done;
+    /* Import of the same dma-buf may return an already owned GEM handle
+     * rather than a second independent reference. Do not close that handle. */
+    for (int i = 0; i < p->zc_count; ++i)
+        if (p->zc_gem[i] == gem) { result = GPU_ERR_PARAM; goto done; }
+
+    gpu_drm_fb_cmd2_uapi fb = {
+        .width = p->fb_w, .height = p->fb_h,
+        .pixel_format = GPU_DRM_FORMAT_XRGB8888,
+        .flags = GPU_DRM_MODE_FB_MODIFIERS,
+        .handles = {gem}, .pitches = {(uint32_t)pitch},
+        .offsets = {(uint32_t)offset}, .modifier = {GPU_DRM_FORMAT_MOD_LINEAR}
+    };
+    if (lkpi_gpu_ioctl(card, GPU_DRM_IOC_ADDFB2, &fb) || !fb.fb_id) {
+        gpu_drm_gem_close_uapi gc = {.handle = gem};
+        lkpi_gpu_ioctl(card, GPU_DRM_IOW(0x09, gpu_drm_gem_close_uapi), &gc);
+        goto done;
+    }
+    p->zc_fb[p->zc_count] = fb.fb_id;
+    p->zc_gem[p->zc_count] = gem;
+    result = p->zc_count++;
+done:
+    if (!p->lease_card) gpu_card_put(card);
+    return result;
+}
+
+int gpu_present_zc_acquire(gpu_present *p, int slot) {
+    if (!p || !p->lease_card || !p->kms || p->zc_count < 2 ||
+        slot < 0 || slot >= p->zc_count || !p->zc_fb[slot]) return GPU_ERR_PARAM;
+    if (p->lease_faulted || p->lease_pending || p->lease_acquired ||
+        p->lease_front == p->zc_fb[slot]) return GPU_ERR_STATE;
+    if (!gpu_present_lease_alive(p)) {
+        p->lease_faulted = true;
+        return GPU_ERR_STATE;
+    }
+    p->lease_acquired = slot + 1;
+    return GPU_OK;
+}
+
 int gpu_present_zc_show(gpu_present *p, int slot) {
-    if (!p->kms || slot < 0 || slot >= p->zc_count) return GPU_ERR_PARAM;
-    if (p->lease_card) return lease_flip(p, p->zc_fb[slot]);
+    if (!p || !p->kms || slot < 0 || slot >= p->zc_count) return GPU_ERR_PARAM;
+    if (p->lease_card) {
+        if (p->lease_faulted || p->lease_acquired != slot + 1 ||
+            p->lease_front == p->zc_fb[slot]) return GPU_ERR_STATE;
+        int r = lease_flip(p, p->zc_fb[slot]);
+        if (!r && !gpu_present_lease_alive(p)) r = GPU_ERR_STATE;
+        if (r) p->lease_faulted = true; /* retain acquired/pending refs until close */
+        else p->lease_acquired = 0;
+        return r;
+    }
     if (p->can_flip) {
         gpu_drm_page_flip_uapi flip;
         memset(&flip, 0, sizeof(flip));
@@ -1954,8 +2076,8 @@ int gpu_slot_publish(int dev_idx, uint32_t seq, uint32_t status) {
     return GPU_OK;
 }
 
-/* The current Mesa host has a single GL context. Reserve it across clients
- * rather than letting an unrelated batch replace our bindings/objects. */
+/* The Mesa host shares one ordinary GL context across clients. Exclusive
+ * reservation prevents unrelated batches from replacing bindings/objects. */
 static int exclusive_client = -1;
 static int client_open_impl(int dev_idx, uint8_t api, bool exclusive) {
     struct gpu_device *d = core_dev(dev_idx);
@@ -1964,7 +2086,8 @@ static int client_open_impl(int dev_idx, uint8_t api, bool exclusive) {
 
     uint64_t flags = spin_lock_irqsave(&gpu_client_lock);
     int id = -1;
-    if (exclusive_client >= 0) goto busy;
+    if (__atomic_load_n(&gpu_probe_control, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&gpu_probe_live, __ATOMIC_ACQUIRE) || exclusive_client >= 0) goto busy;
     for (int i = 0; exclusive && i < GPU_MAX_CLIENTS; i++)
         if (gpu_clients[i].used) goto busy;
     if (exclusive) id = GPU_MAX_CLIENTS;
@@ -1993,6 +2116,10 @@ busy:
 
 int gpu_client_open(int dev_idx, uint8_t api) {
     return client_open_impl(dev_idx, api, false);
+}
+int gpu_client_open_exclusive_api(int dev_idx,uint8_t api) {
+    if (api!=GPU_API_NONE && api!=GPU_API_OPENGL && api!=GPU_API_VULKAN) return GPU_ERR_PARAM;
+    return client_open_impl(dev_idx,api,true);
 }
 int gpu_client_open_exclusive(int dev_idx) {
     return client_open_impl(dev_idx, GPU_API_OPENGL, true);

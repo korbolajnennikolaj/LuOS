@@ -1181,7 +1181,8 @@ static int lx_stat(struct ufile *f, struct lx_stat *st) {
 }
 
 static void lx_release(struct ufile *f) {
-    if (f->priv) lkpi_file_put(f->priv);
+    if (f->retained_release) f->retained_release(f->priv, f->retained_cookie);
+    else if (f->priv) lkpi_file_put(f->priv);
 }
 
 static int64_t lx_mmap(struct ufile *f, uint64_t addr, uint64_t len, uint32_t prot, uint32_t flags, uint64_t off) {
@@ -1191,6 +1192,17 @@ static int64_t lx_mmap(struct ufile *f, uint64_t addr, uint64_t len, uint32_t pr
     uint64_t start = 0;
     len = (len + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
     if (!len) return -LX_EINVAL;
+    if(f->retained_release) {
+        if(addr || off || flags!=LX_MAP_SHARED || (prot&~(LX_PROT_READ|LX_PROT_WRITE)))return -LX_EINVAL;
+        int r=mm_prepare_device_ref(&p->mm,len,f,&start);
+        if(r)return r;
+        void *ctx=NULL;
+        long lr=lkpi_file_mmap(f->priv,p,start,len,prot,flags,0,&ctx);
+        if(lr<0 || !ctx){mm_finish_device_ref(&p->mm,start,len,0,f,NULL);return lr<0?lr:-LX_EINVAL;}
+        r=mm_finish_device_ref(&p->mm,start,len,prot,f,ctx);
+        if(r){if(mm_device_hooks)mm_device_hooks->close(ctx);mm_finish_device_ref(&p->mm,start,len,0,f,NULL);return r;}
+        return (int64_t)start;
+    }
     uint32_t hold = LX_MAP_PRIVATE | LX_MAP_ANONYMOUS | (flags & (LX_MAP_FIXED | LX_MAP_FIXED_NOREPLACE));
     int r = mm_map(&p->mm, addr, len, LX_PROT_NONE, hold, NULL, 0, 0, &start);
     if (r) return r;
@@ -1228,6 +1240,14 @@ struct ufile *vfs_wrap_lx_file(void *lx_file, uint32_t flags) {
     struct ufile *f = ufile_alloc(&lx_file_ops, flags, mode, "lx:");
     if (!f) return NULL;
     f->priv = lx_file;
+    return f;
+}
+
+struct ufile *vfs_wrap_lx_file_retained(void *lx_file, uint32_t flags,
+        void (*release)(void *lx, void *cookie), void *cookie) {
+    if (!release) return NULL;
+    struct ufile *f = vfs_wrap_lx_file(lx_file, flags);
+    if (f) { f->retained_release = release; f->retained_cookie = cookie; }
     return f;
 }
 

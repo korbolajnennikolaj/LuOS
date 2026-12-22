@@ -1348,7 +1348,7 @@ static int hda_dev_set_output_mode(struct audio_device *adev, int mode) {
     }
 
     cd->all_outputs = 0;
-    /* ALL forced the speaker pins on; the cached jack state no longer describes their routing. */
+    /* ALL keeps speaker pins on, so AUTO must invalidate cached jack state before rerouting. */
     cd->hp_present = -1;
     hda_automute(cd);
     LOG_INFO("%s: outputs follow jack sense again", cd->adev.name);

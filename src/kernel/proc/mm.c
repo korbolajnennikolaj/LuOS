@@ -75,8 +75,17 @@ static int vma_insert_at(struct mm *mm, int idx, const struct vma *v) {
     return 0;
 }
 
+static bool vma_fixed_view(const struct vma *v) {
+    return v->rmi_view || ((v->kind == VMA_DEVICE || v->kind == VMA_DEVICE_PENDING) && v->file);
+}
+static bool vma_readonly_view(const struct vma *v) {
+    return vma_fixed_view(v) && !(v->prot & LX_PROT_WRITE);
+}
+static bool vma_device_busy(const struct vma *v) {
+    return v->kind == VMA_DEVICE_PENDING || v->retained_faults;
+}
 static void vma_remove_at(struct mm *mm, int idx) {
-    if (mm->vmas[idx].rmi_view && !(mm->vmas[idx].prot & LX_PROT_WRITE))
+    if (vma_readonly_view(&mm->vmas[idx]))
         __atomic_sub_fetch(&mm->rmi_ro_views, 1, __ATOMIC_RELAXED);
     if (mm->vmas[idx].kind == VMA_DEVICE && mm->vmas[idx].dev_ctx && mm_device_hooks)
         mm_device_hooks->close(mm->vmas[idx].dev_ctx);
@@ -139,7 +148,8 @@ static int vma_split(struct mm *mm, uint64_t addr) {
     if (i >= mm->nvma) return 0;
     struct vma *v = &mm->vmas[i];
     if (v->start >= addr) return 0;
-    if (v->rmi_view) return -LX_EPERM; /* views can only be released whole */
+    if (vma_fixed_view(v))
+        return -LX_EPERM; /* charged views can only be released whole */
 
     struct vma right = *v;
     uint64_t delta = addr - v->start;
@@ -164,6 +174,8 @@ static int vma_split(struct mm *mm, uint64_t addr) {
 
 static int mm_unmap_locked(struct mm *mm, uint64_t addr, uint64_t len) {
     uint64_t end = addr + len;
+    for (int i=vma_lower_bound(mm,addr);i<mm->nvma && mm->vmas[i].start<end;++i)
+        if(vma_device_busy(&mm->vmas[i]))return -LX_EBUSY;
     int split = vma_split(mm, addr);
     if (!split) split = vma_split(mm, end);
     if (split) return split;
@@ -220,11 +232,11 @@ static void vma_try_merge(struct mm *mm, int i) {
 }
 
 static int mm_map_impl(struct mm *mm, uint64_t addr, uint64_t len, uint32_t prot, uint32_t flags, struct ufile *file,
-                       uint64_t off, uint64_t file_bytes, void *dev_ctx, bool rmi_view, uint64_t *out_addr);
+                       uint64_t off, uint64_t file_bytes, void *dev_ctx, bool rmi_view, bool pending_device, uint64_t *out_addr);
 
 int mm_map(struct mm *mm, uint64_t addr, uint64_t len, uint32_t prot, uint32_t flags, struct ufile *file,
            uint64_t off, uint64_t file_bytes, uint64_t *out_addr) {
-    return mm_map_impl(mm, addr, len, prot, flags, file, off, file_bytes, NULL, false, out_addr);
+    return mm_map_impl(mm, addr, len, prot, flags, file, off, file_bytes, NULL, false, false, out_addr);
 }
 
 int mm_map_rmi_shared(struct mm *mm, struct ufile *file, uint64_t len, bool writable, uint64_t *out) {
@@ -233,14 +245,45 @@ int mm_map_rmi_shared(struct mm *mm, struct ufile *file, uint64_t len, bool writ
      * forbidden. Never take this gate with mm.lock already held. */
     if (!writable) kmutex_lock(&mm->rmi_userwrite);
     int r = mm_map_impl(mm, 0, len, LX_PROT_READ | (writable ? LX_PROT_WRITE : 0), LX_MAP_SHARED,
-                        file, 0, len, NULL, true, out);
+                        file, 0, len, NULL, true, false, out);
     if (!writable) kmutex_unlock(&mm->rmi_userwrite);
     return r;
 }
 
 int mm_map_device(struct mm *mm, uint64_t addr, uint64_t len, uint32_t prot, uint32_t flags, void *dev_ctx,
                   uint64_t *out_addr) {
-    return mm_map_impl(mm, addr, len, prot, flags, NULL, 0, 0, dev_ctx, false, out_addr);
+    return mm_map_impl(mm, addr, len, prot, flags, NULL, 0, 0, dev_ctx, false, false, out_addr);
+}
+
+int mm_prepare_device_ref(struct mm *mm,uint64_t len,struct ufile *file,uint64_t *out_addr) {
+    if(!file || !file->retained_release || !len || (len&(PAGE_SIZE-1)))return -LX_EINVAL;
+    /* Pending mappings reject mediated writes even if the driver will
+     * provide a writable mapping after commit. */
+    kmutex_lock(&mm->rmi_userwrite);
+    int r=mm_map_impl(mm,0,len,LX_PROT_NONE,LX_MAP_SHARED,file,0,0,NULL,false,true,out_addr);
+    kmutex_unlock(&mm->rmi_userwrite);
+    return r;
+}
+
+int mm_finish_device_ref(struct mm *mm,uint64_t addr,uint64_t len,uint32_t prot,
+                         struct ufile *file,void *ctx) {
+    kmutex_lock(&mm->lock);
+    int i=vma_lower_bound(mm,addr);
+    if(i>=mm->nvma || mm->vmas[i].start!=addr || mm->vmas[i].end!=addr+len ||
+       mm->vmas[i].kind!=VMA_DEVICE_PENDING || mm->vmas[i].file!=file) {
+        kmutex_unlock(&mm->lock);return -LX_EINVAL;
+    }
+    struct vma *v=&mm->vmas[i];
+    if(!ctx) {
+        /* The driver may have installed PFNs before returning an error.
+         * They belong to its object, not the LuOS anonymous allocator. */
+        mm_release_vma_pages(mm,v,v->start,v->end);
+        vma_remove_at(mm,i);
+    } else {
+        v->dev_ctx=ctx;v->kind=VMA_DEVICE;v->prot=prot;
+        if(prot&LX_PROT_WRITE)__atomic_sub_fetch(&mm->rmi_ro_views,1,__ATOMIC_RELAXED);
+    }
+    kmutex_unlock(&mm->lock);return 0;
 }
 
 int mm_reserve_range(struct mm *mm, uint64_t addr, uint64_t len, uint32_t flags, uint64_t *out_addr) {
@@ -266,7 +309,7 @@ int mm_reserve_range(struct mm *mm, uint64_t addr, uint64_t len, uint32_t flags,
 }
 
 static int mm_map_impl(struct mm *mm, uint64_t addr, uint64_t len, uint32_t prot, uint32_t flags, struct ufile *file,
-                       uint64_t off, uint64_t file_bytes, void *dev_ctx, bool rmi_view, uint64_t *out_addr) {
+                       uint64_t off, uint64_t file_bytes, void *dev_ctx, bool rmi_view, bool pending_device, uint64_t *out_addr) {
     len = page_up(len);
     if (!len) return -LX_EINVAL;
     if (addr & (PAGE_SIZE - 1)) {
@@ -319,7 +362,7 @@ static int mm_map_impl(struct mm *mm, uint64_t addr, uint64_t len, uint32_t prot
         .end = addr + len,
         .prot = prot,
         .flags = flags & (LX_MAP_TYPE | LX_MAP_GROWSDOWN | LX_MAP_STACK),
-        .kind = dev_ctx ? VMA_DEVICE
+        .kind = pending_device ? VMA_DEVICE_PENDING : dev_ctx ? VMA_DEVICE
               : !file ? VMA_ANON
               : (file->ops->page && (flags & LX_MAP_TYPE) != LX_MAP_PRIVATE) ? VMA_SHARED : VMA_FILE,
         .rmi_view = rmi_view,
@@ -335,7 +378,7 @@ static int mm_map_impl(struct mm *mm, uint64_t addr, uint64_t len, uint32_t prot
         kmutex_unlock(&mm->lock);
         return r;
     }
-    if (rmi_view && !(prot & LX_PROT_WRITE)) __atomic_add_fetch(&mm->rmi_ro_views, 1, __ATOMIC_RELAXED);
+    if (vma_readonly_view(&v)) __atomic_add_fetch(&mm->rmi_ro_views, 1, __ATOMIC_RELAXED);
     vma_try_merge(mm, idx);
     vma_try_merge(mm, idx - 1);
 
@@ -365,7 +408,11 @@ int mm_protect(struct mm *mm, uint64_t addr, uint64_t len, uint32_t prot) {
             kmutex_unlock(&mm->lock);
             return -LX_ENOMEM;
         }
-        if (v->rmi_view && prot != v->prot) {
+        if (vma_device_busy(v)) {
+            kmutex_unlock(&mm->lock);
+            return -LX_EBUSY;
+        }
+        if (vma_fixed_view(v) && prot != v->prot) {
             kmutex_unlock(&mm->lock);
             return -LX_EPERM;
         }
@@ -396,6 +443,8 @@ int mm_dontneed(struct mm *mm, uint64_t addr, uint64_t len) {
     len = page_up(len);
     kmutex_lock(&mm->lock);
     uint64_t end = addr + len;
+    for(int i=vma_lower_bound(mm,addr);i<mm->nvma && mm->vmas[i].start<end;++i)
+        if(vma_device_busy(&mm->vmas[i])){kmutex_unlock(&mm->lock);return -LX_EBUSY;}
     for (int i = vma_lower_bound(mm, addr); i < mm->nvma && mm->vmas[i].start < end; i++) {
         struct vma *v = &mm->vmas[i];
         uint64_t s0 = v->start > addr ? v->start : addr;
@@ -467,9 +516,19 @@ int mm_handle_fault(struct mm *mm, uint64_t addr, uint64_t err) {
     }
     if (v->kind == VMA_DEVICE) {
         void *ctx = v->dev_ctx;
+        bool retained=v->file!=NULL;
+        if(retained)++v->retained_faults;
         kmutex_unlock(&mm->lock);
-        if (!ctx || !mm_device_hooks) return -1;
-        return mm_device_hooks->fault(ctx, proc_current(), addr, (err & PF_WRITE) != 0) == 0 ? 0 : -1;
+        int rc=ctx && mm_device_hooks && mm_device_hooks->fault(ctx,proc_current(),addr,(err&PF_WRITE)!=0)==0?0:-1;
+        if(retained) {
+            /* Whole unmap and protection changes are refused while this
+             * driver context is in use, including a fault on another thread. */
+            kmutex_lock(&mm->lock);
+            v=vma_find(mm,addr);
+            if(v && v->dev_ctx==ctx && v->retained_faults)--v->retained_faults;
+            kmutex_unlock(&mm->lock);
+        }
+        return rc;
     }
     if (v->kind == VMA_SHARED) {
         uint64_t phys = v->file->ops->page(v->file, (v->file_off + (va - v->start)) / PAGE_SIZE);
@@ -573,7 +632,7 @@ static int checked_user_write(uint64_t dst, const void *src, size_t n, bool zero
     if (mm && __atomic_load_n(&mm->rmi_ro_views, __ATOMIC_RELAXED)) {
         kmutex_lock(&mm->lock);
         for (int i = vma_lower_bound(mm, dst); i < mm->nvma && mm->vmas[i].start < dst + n; i++) {
-            if (mm->vmas[i].rmi_view && !(mm->vmas[i].prot & LX_PROT_WRITE)) {
+            if (vma_readonly_view(&mm->vmas[i])) {
                 kmutex_unlock(&mm->lock);
                 kmutex_unlock(&mm->rmi_userwrite);
                 return -LX_EFAULT;
