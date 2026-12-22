@@ -29,10 +29,16 @@ char *strstr(const char *hay, const char *needle);
 char *strdup(const char *s);
 size_t strnlen(const char *s, size_t n);
 char *strtok(char *s, const char *delim);
+char *strtok_r(char *s, const char *delim, char **save);
 size_t strspn(const char *s, const char *accept);
 size_t strcspn(const char *s, const char *reject);
 char *strpbrk(const char *s, const char *accept);
 char *strerror(int err);
+#ifdef _GNU_SOURCE
+char *strerror_r(int err, char *buf, size_t size);
+#else
+int strerror_r(int err, char *buf, size_t size) __asm__("__xpg_strerror_r");
+#endif
 void *memchr(const void *s, int c, size_t n);
 void *memrchr(const void *s, int c, size_t n);
 int strcasecmp(const char *a, const char *b);

@@ -48,7 +48,7 @@ int futex_wait(struct process *p, uint64_t uaddr, uint32_t val, uint64_t timeout
 
     kmutex_lock(&b->lock);
     uint32_t cur;
-    if (copy_from_user(&cur, uaddr, sizeof(cur)) != 0) {
+    if (load_user_word(&cur, uaddr) != 0) {
         kmutex_unlock(&b->lock);
         return -LX_EFAULT;
     }
@@ -62,7 +62,6 @@ int futex_wait(struct process *p, uint64_t uaddr, uint32_t val, uint64_t timeout
 
     scheduler_wait(&w, &w.woken, timeout_ms);
 
-    if (__atomic_load_n(&w.woken, __ATOMIC_ACQUIRE)) return 0;
     kmutex_lock(&b->lock);
     if (__atomic_load_n(&w.woken, __ATOMIC_ACQUIRE)) {
         kmutex_unlock(&b->lock);

@@ -86,12 +86,22 @@ struct mm {
     uint64_t resident_pages;
 };
 
+#define PROC_RMI_THREADS 64
+struct native_completion {
+    int tid; /* 0 free, -1 reserved before publication */
+    volatile int done;
+    int joining;
+    int cancel;
+    uint64_t argument;
+};
+
 struct process {
     int pid;
     int ppid;
     char name[32];
     char exe[PROC_PATH_MAX];
     char cwd[PROC_PATH_MAX];
+    spinlock_t cwd_lock;
 
     struct mm mm;
 
@@ -102,6 +112,8 @@ struct process {
     uint64_t sig_handlers[LX_NSIG];
     uint64_t sig_mask;
 
+    spinlock_t native_lock;
+    struct native_completion native[PROC_RMI_THREADS];
     volatile int threads;
     volatile int exiting;
     int exit_code;
@@ -118,6 +130,8 @@ struct process {
 };
 
 struct process *proc_current(void);
+void proc_cwd_copy(struct process *p, char out[PROC_PATH_MAX]);
+void proc_cwd_set(struct process *p, const char *path);
 
 int proc_spawn(const char *path, int argc, const char *const *argv, int envc, const char *const *envp,
                struct process **out);
@@ -125,12 +139,19 @@ int proc_spawn_abi(const char *path, int argc, const char *const *argv, int envc
                    struct process **out);
 int proc_spawn_as(struct process *parent, const char *path, int argc, const char *const *argv, int envc,
                   const char *const *envp, int abi, struct process **out);
+/* The executable path is resolved from the selected child working directory. */
+int proc_spawn_as_cwd(struct process *parent, const char *path, int argc, const char *const *argv,
+                      int envc, const char *const *envp, int abi, struct process **out, const char *cwd);
 /* Starts an ELF image that lives in kernel memory (the embedded script
  * runtime), through a memfd instead of a path. */
 int proc_spawn_image(const void *image, size_t len, const char *name, int argc, const char *const *argv,
                      int envc, const char *const *envp, int abi, struct process **out);
+int proc_spawn_image_as_cwd(struct process *parent, const void *image, size_t len, const char *name,
+                            int argc, const char *const *argv, int envc, const char *const *envp,
+                            int abi, struct process **out, const char *cwd);
 struct process *proc_find_pid(int pid);
 struct process *proc_find_pid_ref(int pid);
+struct process *proc_find_any_pid_ref(int pid);
 struct process *proc_find_ready_pid_ref(int pid);
 struct process *proc_at_ref(int index);
 int proc_wait(struct process *p, int *status);
@@ -142,6 +163,9 @@ void proc_exit_group(int code) __attribute__((noreturn));
 #define PROC_EXIT_SIGNAL 0x10000
 void proc_kill(struct process *p, int code);
 void proc_check_pending(void);
+int proc_native_start(struct process *p, struct native_completion *rec,
+                      uint64_t entry, uint64_t sp, uint64_t arg, uint64_t tls);
+void proc_native_finish(struct task *t);
 
 /* RMI (components/RMI/rmi_servant.c): fails the calls a binary servant
  * was still holding when its process exits. */
@@ -165,6 +189,7 @@ int mm_handle_fault(struct mm *mm, uint64_t addr, uint64_t err);
 int user_fault(struct registers *regs, uint64_t addr);
 void user_exception(struct registers *regs);
 
+int load_user_word(uint32_t *dst, uint64_t src);
 int copy_from_user(void *dst, uint64_t src, size_t n);
 int copy_to_user(uint64_t dst, const void *src, size_t n);
 int clear_user(uint64_t dst, size_t n);

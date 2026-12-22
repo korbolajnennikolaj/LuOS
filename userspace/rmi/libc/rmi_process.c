@@ -7,16 +7,15 @@
 #include <rmi/process.h>
 
 #include <errno.h>
+#include <spawn.h>
+#include <signal.h>
+#include <sys/wait.h>
 #include <string.h>
 
 /* Largest packed argument (or environment) blob sent through one call. */
 #define BLOB_MAX (16u * 1024u)
 /* The kernel answers `info` with one line of at most 640 bytes. */
 #define INFO_LINE_MAX 1024
-
-/* The arguments and the environment of one spawn, each packed as
- * NUL-separated bytes. */
-static uint8_t blob[2 * BLOB_MAX];
 
 static rmi_space_t sp_process;
 
@@ -26,16 +25,16 @@ static rmi_space_t process_space(void) {
 
 /* Packs a NULL-terminated array (argv or envp) into `out` as
  * NUL-separated bytes. Returns the length (0 for NULL), -1 when it does
- * not fit. Empty entries are skipped: the kernel drops them too. */
-static int pack_array(char *const arr[], uint8_t *out, unsigned int cap) {
+ * not fit. Legacy spawn skips empty entries; spawn_options retains them. */
+static int pack_array(char *const arr[], uint8_t *out, unsigned int cap, int preserve_empty) {
     unsigned int len = 0;
     int i;
 
     if (!arr) return 0;
     for (i = 0; arr[i]; i++) {
         size_t n = strlen(arr[i]);
-        if (!n) continue;
-        if (len + n + 1 > cap) return -1;
+        if (!n && !preserve_empty) continue;
+        if (n >= cap - len) return -1;
         memcpy(out + len, arr[i], n + 1);
         len += (unsigned int)n + 1;
     }
@@ -49,9 +48,10 @@ static int count_array(char *const arr[]) {
     return n;
 }
 
-static int spawn_common(const char *path, char *const argv[], char *const envp[]) {
+static int spawn_common(const char *path, char *const argv[], char *const envp[], const char *cwd, const char *argv0) {
     rmi_space_t sp;
-    rmi_value_t a[3], ret[1];
+    rmi_value_t a[5], ret[1];
+    uint8_t blob[2 * BLOB_MAX];
     int alen, elen, n, nret, r;
 
     if (!path || !*path) {
@@ -72,8 +72,8 @@ static int spawn_common(const char *path, char *const argv[], char *const envp[]
         return -1;
     }
 
-    alen = pack_array(argv, blob, BLOB_MAX);
-    elen = pack_array(envp, blob + BLOB_MAX, BLOB_MAX);
+    alen = pack_array(argv, blob, BLOB_MAX, cwd != NULL);
+    elen = pack_array(envp, blob + BLOB_MAX, BLOB_MAX, cwd != NULL);
     if (alen < 0 || elen < 0) {
         errno = EINVAL;
         return -1;
@@ -87,14 +87,24 @@ static int spawn_common(const char *path, char *const argv[], char *const envp[]
     a[1].u.b.data = blob;
     a[1].u.b.len = (uint32_t)alen;
     n = 2;
-    if (envp) {
+    if (envp || cwd) {
         a[2].type = RMI_BYTES;
         a[2].u.b.data = blob + BLOB_MAX;
         a[2].u.b.len = (uint32_t)elen;
         n = 3;
     }
+    if (cwd) {
+        a[3].type = RMI_STR;
+        a[3].u.s = cwd;
+        n = 4;
+    }
+    if (argv0) {
+        a[4].type = RMI_STR;
+        a[4].u.s = argv0;
+        n = 5;
+    }
     nret = 0;
-    r = rmi_call(sp, envp ? "spawn_env" : "spawn", a, n, ret, 1, &nret);
+    r = rmi_call(sp, argv0 ? "spawn_argv" : cwd ? "spawn_options" : envp ? "spawn_env" : "spawn", a, n, ret, 1, &nret);
     if (r != RMI_OK) return rmi_libc_fail(r);
     if (nret < 1 || ret[0].type != RMI_INT || ret[0].u.i <= 0) {
         errno = EIO;
@@ -104,11 +114,15 @@ static int spawn_common(const char *path, char *const argv[], char *const envp[]
 }
 
 int rmi_process_spawn(const char *path, char *const argv[]) {
-    return spawn_common(path, argv, NULL);
+    return spawn_common(path, argv, NULL, NULL, NULL);
 }
 
 int rmi_process_spawn_env(const char *path, char *const argv[], char *const envp[]) {
-    return spawn_common(path, argv, envp);
+    return spawn_common(path, argv, envp, NULL, NULL);
+}
+
+int rmi_process_spawn_options(const char *path, char *const argv[], char *const envp[], const char *cwd) {
+    return spawn_common(path, argv, envp, cwd ? cwd : "", NULL);
 }
 
 /* One `wait` or `wait_try` exchange. Returns 0 and stores the answer
@@ -244,7 +258,7 @@ int rmi_process_list(char *buf, size_t size) {
 }
 
 int rmi_process_info(int pid, struct rmi_process_info *info) {
-    static char line[INFO_LINE_MAX];
+    char line[INFO_LINE_MAX];
     rmi_space_t sp;
     rmi_value_t a[1];
     int len;
@@ -274,4 +288,59 @@ int rmi_process_info(int pid, struct rmi_process_info *info) {
     rmi_field_copy(info->exe, sizeof(info->exe), line, "exe");
     rmi_field_copy(info->cwd, sizeof(info->cwd), line, "cwd");
     return 0;
+}
+
+
+int posix_spawn(pid_t *restrict pid, const char *restrict path,
+                const posix_spawn_file_actions_t *file_actions,
+                const posix_spawnattr_t *restrict attrp,
+                char *const argv[restrict], char *const envp[restrict]) {
+    if (file_actions || attrp) return EOPNOTSUPP;
+    if (!pid || !path || !argv || !argv[0]) return EINVAL;
+    if (strlen(path) >= RMI_PROCESS_PATH_MAX) return ENAMETOOLONG;
+    if (strlen(argv[0]) >= BLOB_MAX || count_array(argv + 1) > RMI_PROCESS_MAX_ARGS ||
+        (envp && count_array(envp) > RMI_PROCESS_MAX_ENV)) return E2BIG;
+    for (int i = 0; i < 2; i++) {
+        char *const *items = i ? envp : argv + 1;
+        size_t used = 0;
+        if (!items) continue;
+        for (; *items; items++) {
+            size_t len = strlen(*items);
+            if (len >= BLOB_MAX - used) return E2BIG;
+            used += len + 1;
+        }
+    }
+    int child = spawn_common(path, argv + 1, envp, "", argv[0]);
+    if (child < 0) return errno;
+    *pid = child;
+    return 0;
+}
+
+pid_t waitpid(pid_t pid, int *status, int options) {
+    if (pid <= 0 || (options & ~WNOHANG)) {
+        errno = EOPNOTSUPP;
+        return -1;
+    }
+    int raw = 0;
+    int ret = rmi_process_waitpid(pid, &raw, options & WNOHANG ? RMI_WNOHANG : 0);
+    if (ret < 0) {
+        if (errno == ENOENT || errno == EACCES) errno = ECHILD;
+        return -1;
+    }
+    if (ret && status)
+        *status = RMI_PROCESS_SIGNALED(raw) ? (raw & 0x7f) : ((raw & 0xff) << 8);
+    return ret;
+}
+
+int kill(pid_t pid, int sig) {
+    if (pid <= 0 || sig != SIGKILL) {
+        errno = EOPNOTSUPP;
+        return -1;
+    }
+    int ret = rmi_process_kill(pid);
+    if (ret < 0) {
+        if (errno == ENOENT) errno = ESRCH;
+        else if (errno == EACCES) errno = EPERM;
+    }
+    return ret;
 }

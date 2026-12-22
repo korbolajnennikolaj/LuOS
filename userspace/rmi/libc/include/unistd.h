@@ -8,6 +8,8 @@
 extern "C" {
 #endif
 
+extern char **environ;
+
 #include <stddef.h>
 
 typedef long ssize_t;

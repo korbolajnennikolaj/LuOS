@@ -19,9 +19,13 @@ CFLAGS  = -m64 -ffreestanding -fno-builtin -fno-stack-protector -fno-pie -fno-pi
 
 OBJS = rmi_user.o rmi_start.o rmi_libc.o rmi_math.o rmi_ctype.o rmi_process.o rmi_scheduler.o rmi_stream.o rmi_gpu_upload.o
 
-OBJS += rmi_vk_graph.o
+OBJS += rmi_vk_graph.o rmi_thread.o
+
 
 all: librmi.a
+
+rmi_thread.o rmi_user.o rmi_libc.o: rmi_thread_state.h
+rmi_thread.o: include/pthread.h include/rmi/thread.h
 
 librmi.a: $(OBJS)
 	$(AR) rcs $@ $^

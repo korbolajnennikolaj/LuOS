@@ -1,0 +1,3 @@
+-- SPDX-License-Identifier: MIT
+local name, file = ...
+return { name = name, file = file }

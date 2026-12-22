@@ -62,6 +62,15 @@ enum rmi_op {
     RMI_OP_STREAM_CLOSE = 41,
     RMI_OP_SHARED_VIEW = 48, /* metadata only; returns a full-width scalar */
     RMI_OP_GPU_DMA_VIEW = 49,
+    RMI_OP_THREAD_CREATE = 50, /* entry, initial rsp, argument, FS base -> tid */
+    RMI_OP_THREAD_EXIT = 51,
+    RMI_OP_THREAD_JOIN = 52, /* tid -> original argument; consumes completion */
+    RMI_OP_FUTEX_WAIT = 53, /* aligned word, expected; relative timeout_ms (0: forever) */
+    RMI_OP_FUTEX_WAKE = 54, /* aligned word, maximum -> number woken */
+    RMI_OP_THREAD_TLS = 55,
+    RMI_OP_THREAD_SELF = 56,
+    RMI_OP_THREAD_CANCEL = 57, /* cooperative request */
+    RMI_OP_THREAD_CANCELLED = 58,
     RMI_OP__MAX
 };
 

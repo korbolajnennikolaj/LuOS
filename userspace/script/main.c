@@ -12,6 +12,7 @@
 #include "script.h"
 
 #include "rmi_sys.h"
+#include "micropython/mp_luos.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -23,6 +24,8 @@ static uint8_t io_buf[RMI_MSG_BUF_MAX];
 
 int main(int argc, char **argv) {
     if (argc < 2 || !argv[1] || !argv[1][0]) return 2;
+
+    if (strcmp(argv[1], "--python-worker") == 0) return mp_luos_worker(argc - 2, argv + 2);
 
     script_self_space = rmi_attach(argv[1]);
     if (!script_self_space) return 3;

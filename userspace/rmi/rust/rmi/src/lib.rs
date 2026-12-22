@@ -82,6 +82,8 @@ pub mod process;
 pub mod scheduler;
 pub mod service;
 pub mod storage;
+pub mod sync;
+pub mod thread;
 pub mod time;
 pub mod usb;
 
@@ -234,7 +236,7 @@ impl Msg {
     pub fn ring(&mut self) -> i32 {
         self.ver = MSG_VERSION;
         let ptr = self as *mut Msg;
-        let ret;
+        let ret: i64;
         unsafe {
             asm!(
                 "syscall",

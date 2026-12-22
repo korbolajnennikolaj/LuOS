@@ -574,6 +574,7 @@ int mm_handle_fault(struct mm *mm, uint64_t addr, uint64_t err) {
 }
 
 
+extern char uaccess_word_insn[];
 extern char uaccess_copy_insn[];
 extern char uaccess_set_insn[];
 extern char uaccess_fault[];
@@ -605,6 +606,19 @@ __attribute__((naked)) int uaccess_set(void *dst, int c, size_t n) {
         "rep stosb\n\t"
         "xor %eax, %eax\n\t"
         "ret\n\t");
+}
+
+__attribute__((naked,noinline)) static int read_word(uint32_t *dst, uint64_t src) {
+    (void)dst; (void)src;
+    asm volatile(".global uaccess_word_insn\n"
+                 "uaccess_word_insn: mov (%rsi), %eax\n"
+                 "mov %eax, (%rdi)\n"
+                 "xor %eax, %eax\nret");
+}
+
+int load_user_word(uint32_t *dst, uint64_t src) {
+    if (!src || (src & 3) || !user_range_ok(src, sizeof(*dst))) return -LX_EFAULT;
+    return read_word(dst, src);
 }
 
 bool user_range_ok(uint64_t addr, size_t n) {
@@ -699,7 +713,8 @@ int user_fault(struct registers *regs, uint64_t addr) {
     if (r == 0) return 1;
 
     if (!from_user) {
-        if (regs->rip == (uint64_t)uaccess_copy_insn || regs->rip == (uint64_t)uaccess_set_insn) {
+        if (regs->rip == (uint64_t)uaccess_copy_insn || regs->rip == (uint64_t)uaccess_set_insn ||
+            regs->rip == (uint64_t)uaccess_word_insn) {
             regs->rip = (uint64_t)uaccess_fault;
             return 1;
         }

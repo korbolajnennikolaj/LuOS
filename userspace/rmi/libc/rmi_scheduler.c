@@ -62,7 +62,7 @@ int rmi_scheduler_snapshot(char *buf, size_t size) {
 }
 
 int rmi_scheduler_task_info(struct rmi_scheduler_task *tasks, int max) {
-    static char text[SNAPSHOT_MAX];
+    char text[SNAPSHOT_MAX];
     int len, count = 0;
     char *p;
 
@@ -105,7 +105,7 @@ int rmi_scheduler_task_info(struct rmi_scheduler_task *tasks, int max) {
 }
 
 int rmi_scheduler_core_info(int core, struct rmi_scheduler_core *info) {
-    static char line[CORE_LINE_MAX];
+    char line[CORE_LINE_MAX];
     rmi_space_t sp;
     rmi_value_t a[1];
     int len;

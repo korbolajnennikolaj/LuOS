@@ -123,7 +123,7 @@ static long do_stat_path(struct process *p, int dirfd, uint64_t upath, struct lx
             struct ufile *f = (dirfd == LX_AT_FDCWD) ? NULL : fd_get(p, dirfd);
             if (!f) {
                 if (dirfd != LX_AT_FDCWD) return -LX_EBADF;
-                return vfs_stat(p->cwd, st);
+                { char cwd[PROC_PATH_MAX]; proc_cwd_copy(p, cwd); return vfs_stat(cwd, st); }
             }
             int r = f->ops->stat ? f->ops->stat(f, st) : -LX_EINVAL;
             ufile_put(f);
@@ -423,9 +423,11 @@ static long sys_readlink(struct process *p, int dirfd, uint64_t upath, uint64_t 
 }
 
 static long sys_getcwd(struct process *p, uint64_t ubuf, uint64_t n) {
-    size_t len = strlen(p->cwd) + 1;
+    char cwd[PROC_PATH_MAX];
+    proc_cwd_copy(p, cwd);
+    size_t len = strlen(cwd) + 1;
     if (len > n) return -LX_ERANGE;
-    if (copy_to_user(ubuf, p->cwd, len)) return -LX_EFAULT;
+    if (copy_to_user(ubuf, cwd, len)) return -LX_EFAULT;
     return (long)len;
 }
 
@@ -434,8 +436,7 @@ static long sys_chdir_abs(struct process *p, const char *abs) {
     int r = vfs_stat(abs, &st);
     if (r) return r;
     if ((st.st_mode & LX_S_IFMT) != LX_S_IFDIR) return -LX_ENOTDIR;
-    strncpy(p->cwd, abs, sizeof(p->cwd) - 1);
-    p->cwd[sizeof(p->cwd) - 1] = '\0';
+    proc_cwd_set(p, abs);
     return 0;
 }
 

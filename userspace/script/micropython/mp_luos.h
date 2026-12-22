@@ -22,12 +22,15 @@ void mp_luos_deinit(void);
 // Binds the GC stack scan to the calling thread before it runs Python
 // code in the runtime (the script servant of a Python space does).
 void mp_luos_bind_thread(void);
+/* Bind to a local variable in the outer interpreter entry frame. */
+void mp_luos_bind_stack(void *here);
 
 // Compiles and runs one line/block of Python code (e.g. a line typed
 // into the kernel shell's interactive REPL). Returns 0 on success,
 // -1 if an unhandled exception was raised (the text has already been
 // printed) or no runtime is up.
 int mp_luos_exec_str(const char *src);
+int mp_luos_worker(int argc, char **argv);
 
 // Runs MicroPython's own "friendly" REPL (with its own command
 // history via readline) on top of mp_hal_stdin_rx_chr/mp_hal_stdout_tx_strn.

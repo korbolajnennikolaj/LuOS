@@ -12,8 +12,10 @@
 #include "rmi_sys.h"
 
 extern int main(int argc, char **argv);
+extern char **environ __attribute__((weak));
 
 __attribute__((noreturn)) void rmi_start_main(int argc, char **argv) {
+    if (&environ) environ = argv + argc + 1;
     int code = main(argc, argv);
     rmi_exit(code);
 }

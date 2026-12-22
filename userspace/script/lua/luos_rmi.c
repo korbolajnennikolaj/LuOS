@@ -1352,35 +1352,51 @@ static int spawn_result(lua_State *L, const char *path, int n) {
     return n;
 }
 
-static int l_process_spawn(lua_State *L) {
-    const char *path = luaL_checkstring(L, 1);
-    /* The space takes (path, args): the path has to be on the stack below
-     * the packed arguments, because space_call() reads its arguments from
-     * the top of the stack. */
-    lua_pushvalue(L, 1);
-    if (lua_isnoneornil(L, 2)) return spawn_result(L, path, space_call(L, "process", "spawn", 1));
-    if (lua_istable(L, 2)) {
+static void process_pack(lua_State *L, int index, lua_Integer max) {
+    if (lua_isnoneornil(L, index)) {
+        lua_pushliteral(L, "");
+        string_to_bytes(L);
+    } else if (lua_istable(L, index)) {
         luaL_Buffer b;
         luaL_buffinit(L, &b);
-        lua_Integer count = luaL_len(L, 2);
+        lua_Integer count = luaL_len(L, index);
+        if (count < 0 || count > max) luaL_argerror(L, index, "too many process arguments");
+        size_t total = 0;
         for (lua_Integer i = 1; i <= count; i++) {
-            lua_rawgeti(L, 2, i);
+            lua_rawgeti(L, index, i);
             size_t len = 0;
             const char *s = luaL_checklstring(L, -1, &len);
+            if (memchr(s, 0, len) || len >= 16384 - total)
+                luaL_argerror(L, index, "invalid process argument");
+            total += len + 1;
             luaL_addlstring(&b, s, len);
             luaL_addchar(&b, '\0');
             lua_pop(L, 1);
         }
         luaL_pushresult(&b);
         string_to_bytes(L);
-    } else if (!lua_isuserdata(L, 2)) {
-        if (!lua_isstring(L, 2)) return luaL_argerror(L, 2, "expected a table of arguments, a string or rmi.bytes");
-        lua_pushvalue(L, 2);
+    } else if (!lua_isuserdata(L, index)) {
+        if (!lua_isstring(L, index)) luaL_argerror(L, index, "expected a string table or rmi.bytes");
+        lua_pushvalue(L, index);
         string_to_bytes(L);
     } else {
-        lua_pushvalue(L, 2);
+        lua_pushvalue(L, index);
     }
-    return spawn_result(L, path, space_call(L, "process", "spawn", 2));
+}
+
+/* rmi.process.spawn(path[, args[, env[, cwd]]]) -> pid.
+ * Tables contain individual strings; env contains KEY=VALUE entries. */
+static int l_process_spawn(lua_State *L) {
+    const char *path = luaL_checkstring(L, 1);
+    int argc = lua_gettop(L);
+    int legacy = argc == 2 && !lua_isnoneornil(L, 2) && !lua_istable(L, 2);
+    lua_settop(L, 4);
+    lua_pushvalue(L, 1);
+    process_pack(L, 2, 62);
+    if (legacy) return spawn_result(L, path, space_call(L, "process", "spawn", 2));
+    process_pack(L, 3, 64);
+    lua_pushstring(L, luaL_optstring(L, 4, ""));
+    return spawn_result(L, path, space_call(L, "process", "spawn_options", 4));
 }
 
 /* Functions of the typed modules that do more than one call */
@@ -1500,7 +1516,10 @@ static void open_lib(lua_State *L) {
         lua_setfield(L, -2, consts[i].name);
     }
     open_modules(L);
-    /* the library table is on the top of the stack: lua_setglobal pops it as the value */
+    luaL_getsubtable(L, LUA_REGISTRYINDEX, LUA_LOADED_TABLE);
+    lua_pushvalue(L, -2);
+    lua_setfield(L, -2, "rmi");
+    lua_pop(L, 1);
     lua_setglobal(L, "rmi");
 }
 

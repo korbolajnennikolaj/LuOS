@@ -3,6 +3,7 @@
 
 #include "drivers/GPU/gpu_dmaview.h"
 #include "rmi_internal.h"
+#include "rmi_native.h"
 #include "components/Interruptions/isr.h"
 #include "components/Memory/heap.h"
 #include "components/logger.h"
@@ -73,10 +74,11 @@ static int handle(struct process *p, struct rmi_msg *m, uint8_t *buf) {
         }
 
         case RMI_OP_IMPORT: {
-            char abs[RMI_PATH_MAX];
+            char abs[RMI_PATH_MAX], cwd[PROC_PATH_MAX];
+            proc_cwd_copy(p, cwd);
             const char *target = m->aux[0] == RMI_FILE ? m->path : m->name;
             if (m->aux[0] == RMI_FILE && m->path[0] != '/') {
-                if (rmi_resolve_path(p->cwd, m->path, abs, sizeof(abs)) != RMI_OK) {
+                if (rmi_resolve_path(cwd, m->path, abs, sizeof(abs)) != RMI_OK) {
                     r = RMI_ERR_INVAL;
                     break;
                 }
@@ -470,16 +472,17 @@ static int handle(struct process *p, struct rmi_msg *m, uint8_t *buf) {
                 r = RMI_ERR_INVAL;
                 break;
             }
-            char abs[RMI_PATH_MAX];
+            char abs[RMI_PATH_MAX], cwd[PROC_PATH_MAX];
+            proc_cwd_copy(p, cwd);
             const char *base = m->path;
             if (m->path[0] && m->path[0] != '/') {
-                if (rmi_resolve_path(p->cwd, m->path, abs, sizeof(abs)) != RMI_OK) {
+                if (rmi_resolve_path(cwd, m->path, abs, sizeof(abs)) != RMI_OK) {
                     r = RMI_ERR_INVAL;
                     break;
                 }
                 base = abs;
             } else if (!m->path[0]) {
-                base = p->cwd;
+                base = cwd;
             }
             rmi_space_t h = rmi_parse(m->name[0] ? m->name : NULL, (const char *)buf, base);
             if (!h) r = rmi_errno();
@@ -595,6 +598,8 @@ long rmi_doorbell(struct registers *r) {
     struct rmi_msg m;
     if (copy_from_user(&m, r->rdi, sizeof(m))) return RMI_ERR_INVAL;
     if (m.ver != RMI_MSG_VERSION) return RMI_ERR_INVAL;
+    if (m.op >= RMI_OP_THREAD_CREATE && m.op <= RMI_OP_THREAD_CANCELLED)
+        return rmi_native_dispatch(p, &m);
     if (m.op == RMI_OP_GPU_DMA_VIEW) return gpu_dmaview_dispatch(p, &m);
     if (m.op == RMI_OP_SHARED_VIEW) return rmi_shared_dispatch(p, &m);
     if (m.op >= RMI_OP_STREAM_CREATE && m.op <= RMI_OP_STREAM_CLOSE)

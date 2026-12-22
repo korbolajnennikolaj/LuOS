@@ -35,14 +35,16 @@ SRC_C = \
 	mphalport.c \
 	modrandom.c \
 	modtime.c \
+	modmultiprocessing.c \
 	modos.c \
 	modfile.c \
 	modrmi.c \
 	shared/readline/readline.c \
 	shared/runtime/pyexec.c \
+	shared/runtime/gchelper_generic.c \
 	shared/runtime/interrupt_char.c \
 
-SRC_QSTR += main.c modrandom.c modtime.c modos.c modfile.c mphalport.c modrmi.c
+SRC_QSTR += main.c modrandom.c modtime.c modmultiprocessing.c modos.c modfile.c mphalport.c modrmi.c
 SRC_QSTR += shared/readline/readline.c shared/runtime/pyexec.c
 
 include $(TOP)/py/py.mk

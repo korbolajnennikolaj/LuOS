@@ -14,7 +14,7 @@
 // of the previous exchange are no longer needed (rmi_serve() does it
 // before every call it hands out).
 
-#include "rmi_sys.h"
+#include "rmi_thread_state.h"
 
 #include <stddef.h>
 
@@ -74,30 +74,46 @@ static void strncpy_(char *dst, const char *src, size_t cap) {
 /* Arena and errors                                                 */
 /* ---------------------------------------------------------------- */
 
-#define RMI_ARENA_SIZE (64u * 1024u)
-static unsigned char arena[RMI_ARENA_SIZE];
-static unsigned int arena_pos;
-static int tls_errno;
+static struct rmi_thread_state initial_state;
+
+struct rmi_thread_state *rmi_thread_state_current(void) {
+    struct rmi_msg m;
+    rmi_msg_init(&m, RMI_OP_THREAD_TLS);
+    long base = rmi_syscall3(RMI_DOORBELL_NR_LONG, (long)&m, 0, 0);
+    return base > 0 ? (struct rmi_thread_state *)(uintptr_t)base : &initial_state;
+}
+
+int rmi_initial_thread_state(const struct rmi_thread_state *state) {
+    return state == &initial_state;
+}
+
+void *rmi_cxx_eh_globals(void) {
+    return rmi_thread_state_current()->cxx_eh_globals;
+}
 
 void rmi_arena_reset(void) {
-    arena_pos = 0;
+    struct rmi_thread_state *state = rmi_thread_state_current();
+    state->arena_pos = 0;
 }
 
 static void *arena_alloc(unsigned int n) {
+    struct rmi_thread_state *state = rmi_thread_state_current();
     if (n == 0) n = 1;
     unsigned int a = (n + 15u) & ~15u;
-    if (a < n || arena_pos + a > RMI_ARENA_SIZE) return NULL;
-    void *p = arena + arena_pos;
-    arena_pos += a;
+    if (a < n || a > RMI_ARENA_SIZE - state->arena_pos) return NULL;
+    void *p = state->arena + state->arena_pos;
+    state->arena_pos += a;
     return p;
 }
 
 int rmi_errno(void) {
-    return tls_errno;
+    struct rmi_thread_state *state = rmi_thread_state_current();
+    return state->rmi_error;
 }
 
 static int ret_code(int e) {
-    if (e < 0) tls_errno = e;
+    struct rmi_thread_state *state = rmi_thread_state_current();
+    if (e < 0) state->rmi_error = e;
     return e;
 }
 
@@ -115,6 +131,7 @@ void rmi_value_free(rmi_value_t *v) {
 
 int rmi_value_set_str(rmi_value_t *v, const char *s) {
     size_t n = s ? cstrlen(s) + 1 : 1;
+    if (n > RMI_ARENA_SIZE) return RMI_ERR_NOMEM;
     char *p = (char *)arena_alloc((unsigned int)n);
     if (!p) return RMI_ERR_NOMEM;
     if (s) memcpy(p, s, n);
@@ -144,6 +161,7 @@ int rmi_value_dup(const rmi_value_t *src, rmi_value_t *dst) {
     if (src->type == RMI_STR) {
         if (!src->u.s) return rmi_value_set_str(dst, NULL);
         if (src->u.b.len) {
+            if (src->u.b.len >= RMI_ARENA_SIZE) return RMI_ERR_NOMEM;
             char *p = (char *)arena_alloc(src->u.b.len + 1);
             if (!p) return RMI_ERR_NOMEM;
             memcpy(p, src->u.s, src->u.b.len);
@@ -501,15 +519,11 @@ int rmi_wire_decode(const uint8_t *buf, uint32_t len, rmi_value_t *v, int max, i
 /* Doorbell                                                         */
 /* ---------------------------------------------------------------- */
 
-static uint8_t io_buf[RMI_MSG_BUF_MAX];
-static uint32_t io_len;
-static uint64_t io_aux[4];
-static struct rmi_msg io_msg; /* the reply: name / space come back in the struct */
-
 /* One exchange. out/out_len: payload to send; the reply payload lands
  * in io_buf (io_len bytes), the reply aux[] in io_aux. */
 static int door(uint32_t op, rmi_space_t sp, const char *name, const char *path, const void *out, uint32_t out_len, uint32_t timeout_ms,
                 const uint64_t aux_in[4]) {
+    struct rmi_thread_state *state = rmi_thread_state_current();
     struct rmi_msg m;
     memset(&m, 0, sizeof(m));
     m.op = op;
@@ -518,15 +532,15 @@ static int door(uint32_t op, rmi_space_t sp, const char *name, const char *path,
     strncpy_(m.path, path, sizeof(m.path));
     if (aux_in) memcpy(m.aux, aux_in, sizeof(m.aux));
     m.timeout_ms = timeout_ms;
-    if (out && out_len) memcpy(io_buf, out, out_len > sizeof(io_buf) ? sizeof(io_buf) : out_len);
-    m.buf = (uint64_t)(uintptr_t)io_buf;
+    if (out && out_len && out != state->io_buf) memcpy(state->io_buf, out, out_len > sizeof(state->io_buf) ? sizeof(state->io_buf) : out_len);
+    m.buf = (uint64_t)(uintptr_t)state->io_buf;
     m.buf_len = out ? out_len : 0;
-    m.buf_cap = sizeof(io_buf);
+    m.buf_cap = sizeof(state->io_buf);
     int r = rmi_doorbell(&m);
     if (r != RMI_OK) return ret_code(r);
-    memcpy(&io_msg, &m, sizeof(m));
-    io_len = m.buf_len;
-    memcpy(io_aux, m.aux, sizeof(io_aux));
+    memcpy(&state->io_msg, &m, sizeof(m));
+    state->io_len = m.buf_len;
+    memcpy(state->io_aux, m.aux, sizeof(state->io_aux));
     return ret_code(m.status);
 }
 
@@ -535,10 +549,11 @@ static int door(uint32_t op, rmi_space_t sp, const char *name, const char *path,
 /* ---------------------------------------------------------------- */
 
 rmi_space_t rmi_import(rmi_space_kind_t kind, const char *name_or_path) {
+    struct rmi_thread_state *state = rmi_thread_state_current();
     uint64_t aux[4] = {(uint64_t)kind, 0, 0, 0};
     if (door(RMI_OP_IMPORT, 0, kind == RMI_FILE ? NULL : name_or_path, kind == RMI_FILE ? name_or_path : NULL, NULL, 0, 0, aux) != RMI_OK)
         return 0;
-    return io_msg.space; /* the kernel hands the handle back in the struct */
+    return state->io_msg.space; /* the kernel hands the handle back in the struct */
 }
 
 int rmi_unload(rmi_space_t sp) {
@@ -546,39 +561,43 @@ int rmi_unload(rmi_space_t sp) {
 }
 
 int rmi_list(rmi_space_kind_t kind, rmi_space_t *out, int max) {
+    struct rmi_thread_state *state = rmi_thread_state_current();
     uint64_t aux[4] = {(uint64_t)kind, 0, 0, 0};
     int r = door(RMI_OP_LIST, 0, NULL, NULL, NULL, 0, 0, aux);
     if (r != RMI_OK) return r;
-    int n = (int)(io_len / sizeof(uint64_t));
+    int n = (int)(state->io_len / sizeof(uint64_t));
     if (out) {
         if (n > max) n = max;
-        memcpy(out, io_buf, (size_t)n * sizeof(uint64_t));
+        memcpy(out, state->io_buf, (size_t)n * sizeof(uint64_t));
     }
     return n;
 }
 
 int rmi_info(rmi_space_t sp, struct rmi_space_info *info) {
+    struct rmi_thread_state *state = rmi_thread_state_current();
     int r = door(RMI_OP_INFO_SPACE, sp, NULL, NULL, NULL, 0, 0, NULL);
     if (r != RMI_OK) return r;
-    if (io_len < sizeof(*info)) return RMI_ERR_PROTO;
-    if (info) memcpy(info, io_buf, sizeof(*info));
+    if (state->io_len < sizeof(*info)) return RMI_ERR_PROTO;
+    if (info) memcpy(info, state->io_buf, sizeof(*info));
     return RMI_OK;
 }
 
 int rmi_symbols(rmi_space_t sp, struct rmi_sym_info *out, int max) {
+    struct rmi_thread_state *state = rmi_thread_state_current();
     int r = door(RMI_OP_SYMBOLS, sp, NULL, NULL, NULL, 0, 0, NULL);
     if (r != RMI_OK) return r;
-    int n = (int)(io_len / sizeof(*out));
+    int n = (int)(state->io_len / sizeof(*out));
     if (out && n > 0) {
         if (n > max) n = max;
-        memcpy(out, io_buf, (size_t)n * sizeof(*out));
+        memcpy(out, state->io_buf, (size_t)n * sizeof(*out));
     }
     return n;
 }
 
 int rmi_lookup(rmi_space_t sp, const char *name, struct rmi_sym_info *out) {
+    struct rmi_thread_state *state = rmi_thread_state_current();
     if (!name || !out) return RMI_ERR_INVAL;
-    struct rmi_sym_info *syms = (struct rmi_sym_info *)io_buf;
+    struct rmi_sym_info *syms = (struct rmi_sym_info *)state->io_buf;
     int n = rmi_symbols(sp, NULL, 0);
     if (n < 0) return n;
     for (int i = 0; i < n; i++)
@@ -594,15 +613,17 @@ int rmi_load(rmi_space_t sp) {
 }
 
 rmi_space_t rmi_attach(const char *name) {
+    struct rmi_thread_state *state = rmi_thread_state_current();
     if (!name) return 0;
     if (door(RMI_OP_ATTACH, 0, name, NULL, NULL, 0, 0, NULL) != RMI_OK) return 0;
-    return io_msg.space;
+    return state->io_msg.space;
 }
 
 int rmi_map(rmi_space_t sp, const char *name) {
+    struct rmi_thread_state *state = rmi_thread_state_current();
     int r = door(RMI_OP_MAP, sp, name, NULL, NULL, 0, 0, NULL);
     if (r != RMI_OK) return r;
-    return (int)(uint32_t)io_aux[0];
+    return (int)(uint32_t)state->io_aux[0];
 }
 
 void *rmi_buffer_ptr(rmi_space_t sp, const char *name, uint32_t *size_out) {
@@ -624,13 +645,14 @@ uint64_t rmi_buffer_phys(rmi_space_t sp, const char *name, uint32_t index) {
 /* ---------------------------------------------------------------- */
 
 int rmi_get(rmi_space_t sp, const char *name, rmi_value_t *out) {
+    struct rmi_thread_state *state = rmi_thread_state_current();
     if (!name || !out) return RMI_ERR_INVAL;
     rmi_value_clear(out);
     int r = door(RMI_OP_GET, sp, name, NULL, NULL, 0, 0, NULL);
     if (r != RMI_OK) return r;
     rmi_arena_reset();
     int n = 0;
-    r = rmi_wire_decode(io_buf, io_len, out, 1, &n);
+    r = rmi_wire_decode(state->io_buf, state->io_len, out, 1, &n);
     if (r != RMI_OK) return r;
     return n == 1 ? RMI_OK : RMI_ERR_PROTO;
 }
@@ -660,10 +682,11 @@ int rmi_buffer(rmi_space_t sp, const char *name, uint32_t size) {
 }
 
 int rmi_access_get(rmi_space_t sp, const char *name) {
+    struct rmi_thread_state *state = rmi_thread_state_current();
     uint64_t aux[4] = {(uint64_t)(int64_t)-1, 0, 0, 0};
     int r = door(RMI_OP_ACCESS, sp, name, NULL, NULL, 0, 0, aux);
     if (r != RMI_OK) return r;
-    return (int)(uint32_t)io_aux[1];
+    return (int)(uint32_t)state->io_aux[1];
 }
 
 int rmi_access_set(rmi_space_t sp, const char *name, int access) {
@@ -683,34 +706,32 @@ struct rmi_export_rec {
 };
 
 static struct rmi_export_rec exports[64];
+static unsigned int export_lock;
 
 int rmi_call(rmi_space_t sp, const char *fn, const rmi_value_t *args, int nargs, rmi_value_t *ret, int nret_cap, int *nret) {
+    struct rmi_thread_state *state = rmi_thread_state_current();
     if (!fn || nargs < 0 || nargs > RMI_MAX_ARGS) return RMI_ERR_INVAL;
     if (nret) *nret = 0;
-    int n = rmi_wire_encode(io_buf, sizeof(io_buf), args, nargs);
+    int n = rmi_wire_encode(state->io_buf, sizeof(state->io_buf), args, nargs);
     if (n < 0) return n;
-    uint8_t *send = io_buf;
-    (void)send;
-    /* args and results share io_buf: encode into a scratch copy first */
-    static uint8_t call_buf[RMI_MSG_BUF_MAX];
-    memcpy(call_buf, io_buf, (size_t)n);
     uint64_t aux[4] = {(uint64_t)(nret_cap > 0 ? nret_cap : 1), 0, 0, 0};
-    int r = door(RMI_OP_CALL, sp, fn, NULL, call_buf, (uint32_t)n, 10000u, aux);
+    int r = door(RMI_OP_CALL, sp, fn, NULL, state->io_buf, (uint32_t)n, 10000u, aux);
     if (r != RMI_OK) return r;
     if (ret && nret_cap > 0) {
         int cnt = 0;
         rmi_arena_reset();
-        r = rmi_wire_decode(io_buf, io_len, ret, nret_cap, &cnt);
+        r = rmi_wire_decode(state->io_buf, state->io_len, ret, nret_cap, &cnt);
         if (r != RMI_OK) return r;
         if (nret) *nret = cnt;
     } else if (nret) {
-        *nret = (int)io_aux[1];
+        *nret = (int)state->io_aux[1];
     }
     return RMI_OK;
 }
 
 int rmi_export(rmi_space_t sp, const char *fn, rmi_fn_t impl, void *ctx, const char *sig) {
     if (!fn || !impl) return RMI_ERR_INVAL;
+    rmi_runtime_lock(&export_lock);
     int slot = -1;
     for (int i = 0; i < 64; i++) {
         if (exports[i].fn && exports[i].sp == sp && strcmp_(exports[i].name, fn) == 0) {
@@ -719,35 +740,42 @@ int rmi_export(rmi_space_t sp, const char *fn, rmi_fn_t impl, void *ctx, const c
         }
         if (slot < 0 && !exports[i].fn) slot = i;
     }
-    if (slot < 0) return RMI_ERR_NOSPACE;
+    if (slot < 0) {
+        rmi_runtime_unlock(&export_lock);
+        return RMI_ERR_NOSPACE;
+    }
+    struct rmi_export_rec old = exports[slot];
     exports[slot].sp = sp;
     strncpy_(exports[slot].name, fn, sizeof(exports[slot].name));
     exports[slot].fn = impl;
     exports[slot].ctx = ctx;
     uint64_t aux[4] = {1, 0, 0, 0};
-    return door(RMI_OP_EXPORT, sp, fn, sig, sig, sig ? (uint32_t)cstrlen(sig) + 1 : 0, 0, aux);
+    int r = door(RMI_OP_EXPORT, sp, fn, sig, sig, sig ? (uint32_t)cstrlen(sig) + 1 : 0, 0, aux);
+    if (r != RMI_OK) exports[slot] = old;
+    rmi_runtime_unlock(&export_lock);
+    return r;
 }
 
 int64_t rmi_call_async(rmi_space_t sp, const char *fn, const rmi_value_t *args, int nargs, rmi_event_fn_t done, void *ctx) {
+    struct rmi_thread_state *state = rmi_thread_state_current();
     (void)done;
     (void)ctx; /* ring-3 completions are fetched with rmi_future_wait() */
-    int n = rmi_wire_encode(io_buf, sizeof(io_buf), args, nargs);
+    int n = rmi_wire_encode(state->io_buf, sizeof(state->io_buf), args, nargs);
     if (n < 0) return n;
-    static uint8_t async_buf[RMI_MSG_BUF_MAX];
-    memcpy(async_buf, io_buf, (size_t)n);
-    int r = door(RMI_OP_CALL_ASYNC, sp, fn, NULL, async_buf, (uint32_t)n, 0, NULL);
+    int r = door(RMI_OP_CALL_ASYNC, sp, fn, NULL, state->io_buf, (uint32_t)n, 0, NULL);
     if (r != RMI_OK) return r;
-    return (int64_t)io_aux[0];
+    return (int64_t)state->io_aux[0];
 }
 
 int rmi_future_wait_ret(int64_t future, uint32_t timeout_ms, rmi_value_t *ret, int nret_cap, int *nret) {
+    struct rmi_thread_state *state = rmi_thread_state_current();
     if (nret) *nret = 0;
     uint64_t aux[4] = {(uint64_t)future, 0, 0, 0};
     int r = door(RMI_OP_FUTURE_WAIT, 0, NULL, NULL, NULL, 0, timeout_ms, aux);
     if (r != RMI_OK) return r;
     if (!ret || nret_cap <= 0) return RMI_OK;
     rmi_arena_reset();
-    return rmi_wire_decode(io_buf, io_len, ret, nret_cap, nret);
+    return rmi_wire_decode(state->io_buf, state->io_len, ret, nret_cap, nret);
 }
 
 int rmi_future_wait(int64_t future, uint32_t timeout_ms) {
@@ -764,27 +792,30 @@ int rmi_future_cancel(int64_t future) {
 }
 
 int rmi_serve(rmi_space_t sp, uint32_t timeout_ms) {
+    struct rmi_thread_state *state = rmi_thread_state_current();
     int r = door(RMI_OP_RECV, sp, NULL, NULL, NULL, 0, timeout_ms, NULL);
     if (r == RMI_ERR_TIMEOUT) return 0;
     if (r != RMI_OK) return r;
     /* RECV filled name (the function), aux[0] = seq, aux[1] = argc and
      * left the encoded arguments in the payload */
-    uint32_t seq = (uint32_t)io_aux[0];
-    const struct rmi_export_rec *e = NULL;
+    uint32_t seq = (uint32_t)state->io_aux[0];
+    struct rmi_export_rec e = {0};
+    rmi_runtime_lock(&export_lock);
     for (int i = 0; i < 64; i++)
-        if (exports[i].fn && exports[i].sp == sp && strcmp_(exports[i].name, io_msg.name) == 0) {
-            e = &exports[i];
+        if (exports[i].fn && exports[i].sp == sp && strcmp_(exports[i].name, state->io_msg.name) == 0) {
+            e = exports[i];
             break;
         }
+    rmi_runtime_unlock(&export_lock);
     uint64_t aux[4] = {RMI_ERR_NOIMPL, seq, 0, 0};
-    if (!e) return door(RMI_OP_REPLY, sp, NULL, NULL, NULL, 0, 0, aux);
+    if (!e.fn) return door(RMI_OP_REPLY, sp, NULL, NULL, NULL, 0, 0, aux);
     rmi_arena_reset();
     rmi_value_t args[RMI_MAX_ARGS], ret[RMI_MAX_RET];
     memset(args, 0, sizeof(args));
     memset(ret, 0, sizeof(ret));
     int n = 0;
-    if (rmi_wire_decode(io_buf, io_len, args, RMI_MAX_ARGS, &n) != RMI_OK) n = 0;
-    static uint8_t keep_buf[RMI_MSG_BUF_MAX];
+    if (rmi_wire_decode(state->io_buf, state->io_len, args, RMI_MAX_ARGS, &n) != RMI_OK) n = 0;
+    uint8_t keep_buf[RMI_MSG_BUF_MAX];
     size_t used = 0;
     for (int i = 0; i < n; i++) {
         if (args[i].type != RMI_STR && args[i].type != RMI_BYTES) continue;
@@ -794,9 +825,9 @@ int rmi_serve(rmi_space_t sp, uint32_t timeout_ms) {
         args[i].u.b.data = keep_buf + used;
         used += len;
     }
-    int status = e->fn(e->ctx, args, n, ret, RMI_MAX_RET);
+    int status = e.fn(e.ctx, args, n, ret, RMI_MAX_RET);
     for (int i = 0; i < n; i++) rmi_value_free(&args[i]);
-    static uint8_t reply_buf[RMI_MSG_BUF_MAX];
+    uint8_t reply_buf[RMI_MSG_BUF_MAX];
     uint32_t len = 0;
     if (status >= 0) {
         int enc = rmi_wire_encode(reply_buf, sizeof(reply_buf), ret, status);
@@ -828,28 +859,40 @@ struct rmi_sub_rec {
 };
 
 static struct rmi_sub_rec subs[32];
+static unsigned int sub_lock;
 
 int rmi_subscribe(rmi_space_t sp, const char *event, rmi_event_fn_t cb, void *ctx) {
+    struct rmi_thread_state *state = rmi_thread_state_current();
     if (!event || !cb) return RMI_ERR_INVAL;
+    rmi_runtime_lock(&sub_lock);
     int slot = -1;
     for (int i = 0; i < 32; i++)
         if (!subs[i].fn) {
             slot = i;
             break;
         }
-    if (slot < 0) return RMI_ERR_NOSPACE;
+    if (slot < 0) {
+        rmi_runtime_unlock(&sub_lock);
+        return RMI_ERR_NOSPACE;
+    }
     int r = door(RMI_OP_SUBSCRIBE, sp, event, NULL, NULL, 0, 0, NULL);
-    if (r != RMI_OK) return r;
+    if (r != RMI_OK) {
+        rmi_runtime_unlock(&sub_lock);
+        return r;
+    }
     subs[slot].sp = sp;
     strncpy_(subs[slot].event, event, sizeof(subs[slot].event));
-    subs[slot].id = (int)(uint32_t)io_aux[0];
+    subs[slot].id = (int)(uint32_t)state->io_aux[0];
     subs[slot].fn = cb;
     subs[slot].ctx = ctx;
-    return subs[slot].id;
+    int id = subs[slot].id;
+    rmi_runtime_unlock(&sub_lock);
+    return id;
 }
 
 int rmi_unsubscribe(rmi_space_t sp, const char *event, int sub_id) {
     int r = sub_id > 0 ? RMI_ERR_NOENT : RMI_OK;
+    rmi_runtime_lock(&sub_lock);
     for (int i = 0; i < 32; i++) {
         if (!subs[i].fn || subs[i].sp != sp) continue;
         if (sub_id > 0 && subs[i].id != sub_id) continue;
@@ -857,9 +900,10 @@ int rmi_unsubscribe(rmi_space_t sp, const char *event, int sub_id) {
         uint64_t aux[4] = {(uint64_t)(uint32_t)subs[i].id, 0, 0, 0};
         if (door(RMI_OP_UNSUBSCRIBE, sp, event, NULL, NULL, 0, 0, aux) != RMI_OK) r = RMI_ERR_NOENT;
         else r = RMI_OK;
-        subs[i].fn = NULL;
-        if (sub_id > 0) return r;
+        if (r == RMI_OK) subs[i].fn = NULL;
+        if (sub_id > 0) break;
     }
+    rmi_runtime_unlock(&sub_lock);
     return r;
 }
 
@@ -872,20 +916,27 @@ int rmi_publish(rmi_space_t sp, const char *event, const rmi_value_t *args, int 
 }
 
 int rmi_poll(uint32_t timeout_ms) {
+    struct rmi_thread_state *state = rmi_thread_state_current();
     int r = door(RMI_OP_POLL_EVENT, 0, NULL, NULL, NULL, 0, timeout_ms, NULL);
     if (r == RMI_ERR_TIMEOUT) return 0;
     if (r != RMI_OK) return r;
     /* POLL_EVENT filled name (the event), aux[0] = subscription id,
      * aux[1] = argc; the arguments are in the payload */
+    struct rmi_sub_rec sub = {0};
+    rmi_runtime_lock(&sub_lock);
     for (int i = 0; i < 32; i++) {
-        if (!subs[i].fn || subs[i].id != (int)(uint32_t)io_aux[0]) continue;
+        if (!subs[i].fn || subs[i].id != (int)(uint32_t)state->io_aux[0]) continue;
+        sub = subs[i];
+        break;
+    }
+    rmi_runtime_unlock(&sub_lock);
+    if (sub.fn) {
         rmi_arena_reset();
         rmi_value_t args[RMI_MAX_ARGS];
         int n = 0;
-        r = rmi_wire_decode(io_buf, io_len, args, RMI_MAX_ARGS, &n);
+        r = rmi_wire_decode(state->io_buf, state->io_len, args, RMI_MAX_ARGS, &n);
         if (r != RMI_OK) return ret_code(r);
-        subs[i].fn(subs[i].ctx, args, n);
-        break;
+        sub.fn(sub.ctx, args, n);
     }
     return 1;
 }
@@ -895,26 +946,29 @@ int rmi_poll(uint32_t timeout_ms) {
 /* ---------------------------------------------------------------- */
 
 int rmi_describe(rmi_space_t sp, char *buf, size_t cap) {
+    struct rmi_thread_state *state = rmi_thread_state_current();
     int r = door(RMI_OP_DESCRIBE, sp, NULL, NULL, NULL, 0, 0, NULL);
     if (r != RMI_OK) return r;
-    int n = (int)io_len;
-    if (n > 0 && io_buf[n - 1] == '\0') n--;
+    int n = (int)state->io_len;
+    if (n > 0 && state->io_buf[n - 1] == '\0') n--;
     if (n < 0 || (size_t)n + 1 > cap) return RMI_ERR_TOOBIG;
-    memcpy(buf, io_buf, (size_t)n);
+    memcpy(buf, state->io_buf, (size_t)n);
     buf[n] = '\0';
     return n;
 }
 
 rmi_space_t rmi_parse(const char *name, const char *text, const char *base_dir) {
+    struct rmi_thread_state *state = rmi_thread_state_current();
     if (!text) return 0;
     uint32_t len = (uint32_t)cstrlen(text) + 1;
     if (door(RMI_OP_PARSE, 0, name, base_dir, text, len, 0, NULL) != RMI_OK) return 0;
-    return io_msg.space;
+    return state->io_msg.space;
 }
 
 const char *rmi_check(const char *text) {
+    struct rmi_thread_state *state = rmi_thread_state_current();
     if (!text) return "no text";
     uint32_t len = (uint32_t)cstrlen(text) + 1;
     if (door(RMI_OP_CHECK, 0, NULL, NULL, text, len, 0, NULL) != RMI_OK) return "doorbell failed";
-    return io_len > 1 && io_buf[0] ? (const char *)io_buf : NULL;
+    return state->io_len > 1 && state->io_buf[0] ? (const char *)state->io_buf : NULL;
 }

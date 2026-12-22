@@ -81,6 +81,7 @@ struct task {
     uint32_t wait_seq;
     uint8_t timed_wait;
     uint8_t kill_pending;
+    uint8_t native_slot; /* one-based index in process.native */
 
     int preempt_count;
     void *lx_task;

@@ -4,7 +4,7 @@
 use crate::{Msg, OK, OP_VM_MAP, OP_VM_UNMAP};
 use core::alloc::{GlobalAlloc, Layout};
 use core::ptr;
-use core::sync::atomic::{AtomicPtr, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
 #[repr(C)]
 struct Block {
@@ -20,6 +20,25 @@ const CHUNK: usize = 64 * 1024;
 const PAGE: usize = 4096;
 
 static HEAD: AtomicPtr<Block> = AtomicPtr::new(ptr::null_mut());
+static LOCK: AtomicBool = AtomicBool::new(false);
+
+struct HeapGuard;
+
+impl HeapGuard {
+    fn lock() -> Self {
+        while LOCK.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            let mut m = Msg::new(crate::OP_YIELD);
+            let _ = m.ring();
+        }
+        Self
+    }
+}
+
+impl Drop for HeapGuard {
+    fn drop(&mut self) {
+        LOCK.store(false, Ordering::Release);
+    }
+}
 
 fn vm_map(bytes: usize) -> *mut u8 {
     let mut m = Msg::new(OP_VM_MAP);
@@ -48,7 +67,10 @@ unsafe fn add_block(b: *mut Block) {
 }
 
 unsafe fn grow(need: usize) -> bool {
-    let bytes = (need + HEADER + MIN_SPLIT + PAGE - 1) & !(PAGE - 1);
+    let bytes = match need.checked_add(HEADER + MIN_SPLIT + PAGE - 1) {
+        Some(n) => n & !(PAGE - 1),
+        None => return false,
+    };
     if bytes > (1usize << 30) {
         return false;
     }
@@ -98,7 +120,11 @@ unsafe impl GlobalAlloc for RmiAlloc {
         if layout.align() > 16 {
             return ptr::null_mut();
         }
-        let need = (layout.size() + 15) & !15;
+        let _guard = HeapGuard::lock();
+        let need = match layout.size().checked_add(15) {
+            Some(n) => n & !15,
+            None => return ptr::null_mut(),
+        };
         let need = if need == 0 { 16 } else { need };
         let mut b = find_free(need);
         if b.is_null() {
@@ -119,10 +145,11 @@ unsafe impl GlobalAlloc for RmiAlloc {
         if p.is_null() {
             return;
         }
+        let _guard = HeapGuard::lock();
         let b = p.sub(HEADER) as *mut Block;
         (*b).used = false;
         let next = (*b).next;
-        if !next.is_null() && !(*next).used {
+        if !next.is_null() && !(*next).used && (b as usize + HEADER + (*b).size == next as usize) {
             (*b).size += HEADER + (*next).size;
             (*b).next = (*next).next;
             if !(*b).next.is_null() {
@@ -130,7 +157,7 @@ unsafe impl GlobalAlloc for RmiAlloc {
             }
         }
         let prev = (*b).prev;
-        if !prev.is_null() && !(*prev).used {
+        if !prev.is_null() && !(*prev).used && (prev as usize + HEADER + (*prev).size == b as usize) {
             (*prev).size += HEADER + (*b).size;
             (*prev).next = (*b).next;
             if !(*prev).next.is_null() {
@@ -141,6 +168,7 @@ unsafe impl GlobalAlloc for RmiAlloc {
 }
 
 pub fn heap_used() -> usize {
+    let _guard = HeapGuard::lock();
     unsafe {
         let mut used = 0;
         let mut b = HEAD.load(Ordering::Acquire);

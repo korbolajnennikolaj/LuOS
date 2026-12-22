@@ -125,8 +125,7 @@ static int os_exit (lua_State *L) {
 }
 
 static int os_getenv (lua_State *L) {
-    (void)L;
-    lua_pushnil(L);
+    lua_pushstring(L, getenv(luaL_checkstring(L, 1)));
     return 1;
 }
 

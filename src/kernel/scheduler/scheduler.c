@@ -316,7 +316,16 @@ static struct task *task_alloc(const char *name, int priority, uint32_t stack_si
     if (!t) return NULL;
     memset(t, 0, sizeof(struct task));
 
-    t->tid = __atomic_fetch_add(&g_next_tid, 1, __ATOMIC_SEQ_CST);
+    /* PIDs and native join handles share this positive, non-reused ID. */
+    uint32_t id = __atomic_load_n(&g_next_tid, __ATOMIC_RELAXED);
+    do {
+        if (id > INT32_MAX) {
+            kfree(t);
+            return NULL;
+        }
+    } while (!__atomic_compare_exchange_n(&g_next_tid, &id, id + 1, 0,
+                                          __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+    t->tid = id;
     strncpy(t->name, name ? name : "task", TASK_NAME_MAX - 1);
     t->name[TASK_NAME_MAX - 1] = 0;
     if (priority < 0) priority = 0;

@@ -45,7 +45,13 @@ shared_stream: shared_stream.c ../libc/librmi.a ../libc/include/rmi/stream.h ../
 shared_contract: shared_contract.c ../libc/librmi.a ../libc/include/rmi/shared.h
 	$(CC) $(CFLAGS) -o $@ shared_contract.c ../libc/librmi.a $(LDFLAGS)
 
+thread_contract: thread_contract.c ../libc/include/pthread.h ../libc/librmi.a
+	$(CC) $(CFLAGS) -o $@ $< ../libc/librmi.a $(LDFLAGS)
+
+cpp_thread_contract: cpp_thread_contract.cpp ../libc/include/rmi/thread.hpp ../libc/include/rmi/thread.h ../libc/librmi.a
+	$(CXX) $(CFLAGS) -std=c++11 -fno-exceptions -fno-rtti -o $@ $< ../libc/librmi.a $(LDFLAGS)
+
 clean:
-	rm -f hello gpu_clear scanout_triangle $(GPU_SURFACES) mp_demo event_contract stream_wc stream_bench shared_stream shared_contract
+	rm -f hello gpu_clear scanout_triangle $(GPU_SURFACES) mp_demo event_contract stream_wc stream_bench shared_stream shared_contract cpp_thread_contract thread_contract
 
 .PHONY: all clean

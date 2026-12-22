@@ -122,7 +122,9 @@ static int fs_err(int e) {
 int vfs_abs_path(struct process *p, int dirfd, const char *path, char *abs, size_t cap) {
     if (!path) return -LX_EFAULT;
     if (!path[0]) return -LX_ENOENT;
-    const char *base = p ? p->cwd : rootfs_cwd();
+    char cwd[PROC_PATH_MAX];
+    proc_cwd_copy(p, cwd);
+    const char *base = cwd;
     struct ufile *df = NULL;
     if (path[0] != '/' && dirfd != LX_AT_FDCWD) {
         df = fd_get(p, dirfd);

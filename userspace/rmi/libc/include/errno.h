@@ -8,7 +8,10 @@
 extern "C" {
 #endif
 
+/* Legacy binaries retain the initial thread's exported errno object. */
 extern int errno;
+int *__errno_location(void);
+#define errno (*__errno_location())
 
 #define EPERM 1
 #define ENOENT 2
@@ -18,6 +21,8 @@ extern int errno;
 #define ENOMEM 12
 #define EACCES 13
 #define EBUSY 16
+#define EDEADLK 35
+#define ENAMETOOLONG 36
 #define EEXIST 17
 #define ENOTDIR 20
 #define EISDIR 21

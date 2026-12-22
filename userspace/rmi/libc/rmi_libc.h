@@ -18,8 +18,17 @@
 /* Imports the named kernel space once and keeps its handle. Returns 0
  * when the kernel has no such space. */
 static inline rmi_space_t rmi_libc_space(rmi_space_t *cache, const char *name) {
-    if (!*cache) *cache = rmi_import(RMI_NAMED, name);
-    return *cache;
+    rmi_space_t h = __atomic_load_n(cache, __ATOMIC_ACQUIRE);
+    if (!h) {
+        h = rmi_import(RMI_NAMED, name);
+        if (h) {
+            rmi_space_t empty = 0;
+            if (!__atomic_compare_exchange_n(cache, &empty, h, 0,
+                                             __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                h = empty;
+        }
+    }
+    return h;
 }
 
 /* Fails the calling function: maps an RMI error code onto errno and
@@ -33,7 +42,10 @@ static inline int rmi_libc_fail(int rmi_err) {
         case RMI_ERR_ACCESS: errno = EACCES; break;
         case RMI_ERR_PERM: errno = EPERM; break;
         case RMI_ERR_BUSY: errno = EBUSY; break;
-        case RMI_ERR_TIMEOUT: errno = EAGAIN; break;
+        case RMI_ERR_TIMEOUT:
+        case RMI_ERR_AGAIN: errno = EAGAIN; break;
+        case RMI_ERR_INTR: errno = EINTR; break;
+        case RMI_ERR_NOSPACE: errno = ENOSPC; break;
         case RMI_ERR_NOIMPL:
         case RMI_ERR_NOSYS: errno = ENOSYS; break;
         default: errno = EIO; break;

@@ -44,10 +44,17 @@
 ** File handle creation/closing helpers
 ** ------------------------------------------------------------------ */
 
+static luaL_Stream *openfile(lua_State *L, int index) {
+    luaL_Stream *p = (luaL_Stream *)luaL_checkudata(L, index, LUA_FILEHANDLE);
+    luaL_argcheck(L, p->closef != NULL, index, "file is closed");
+    return p;
+}
+
 static int io_fclose (lua_State *L) {
     luaL_Stream *p = (luaL_Stream *)luaL_checkudata(L, 1, LUA_FILEHANDLE);
     int res = fclose(p->f);
     p->closef = NULL;
+    p->f = NULL;
     return luaL_fileresult(L, (res == 0), NULL);
 }
 
@@ -97,6 +104,7 @@ static luaL_Stream *getiofile (lua_State *L, int slot) {
     lua_rawgeti(L, LUA_REGISTRYINDEX, slot);
     luaL_Stream *p = (luaL_Stream *)lua_touserdata(L, -1);
     lua_pop(L, 1);
+    if (!p || !p->closef) luaL_error(L, "default file is closed");
     return p;
 }
 
@@ -110,7 +118,7 @@ static int g_iofile (lua_State *L, int slot, const char *mode) {
             p->closef = &io_fclose;
         }
         else {
-            luaL_checkudata(L, 1, LUA_FILEHANDLE);
+            openfile(L, 1);
             lua_pushvalue(L, 1);
         }
         lua_rawseti(L, LUA_REGISTRYINDEX, slot);
@@ -126,8 +134,8 @@ static int io_close (lua_State *L) {
     if (lua_isnone(L, 1)) {
         lua_rawgeti(L, LUA_REGISTRYINDEX, IO_OUTPUT_SLOT);
     }
-    luaL_checkudata(L, 1, LUA_FILEHANDLE);
-    return io_fclose(L);
+    luaL_Stream *p = openfile(L, 1);
+    return p->closef(L);
 }
 
 static int io_tmpfile (lua_State *L) {
@@ -152,8 +160,7 @@ static int io_type (lua_State *L) {
 }
 
 static int io_flush (lua_State *L) {
-    (void)L;
-    return 0;
+    return luaL_fileresult(L, fflush(getiofile(L, IO_OUTPUT_SLOT)->f) == 0, NULL);
 }
 
 static int io_popen (lua_State *L) {
@@ -183,10 +190,10 @@ static int read_number (lua_State *L, FILE *f) {
     }
     if (c != EOF) ungetc(c, f);
     buf[n] = '\0';
-    if (n == 0) { lua_pushnil(L); return 0; }
+    if (n == 0) return 0;
     char *endp = NULL;
     double d = strtod(buf, &endp);
-    if (endp == buf) { lua_pushnil(L); return 0; }
+    if (endp == buf) return 0;
     lua_pushnumber(L, (lua_Number)d);
     return 1;
 }
@@ -228,13 +235,21 @@ static int read_all (lua_State *L, FILE *f) {
 }
 
 static int read_chars (lua_State *L, FILE *f, size_t n) {
+    if (n == 0) {
+        int c = fgetc(f);
+        if (c == EOF) return 0;
+        ungetc(c, f);
+        lua_pushliteral(L, "");
+        return 1;
+    }
     luaL_Buffer b;
     luaL_buffinit(L, &b);
     char *p = luaL_prepbuffsize(&b, n);
     size_t nr = fread(p, 1, n, f);
     luaL_addsize(&b, nr);
     luaL_pushresult(&b);
-    return (n == 0) || (nr > 0);
+    if (!nr) { lua_pop(L, 1); return 0; }
+    return 1;
 }
 
 /* Reads according to the arguments starting at stack index `first`.
@@ -251,8 +266,9 @@ static int g_read (lua_State *L, FILE *f, int first) {
     for (int i = first; i < first + nargs; i++) {
         int ok;
         if (lua_type(L, i) == LUA_TNUMBER) {
-            size_t want = (size_t)lua_tointeger(L, i);
-            ok = read_chars(L, f, want);
+            lua_Integer want = luaL_checkinteger(L, i);
+            luaL_argcheck(L, want >= 0, i, "nonnegative byte count expected");
+            ok = read_chars(L, f, (size_t)want);
         }
         else {
             const char *p = lua_tostring(L, i);
@@ -271,6 +287,8 @@ static int g_read (lua_State *L, FILE *f, int first) {
              * push nil for it and stop (still return what's been read
              * so far, including this trailing nil). */
             lua_pushnil(L);
+            ++nresults;
+            break;
         }
         nresults++;
     }
@@ -284,7 +302,7 @@ static int io_read (lua_State *L) {
 }
 
 static int f_read (lua_State *L) {
-    luaL_Stream *p = (luaL_Stream *)luaL_checkudata(L, 1, LUA_FILEHANDLE);
+    luaL_Stream *p = openfile(L, 1);
     return g_read(L, p->f, 2);
 }
 
@@ -324,7 +342,7 @@ static int io_write (lua_State *L) {
 }
 
 static int f_write (lua_State *L) {
-    luaL_Stream *p = (luaL_Stream *)luaL_checkudata(L, 1, LUA_FILEHANDLE);
+    luaL_Stream *p = openfile(L, 1);
     int ok = g_write(L, p->f, 2);
     if (ok == 1) { lua_pushvalue(L, 1); return 1; }
     return ok;
@@ -338,7 +356,7 @@ static const int seek_mode[] = { SEEK_SET, SEEK_CUR, SEEK_END };
 static const char *const seek_modenames[] = { "set", "cur", "end", NULL };
 
 static int f_seek (lua_State *L) {
-    luaL_Stream *p = (luaL_Stream *)luaL_checkudata(L, 1, LUA_FILEHANDLE);
+    luaL_Stream *p = openfile(L, 1);
     int op = luaL_checkoption(L, 2, "cur", seek_modenames);
     lua_Integer offset = luaL_optinteger(L, 3, 0);
     int res = fseek(p->f, (long)offset, seek_mode[op]);
@@ -358,14 +376,12 @@ static int f_setvbuf (lua_State *L) {
 ** ------------------------------------------------------------------ */
 
 static int f_close (lua_State *L) {
-    luaL_Stream *p = (luaL_Stream *)luaL_checkudata(L, 1, LUA_FILEHANDLE);
+    luaL_Stream *p = openfile(L, 1);
     return (p->closef)(L);
 }
 
 static int f_flush (lua_State *L) {
-    luaL_checkudata(L, 1, LUA_FILEHANDLE);
-    lua_pushboolean(L, 1);
-    return 1;
+    return luaL_fileresult(L, fflush(openfile(L, 1)->f) == 0, NULL);
 }
 
 static int f_gc (lua_State *L) {
@@ -385,46 +401,61 @@ static int f_tostring (lua_State *L) {
 ** io.lines / file:lines
 ** ------------------------------------------------------------------ */
 
-typedef struct LinesState {
-    FILE *f;
-    int close_at_end;
-} LinesState;
-
+/* Keep the Lua file handle alive, not just its native FILE pointer.
+ * The same close state is observed by the iterator and the owner. */
 static int lines_iter (lua_State *L) {
-    LinesState *ls = (LinesState *)lua_touserdata(L, lua_upvalueindex(1));
-    int ok = read_line(L, ls->f, 1);
-    if (!ok) {
-        lua_pushnil(L);
-        if (ls->close_at_end) fclose(ls->f);
-        return 1;
+    luaL_Stream *p = (luaL_Stream *)lua_touserdata(L, lua_upvalueindex(1));
+    if (!p->closef) return luaL_error(L, "file is closed");
+    int n = (int)lua_tointeger(L, lua_upvalueindex(2));
+    lua_settop(L, 0);
+    for (int i = 0; i < n; ++i) lua_pushvalue(L, lua_upvalueindex(4+i));
+    int results = g_read(L, p->f, 1);
+    if (!lua_isnil(L, -results)) return results;
+    if (ferror(p->f)) return luaL_error(L, "file read failed");
+    if (lua_toboolean(L, lua_upvalueindex(3))) {
+        lua_settop(L, 0);
+        lua_pushvalue(L, lua_upvalueindex(1));
+        io_fclose(L);
     }
-    return 1;
+    return 0;
 }
 
-static void make_lines_iter (lua_State *L, FILE *f, int close_at_end) {
-    LinesState *ls = (LinesState *)lua_newuserdatauv(L, sizeof(LinesState), 0);
-    ls->f = f;
-    ls->close_at_end = close_at_end;
-    lua_pushcclosure(L, lines_iter, 1);
+static void make_lines_iter (lua_State *L, int file, int nargs, int close_at_end) {
+    luaL_argcheck(L, nargs <= 24, 1, "too many read formats");
+    luaL_checkstack(L, nargs + 3, "too many read formats");
+    lua_pushvalue(L, file);
+    lua_pushinteger(L, nargs);
+    lua_pushboolean(L, close_at_end);
+    for (int i = 0; i < nargs; ++i) lua_pushvalue(L, 2+i);
+    lua_pushcclosure(L, lines_iter, 3+nargs);
 }
 
 static int f_lines (lua_State *L) {
-    luaL_Stream *p = (luaL_Stream *)luaL_checkudata(L, 1, LUA_FILEHANDLE);
-    make_lines_iter(L, p->f, 0);
+    openfile(L, 1);
+    make_lines_iter(L, 1, lua_gettop(L)-1, 0);
     return 1;
 }
 
 static int io_lines (lua_State *L) {
-    if (lua_isnoneornil(L, 1)) {
-        luaL_Stream *p = getiofile(L, IO_INPUT_SLOT);
-        make_lines_iter(L, p->f, 0);
+    int nargs = lua_gettop(L);
+    if (nargs == 0) { lua_pushnil(L); nargs = 1; }
+    if (lua_isnil(L, 1)) {
+        getiofile(L, IO_INPUT_SLOT);
+        lua_rawgeti(L, LUA_REGISTRYINDEX, IO_INPUT_SLOT);
+        make_lines_iter(L, lua_gettop(L), nargs-1, 0);
         return 1;
     }
-    const char *filename = luaL_checkstring(L, 1);
-    FILE *f = fopen(filename, "r");
-    if (f == NULL) return luaL_fileresult(L, 0, filename);
-    make_lines_iter(L, f, 1);
-    return 1;
+    const char *name = luaL_checkstring(L, 1);
+    luaL_Stream *p = newprefile(L);
+    p->f = fopen(name, "r");
+    if (!p->f) return luaL_error(L, "cannot open file '%s': %s", name, strerror(errno));
+    p->closef = io_fclose;
+    int file = lua_gettop(L);
+    make_lines_iter(L, file, nargs-1, 1);
+    lua_pushnil(L);
+    lua_pushnil(L);
+    lua_pushvalue(L, file);
+    return 4;
 }
 
 /* ------------------------------------------------------------------
@@ -440,6 +471,7 @@ static const luaL_Reg flib[] = {
     {"setvbuf", f_setvbuf},
     {"write", f_write},
     {"__gc", f_gc},
+    {"__close", f_gc},
     {"__tostring", f_tostring},
     {NULL, NULL}
 };

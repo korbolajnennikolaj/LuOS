@@ -452,54 +452,237 @@ static mp_obj_t rmi_fs_listdir(mp_obj_t path_in) {
     return list;
 }
 
-/* rmi.process.spawn(path[, args]) -> pid; `args` is a list/tuple of strings
- * (packed into the NUL-separated byte string the space expects) or one
- * str/bytes value that is passed unchanged. */
-static mp_obj_t rmi_process_spawn(size_t n_args, const mp_obj_t *args) {
-    mp_obj_t path_in = args[0];
-    mp_obj_t args_in = n_args > 1 ? args[1] : mp_const_none;
-    const char *path = mp_obj_str_get_str(path_in);
-    rmi_space_t sp = named_space("process");
-    mp_obj_t a[2] = {path_in, mp_const_none};
-    size_t count = 1;
-    if (args_in != mp_const_none) {
-        mp_obj_t packed = args_in;
-        if (mp_obj_is_str_or_bytes(args_in)) {
-            size_t len = 0;
-            const char *data = mp_obj_str_get_data(args_in, &len);
-            packed = mp_obj_new_bytes((const byte *)data, len);
-        } else {
-            size_t n = (size_t)mp_obj_get_int(mp_obj_len(args_in)), total = 0;
-            for (size_t i = 0; i < n; i++) {
-                size_t l = 0;
-                (void)mp_obj_str_get_data(mp_obj_subscr(args_in, MP_OBJ_NEW_SMALL_INT(i), MP_OBJ_NULL), &l);
-                total += l + 1;
-            }
-            byte *buf = m_new(byte, total ? total : 1);
-            size_t off = 0;
-            for (size_t i = 0; i < n; i++) {
-                size_t l = 0;
-                const char *d = mp_obj_str_get_data(mp_obj_subscr(args_in, MP_OBJ_NEW_SMALL_INT(i), MP_OBJ_NULL), &l);
-                memcpy(buf + off, d, l);
-                buf[off + l] = 0;
-                off += l + 1;
-            }
-            packed = mp_obj_new_bytes(buf, off);
-            m_free(buf);
-        }
-        a[1] = packed;
-        count = 2;
+/* Pack strings into the wire format of spawn_options. */
+static mp_obj_t process_pack(mp_obj_t obj, size_t max) {
+    if (obj == mp_const_none) return mp_obj_new_bytes(NULL, 0);
+    if (mp_obj_is_str_or_bytes(obj)) {
+        size_t len;
+        const char *data = mp_obj_str_get_data(obj, &len);
+        if (len > 16384) mp_raise_ValueError(MP_ERROR_TEXT("process argument blob too large"));
+        return mp_obj_new_bytes((const byte *)data, len);
     }
-    mp_obj_t pid = do_call(sp, "spawn", count, a);
-    if (mp_obj_is_int(pid) && mp_obj_get_int(pid) < 0)
-        mp_raise_msg_varg(&mp_type_OSError, MP_ERROR_TEXT("cannot start %s (pid %d)"), path, (int)mp_obj_get_int(pid));
-    return pid;
+    size_t n;
+    mp_obj_t *items;
+    mp_obj_get_array(obj, &n, &items);
+    if (n > max) mp_raise_ValueError(MP_ERROR_TEXT("too many process arguments"));
+    size_t total = 0;
+    for (size_t i = 0; i < n; i++) {
+        size_t len;
+        const char *data = mp_obj_str_get_data(items[i], &len);
+        if (memchr(data, 0, len) || len >= 16384 - total)
+            mp_raise_ValueError(MP_ERROR_TEXT("invalid process argument"));
+        total += len + 1;
+    }
+    byte *buf = m_new(byte, total ? total : 1);
+    size_t off = 0;
+    for (size_t i = 0; i < n; i++) {
+        size_t len;
+        const char *data = mp_obj_str_get_data(items[i], &len);
+        memcpy(buf + off, data, len);
+        off += len;
+        buf[off++] = 0;
+    }
+    mp_obj_t packed = mp_obj_new_bytes(buf, total);
+    m_free(buf);
+    return packed;
 }
+
+static mp_obj_t process_env(mp_obj_t obj) {
+    if (!mp_obj_is_type(obj, &mp_type_dict)) return process_pack(obj, 64);
+    mp_obj_t entries = mp_obj_new_list(0, NULL);
+    mp_obj_iter_buf_t iter_buf;
+    mp_obj_t iter = mp_getiter(obj, &iter_buf);
+    mp_obj_t key;
+    while ((key = mp_iternext(iter)) != MP_OBJ_STOP_ITERATION) {
+        size_t klen, vlen;
+        const char *k = mp_obj_str_get_data(key, &klen);
+        const char *v = mp_obj_str_get_data(mp_obj_dict_get(obj, key), &vlen);
+        if (!klen || memchr(k, '=', klen) || memchr(k, 0, klen) || memchr(v, 0, vlen) ||
+            klen >= 16384 || vlen >= 16384 || klen + vlen + 1 >= 16384)
+            mp_raise_ValueError(MP_ERROR_TEXT("invalid environment variable"));
+        char *buf = m_new(char, klen + vlen + 1);
+        memcpy(buf, k, klen);
+        buf[klen] = '=';
+        memcpy(buf + klen + 1, v, vlen);
+        mp_obj_list_append(entries, mp_obj_new_str(buf, klen + vlen + 1));
+        m_free(buf);
+    }
+    return process_pack(entries, 64);
+}
+
+/* rmi.process.spawn(path[, args[, env[, cwd]]]) -> pid */
+static mp_obj_t rmi_process_spawn(size_t n_args, const mp_obj_t *args) {
+    mp_obj_t args_in = n_args > 1 ? args[1] : mp_const_none;
+    mp_obj_t env_in = n_args > 2 ? args[2] : mp_const_none;
+    mp_obj_t cwd = n_args > 3 && args[3] != mp_const_none ? args[3] : mp_obj_new_str("", 0);
+    rmi_space_t sp = named_space("process");
+    if (n_args <= 2 && mp_obj_is_str_or_bytes(args_in)) {
+        mp_obj_t a[] = {args[0], process_pack(args_in, 62)};
+        return do_call(sp, "spawn", 2, a);
+    }
+    mp_obj_t a[] = {args[0], process_pack(args_in, 62), process_env(env_in), cwd};
+    return do_call(sp, "spawn_options", 4, a);
+}
+
+/* An argv list starts an ELF directly; no shell or inherited environment. */
+static mp_obj_t subprocess_spawn_impl(size_t n_args, const mp_obj_t *pos, mp_map_t *kw, mp_obj_t *command) {
+    enum { ARG_args, ARG_cwd, ARG_env };
+    static const mp_arg_t allowed[] = {
+        {MP_QSTR_args, MP_ARG_REQUIRED | MP_ARG_OBJ, {.u_obj = MP_OBJ_NULL}},
+        {MP_QSTR_cwd, MP_ARG_KW_ONLY | MP_ARG_OBJ, {.u_obj = mp_const_none}},
+        {MP_QSTR_env, MP_ARG_KW_ONLY | MP_ARG_OBJ, {.u_obj = mp_const_none}},
+    };
+    mp_arg_val_t args[MP_ARRAY_SIZE(allowed)];
+    mp_arg_parse_all(n_args, pos, kw, MP_ARRAY_SIZE(allowed), allowed, args);
+    size_t n;
+    mp_obj_t *items;
+    mp_obj_get_array(args[ARG_args].u_obj, &n, &items);
+    if (!n) mp_raise_ValueError(MP_ERROR_TEXT("empty command"));
+    if (command) *command = args[ARG_args].u_obj;
+    mp_obj_t a[] = {
+        items[0], mp_obj_new_tuple(n - 1, items + 1),
+        args[ARG_env].u_obj, args[ARG_cwd].u_obj,
+    };
+    return rmi_process_spawn(4, a);
+}
+
+static mp_obj_t subprocess_spawn(size_t n_args, const mp_obj_t *pos, mp_map_t *kw) {
+    return subprocess_spawn_impl(n_args, pos, kw, NULL);
+}
+
+static mp_obj_t subprocess_wait(mp_obj_t pid) {
+    return do_call(named_space("process"), "wait", 1, &pid);
+}
+
+static mp_obj_t subprocess_poll(mp_obj_t pid) {
+    mp_obj_t status = do_call(named_space("process"), "wait_try", 1, &pid);
+    int val = mp_obj_get_int(status);
+    if (val == -1) return mp_const_none;
+    if (val == -2) mp_raise_OSError(2);
+    return status;
+}
+
+static mp_obj_t subprocess_kill(mp_obj_t pid) {
+    return do_call(named_space("process"), "kill", 1, &pid);
+}
+
+static mp_obj_t subprocess_returncode(mp_obj_t status) {
+    int raw = mp_obj_get_int(status);
+    return mp_obj_new_int((raw & 0x10000) ? -(raw & 0xffff) : raw);
+}
+
+typedef struct {
+    mp_obj_base_t base;
+    mp_obj_t args;
+    mp_obj_t pid;
+    mp_obj_t returncode;
+} subprocess_child_t;
+
+static mp_obj_t subprocess_child_wait(mp_obj_t self) {
+    subprocess_child_t *p = MP_OBJ_TO_PTR(self);
+    if (p->returncode == mp_const_none)
+        p->returncode = subprocess_returncode(subprocess_wait(p->pid));
+    return p->returncode;
+}
+
+static mp_obj_t subprocess_child_poll(mp_obj_t self) {
+    subprocess_child_t *p = MP_OBJ_TO_PTR(self);
+    if (p->returncode == mp_const_none) {
+        mp_obj_t status = subprocess_poll(p->pid);
+        if (status != mp_const_none) p->returncode = subprocess_returncode(status);
+    }
+    return p->returncode;
+}
+
+static mp_obj_t subprocess_child_kill(mp_obj_t self) {
+    subprocess_child_t *p = MP_OBJ_TO_PTR(self);
+    if (p->returncode == mp_const_none) subprocess_kill(p->pid);
+    return mp_const_none;
+}
+
+static void subprocess_child_attr(mp_obj_t self, qstr attr, mp_obj_t *dest) {
+    subprocess_child_t *p = MP_OBJ_TO_PTR(self);
+    if (dest[0] != MP_OBJ_NULL) return;
+    if (attr == MP_QSTR_pid) dest[0] = p->pid;
+    else if (attr == MP_QSTR_args) dest[0] = p->args;
+    else if (attr == MP_QSTR_returncode) dest[0] = p->returncode;
+    else dest[1] = MP_OBJ_SENTINEL;
+}
+
+static MP_DEFINE_CONST_FUN_OBJ_1(subprocess_child_wait_obj, subprocess_child_wait);
+static MP_DEFINE_CONST_FUN_OBJ_1(subprocess_child_poll_obj, subprocess_child_poll);
+static MP_DEFINE_CONST_FUN_OBJ_1(subprocess_child_kill_obj, subprocess_child_kill);
+
+static const mp_rom_map_elem_t subprocess_child_locals_table[] = {
+    { MP_ROM_QSTR(MP_QSTR_wait), MP_ROM_PTR(&subprocess_child_wait_obj) },
+    { MP_ROM_QSTR(MP_QSTR_poll), MP_ROM_PTR(&subprocess_child_poll_obj) },
+    { MP_ROM_QSTR(MP_QSTR_kill), MP_ROM_PTR(&subprocess_child_kill_obj) },
+};
+static MP_DEFINE_CONST_DICT(subprocess_child_locals, subprocess_child_locals_table);
+
+static mp_obj_t subprocess_popen_make_new(const mp_obj_type_t *type, size_t n_args, size_t n_kw, const mp_obj_t *args) {
+    subprocess_child_t *p = mp_obj_malloc(subprocess_child_t, type);
+    p->returncode = mp_const_none;
+    mp_map_t kw;
+    mp_map_init_fixed_table(&kw, n_kw, args + n_args);
+    p->pid = subprocess_spawn_impl(n_args, args, &kw, &p->args);
+    return MP_OBJ_FROM_PTR(p);
+}
+
+static MP_DEFINE_CONST_OBJ_TYPE(
+    subprocess_popen_type, MP_QSTR_Popen, MP_TYPE_FLAG_NONE,
+    make_new, subprocess_popen_make_new,
+    attr, subprocess_child_attr,
+    locals_dict, &subprocess_child_locals
+);
+
+static MP_DEFINE_CONST_OBJ_TYPE(
+    subprocess_completed_type, MP_QSTR_CompletedProcess, MP_TYPE_FLAG_NONE,
+    attr, subprocess_child_attr
+);
+
+static mp_obj_t subprocess_run(size_t n_args, const mp_obj_t *args, mp_map_t *kw) {
+    subprocess_child_t *p = mp_obj_malloc(subprocess_child_t, &subprocess_completed_type);
+    p->pid = subprocess_spawn_impl(n_args, args, kw, &p->args);
+    p->returncode = subprocess_returncode(subprocess_wait(p->pid));
+    return MP_OBJ_FROM_PTR(p);
+}
+
+static mp_obj_t subprocess_call(size_t n_args, const mp_obj_t *args, mp_map_t *kw) {
+    subprocess_child_t *p = MP_OBJ_TO_PTR(subprocess_run(n_args, args, kw));
+    return p->returncode;
+}
+
+static MP_DEFINE_CONST_FUN_OBJ_KW(subprocess_call_obj, 1, subprocess_call);
+
+static MP_DEFINE_CONST_FUN_OBJ_KW(subprocess_spawn_obj, 1, subprocess_spawn);
+static MP_DEFINE_CONST_FUN_OBJ_KW(subprocess_run_obj, 1, subprocess_run);
+static MP_DEFINE_CONST_FUN_OBJ_1(subprocess_wait_obj, subprocess_wait);
+static MP_DEFINE_CONST_FUN_OBJ_1(subprocess_poll_obj, subprocess_poll);
+static MP_DEFINE_CONST_FUN_OBJ_1(subprocess_kill_obj, subprocess_kill);
+
+static const mp_rom_map_elem_t subprocess_globals_table[] = {
+    { MP_ROM_QSTR(MP_QSTR___name__), MP_ROM_QSTR(MP_QSTR_subprocess) },
+    { MP_ROM_QSTR(MP_QSTR_spawn), MP_ROM_PTR(&subprocess_spawn_obj) },
+    { MP_ROM_QSTR(MP_QSTR_Popen), MP_ROM_PTR(&subprocess_popen_type) },
+    { MP_ROM_QSTR(MP_QSTR_CompletedProcess), MP_ROM_PTR(&subprocess_completed_type) },
+    { MP_ROM_QSTR(MP_QSTR_call), MP_ROM_PTR(&subprocess_call_obj) },
+    { MP_ROM_QSTR(MP_QSTR_run), MP_ROM_PTR(&subprocess_run_obj) },
+    { MP_ROM_QSTR(MP_QSTR_wait), MP_ROM_PTR(&subprocess_wait_obj) },
+    { MP_ROM_QSTR(MP_QSTR_poll), MP_ROM_PTR(&subprocess_poll_obj) },
+    { MP_ROM_QSTR(MP_QSTR_kill), MP_ROM_PTR(&subprocess_kill_obj) },
+};
+static MP_DEFINE_CONST_DICT(subprocess_globals, subprocess_globals_table);
+const mp_obj_module_t mp_module_subprocess = {
+    .base = {&mp_type_module},
+    .globals = (mp_obj_dict_t *)&subprocess_globals,
+};
+MP_REGISTER_MODULE(MP_QSTR_subprocess, mp_module_subprocess);
 
 MP_DEFINE_CONST_FUN_OBJ_1(rmi_fs_read_file_obj, rmi_fs_read_file);
 MP_DEFINE_CONST_FUN_OBJ_2(rmi_fs_write_file_obj, rmi_fs_write_file);
 MP_DEFINE_CONST_FUN_OBJ_1(rmi_fs_listdir_obj, rmi_fs_listdir);
-MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(rmi_process_spawn_obj, 1, 2, rmi_process_spawn);
+MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(rmi_process_spawn_obj, 1, 4, rmi_process_spawn);
 
 /* Functions of the typed modules that do more than one call */
 static const struct {

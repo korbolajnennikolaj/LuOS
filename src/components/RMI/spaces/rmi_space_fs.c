@@ -328,8 +328,9 @@ static int f_getcwd(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, in
     (void)a;
     (void)n;
     struct process *p = rmi_caller();
-    const char *cwd = p ? p->cwd : rootfs_cwd();
-    return ret_str(ret, cap, cwd && cwd[0] ? cwd : "/");
+    char cwd[PROC_PATH_MAX];
+    proc_cwd_copy(p, cwd);
+    return ret_str(ret, cap, cwd);
 }
 
 static int f_chdir(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, int cap) {
@@ -345,8 +346,7 @@ static int f_chdir(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, int
     int vr = vfs_stat(abs, &st);
     if (vr) return fs_err(vr);
     if ((st.st_mode & LX_S_IFMT) != LX_S_IFDIR) return RMI_ERR_INVAL;
-    strncpy(p->cwd, abs, sizeof(p->cwd) - 1);
-    p->cwd[sizeof(p->cwd) - 1] = '\0';
+    proc_cwd_set(p, abs);
     return ret_int(ret, cap, 0);
 }
 

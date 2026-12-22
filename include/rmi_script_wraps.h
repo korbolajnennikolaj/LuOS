@@ -137,7 +137,7 @@ static const struct rmi_script_wrap rmi_wraps_power[] = {
 
 static const struct rmi_script_wrap rmi_wraps_process[] = {
     RMI_V("count"), RMI_V("pid"),
-    RMI_W("list"),  RMI_W("info"),  RMI_W("self"), RMI_W("kill"), RMI_W("wait"), RMI_W("exit"),
+    RMI_W("list"),  RMI_W("info"),  RMI_W("self"), RMI_W("kill"), RMI_W("wait"), RMI_W("wait_try"), RMI_W("exit"),
     RMI_W_END,
 };
 

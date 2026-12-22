@@ -52,6 +52,7 @@ typedef struct _mp_luos_file_obj_t {
 static const mp_obj_module_t mp_module_os;
 
 static const mp_obj_type_t mp_type_luos_file;
+static const mp_obj_type_t mp_type_luos_text_file;
 
 static void file_obj_print(const mp_print_t *print, mp_obj_t self_in, mp_print_kind_t kind) {
     (void)kind;
@@ -139,6 +140,7 @@ static const mp_rom_map_elem_t file_locals_dict_table[] = {
     { MP_ROM_QSTR(MP_QSTR_tell), MP_ROM_PTR(&mp_stream_tell_obj) },
     { MP_ROM_QSTR(MP_QSTR_flush), MP_ROM_PTR(&mp_stream_flush_obj) },
     { MP_ROM_QSTR(MP_QSTR_close), MP_ROM_PTR(&file_obj_close_obj) },
+    { MP_ROM_QSTR(MP_QSTR___del__), MP_ROM_PTR(&file_obj_close_obj) },
     { MP_ROM_QSTR(MP_QSTR___enter__), MP_ROM_PTR(&file_obj___enter___obj) },
     { MP_ROM_QSTR(MP_QSTR___exit__), MP_ROM_PTR(&file_obj___exit___obj) },
 };
@@ -160,6 +162,22 @@ static MP_DEFINE_CONST_OBJ_TYPE(
     locals_dict, &file_locals_dict
     );
 
+static const mp_stream_p_t text_file_stream_p = {
+    .read = file_read,
+    .write = file_write,
+    .ioctl = file_ioctl,
+    .is_text = true,
+};
+
+static MP_DEFINE_CONST_OBJ_TYPE(
+    mp_type_luos_text_file,
+    MP_QSTR_TextIOWrapper,
+    MP_TYPE_FLAG_ITER_IS_STREAM,
+    print, file_obj_print,
+    protocol, &text_file_stream_p,
+    locals_dict, &file_locals_dict
+    );
+
 /* open(path, mode='r') — the builtin `open()` of this port (see the
  * comment in the former kernel port: MICROPY_VFS is off, so py/builtins.c
  * expects the port to provide mp_builtin_open_obj). */
@@ -175,33 +193,32 @@ mp_obj_t mp_builtin_open(size_t n_args, const mp_obj_t *args, mp_map_t *kwargs) 
     const char *path = mp_obj_str_get_str(args[0]);
     const char *mode = mp_obj_str_get_str(parsed[ARG_mode].u_obj);
 
-    bool create = false, truncate = false, append = false;
+    bool binary = false, text = false, plus = false;
     int flags = 0;
     switch (mode[0]) {
         case 'r': flags = O_RDONLY; break;
-        case 'w': flags = O_WRONLY; create = true; truncate = true; break;
-        case 'a': flags = O_WRONLY; create = true; append = true; break;
-        default:
-            mp_raise_ValueError(MP_ERROR_TEXT("invalid mode"));
+        case 'w': flags = O_WRONLY | O_CREAT | O_TRUNC; break;
+        case 'a': flags = O_WRONLY | O_CREAT | O_APPEND; break;
+        case 'x': flags = O_WRONLY | O_CREAT | O_EXCL; break;
+        default: mp_raise_ValueError(MP_ERROR_TEXT("invalid mode"));
     }
-    if (create) flags |= O_CREAT;
-    if (truncate) flags |= O_TRUNC;
-    if (append) flags |= O_APPEND;
-    for (const char *p = mode; *p; p++) {
-        if (*p == '+') {
-            flags = O_RDWR | (create ? O_CREAT : 0) | (truncate ? O_TRUNC : 0) | (append ? O_APPEND : 0);
-            break;
-        }
+    for (const char *p = mode + 1; *p; ++p) {
+        if (*p == 'b' && !binary && !text) binary = true;
+        else if (*p == 't' && !text && !binary) text = true;
+        else if (*p == '+' && !plus) plus = true;
+        else mp_raise_ValueError(MP_ERROR_TEXT("invalid mode"));
     }
+    if (plus) flags = (flags & ~3) | O_RDWR;
 
+    const mp_obj_type_t *type = binary ? &mp_type_luos_file : &mp_type_luos_text_file;
+    mp_luos_file_obj_t *o = mp_obj_malloc_with_finaliser(mp_luos_file_obj_t, type);
+    o->open_flag = false;
     int fd = open(path, flags, 0644);
     if (fd < 0) mp_raise_OSError(errno_to_mp(errno));
-
-    mp_luos_file_obj_t *o = mp_obj_malloc(mp_luos_file_obj_t, &mp_type_luos_file);
     o->fd = fd;
     o->open_flag = true;
 
-    if (append) lseek(fd, 0, SEEK_END);
+    if (flags & O_APPEND) lseek(fd, 0, SEEK_END);
     return MP_OBJ_FROM_PTR(o);
 }
 MP_DEFINE_CONST_FUN_OBJ_KW(mp_builtin_open_obj, 1, mp_builtin_open);

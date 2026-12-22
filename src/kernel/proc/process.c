@@ -39,10 +39,29 @@ struct process *proc_current(void) {
     return t ? (struct process *)t->proc : NULL;
 }
 
+void proc_cwd_copy(struct process *p, char out[PROC_PATH_MAX]) {
+    if (p) {
+        uint64_t f = spin_lock_irqsave(&p->cwd_lock);
+        memcpy(out, p->cwd, PROC_PATH_MAX);
+        spin_unlock_irqrestore(&p->cwd_lock, f);
+    } else {
+        strncpy(out, rootfs_cwd(), PROC_PATH_MAX - 1);
+        out[PROC_PATH_MAX - 1] = 0;
+    }
+    if (!out[0]) strcpy(out, "/");
+}
+
+void proc_cwd_set(struct process *p, const char *path) {
+    uint64_t f = spin_lock_irqsave(&p->cwd_lock);
+    strncpy(p->cwd, path, PROC_PATH_MAX - 1);
+    p->cwd[PROC_PATH_MAX - 1] = 0;
+    spin_unlock_irqrestore(&p->cwd_lock, f);
+}
+
 int proc_count(void) {
     int n = 0;
     uint64_t f = spin_lock_irqsave(&proc_table_lock);
-    for (int i = 0; i < PROC_TABLE_MAX; i++) n += proc_table[i] ? 1 : 0;
+    for (int i = 0; i < PROC_TABLE_MAX; i++) n += proc_table[i] && proc_table[i]->pid > 0 ? 1 : 0;
     spin_unlock_irqrestore(&proc_table_lock, f);
     return n;
 }
@@ -55,7 +74,7 @@ struct process *proc_at_ref(int index) {
     struct process *r = NULL;
     uint64_t f = spin_lock_irqsave(&proc_table_lock);
     for (int i = 0; i < PROC_TABLE_MAX; i++) {
-        if (!proc_table[i]) continue;
+        if (!proc_table[i] || proc_table[i]->pid <= 0) continue;
         if (n++ == index) { r = proc_table[i]; break; }
     }
     if (r) __atomic_fetch_add(&r->refs, 1, __ATOMIC_ACQ_REL);
@@ -68,18 +87,21 @@ struct process *proc_at(int index) {
     struct process *r = NULL;
     uint64_t f = spin_lock_irqsave(&proc_table_lock);
     for (int i = 0; i < PROC_TABLE_MAX; i++) {
-        if (!proc_table[i]) continue;
+        if (!proc_table[i] || proc_table[i]->pid <= 0) continue;
         if (n++ == index) { r = proc_table[i]; break; }
     }
     spin_unlock_irqrestore(&proc_table_lock, f);
     return r;
 }
 
-static void proc_table_add(struct process *p) {
+static int proc_table_add(struct process *p) {
+    int added = 0;
     uint64_t f = spin_lock_irqsave(&proc_table_lock);
-    for (int i = 0; i < PROC_TABLE_MAX; i++)
-        if (!proc_table[i]) { proc_table[i] = p; break; }
+    for (int i = 0; i < PROC_TABLE_MAX; i++) {
+        if (!proc_table[i]) { proc_table[i] = p; added = 1; break; }
+    }
     spin_unlock_irqrestore(&proc_table_lock, f);
+    return added;
 }
 
 static void proc_table_remove(struct process *p) {
@@ -91,10 +113,13 @@ static void proc_table_remove(struct process *p) {
 
 void proc_put(struct process *p) {
     if (!p) return;
-    if (__atomic_sub_fetch(&p->refs, 1, __ATOMIC_ACQ_REL) == 0) {
-        proc_table_remove(p);
-        kfree(p);
-    }
+    uint64_t f = spin_lock_irqsave(&proc_table_lock);
+    int last = __atomic_sub_fetch(&p->refs, 1, __ATOMIC_ACQ_REL) == 0;
+    if (last)
+        for (int i = 0; i < PROC_TABLE_MAX; i++)
+            if (proc_table[i] == p) proc_table[i] = NULL;
+    spin_unlock_irqrestore(&proc_table_lock, f);
+    if (last) kfree(p);
 }
 
 __attribute__((noreturn)) static void enter_user(uint64_t rip, uint64_t rsp) {
@@ -168,8 +193,6 @@ static void user_main(void *arg) {
     struct spawn_ctx *c = arg;
     struct process *p = c->proc;
     struct task *t = current_task();
-    p->pid = (int)t->tid;
-
     uint64_t entry = 0, sp = 0;
     int r = c->img ? elf_exec_file(p, c->img, c->path, c->argc, (const char *const *)c->argv, c->envc,
                                    (const char *const *)c->envp, &entry, &sp)
@@ -197,13 +220,13 @@ static char *kstrdup_n(const char *s) {
     return d;
 }
 
-static struct process *find_pid_ref(int pid, bool require_ready) {
+static struct process *find_pid_ref(int pid, bool require_ready, bool allow_done) {
     if (pid <= 0) return NULL;
     uint64_t f = spin_lock_irqsave(&proc_table_lock);
     struct process *found = NULL;
     for (int i = 0; i < PROC_TABLE_MAX; i++) {
         struct process *p = proc_table[i];
-        if (p && p->pid == pid && !p->done &&
+        if (p && p->pid == pid && (allow_done || !__atomic_load_n(&p->done, __ATOMIC_ACQUIRE)) &&
             (!require_ready || (__atomic_load_n(&p->exec_ready, __ATOMIC_ACQUIRE) && !p->exec_error))) {
             found = p;
             break;
@@ -214,10 +237,12 @@ static struct process *find_pid_ref(int pid, bool require_ready) {
     return found;
 }
 
-struct process *proc_find_pid_ref(int pid) { return find_pid_ref(pid, false); }
+struct process *proc_find_pid_ref(int pid) { return find_pid_ref(pid, false, false); }
+
+struct process *proc_find_any_pid_ref(int pid) { return find_pid_ref(pid, false, true); }
 
 /* For peer handoff: a table entry still being spawned is not an endpoint. */
-struct process *proc_find_ready_pid_ref(int pid) { return find_pid_ref(pid, true); }
+struct process *proc_find_ready_pid_ref(int pid) { return find_pid_ref(pid, true, false); }
 
 struct process *proc_find_pid(int pid) {
     if (pid <= 0) return NULL;
@@ -236,10 +261,30 @@ struct process *proc_find_pid(int pid) {
 
 static int proc_spawn_impl(const char *path, const char *name, struct ufile *img, int argc,
                            const char *const *argv, int envc, const char *const *envp, int abi,
-                           struct process **out, struct process *parent) {
+                           struct process **out, struct process *parent, const char *cwd) {
     if (out) *out = NULL;
     if (!path || !path[0]) return -LX_ENOENT;
-    if (argc > PROC_MAX_ARGS || envc > PROC_MAX_ARGS) return -LX_E2BIG;
+    if (argc < 0 || envc < 0 || argc > PROC_MAX_ARGS || envc > PROC_MAX_ARGS) return -LX_E2BIG;
+    if (strlen(path) >= PROC_PATH_MAX) return -LX_ENAMETOOLONG;
+    char child_cwd[PROC_PATH_MAX];
+    char base_cwd[PROC_PATH_MAX];
+    proc_cwd_copy(parent, base_cwd);
+    if (cwd) {
+        if (!cwd[0]) return -LX_EINVAL;
+        if (strlen(cwd) >= PROC_PATH_MAX ||
+            (cwd[0] != '/' && strlen(base_cwd) + strlen(cwd) + 1 >= PROC_PATH_MAX))
+            return -LX_ENAMETOOLONG;
+        rootfs_normalize_path_from(base_cwd, cwd, child_cwd, sizeof(child_cwd));
+        struct lx_stat st;
+        int vr = vfs_stat(child_cwd, &st);
+        if (vr) return vr;
+        if ((st.st_mode & LX_S_IFMT) != LX_S_IFDIR) return -LX_ENOTDIR;
+    } else {
+        strncpy(child_cwd, base_cwd, sizeof(child_cwd) - 1);
+        child_cwd[sizeof(child_cwd) - 1] = 0;
+    }
+    if (path[0] != '/' && strlen(child_cwd) + strlen(path) + 1 >= PROC_PATH_MAX)
+        return -LX_ENAMETOOLONG;
 
     struct process *p = kmalloc(sizeof(*p));
     if (!p) return -LX_ENOMEM;
@@ -249,13 +294,15 @@ static int proc_spawn_impl(const char *path, const char *name, struct ufile *img
         kfree(p);
         return -LX_ENOMEM;
     }
+    spin_lock_init(&p->native_lock);
     spin_lock_init(&p->fd_lock);
+    spin_lock_init(&p->cwd_lock);
 
     strncpy(p->name, name, sizeof(p->name) - 1);
     strncpy(p->exe, path, sizeof(p->exe) - 1);
     /* A child starts in the working directory of the process that created it: for a user
      * process that is the directory it selected with chdir(), kernel callers use the global one. */
-    strncpy(p->cwd, (parent && parent->cwd[0]) ? parent->cwd : rootfs_cwd(), sizeof(p->cwd) - 1);
+    strncpy(p->cwd, child_cwd, sizeof(p->cwd) - 1);
     if (!p->cwd[0]) strcpy(p->cwd, "/");
 
     struct ufile *con = vfs_console_open();
@@ -289,11 +336,13 @@ static int proc_spawn_impl(const char *path, const char *name, struct ufile *img
     }
     for (int i = 0; i < argc; i++) {
         c->argv[i] = kstrdup_n(argv[i]);
-        if (c->argv[i]) c->argc++;
+        if (!c->argv[i]) break;
+        c->argc++;
     }
     for (int i = 0; i < envc; i++) {
         c->envp[i] = kstrdup_n(envp[i]);
-        if (c->envp[i]) c->envc++;
+        if (!c->envp[i]) break;
+        c->envc++;
     }
     if (c->argc != argc || c->envc != envc) {
         spawn_ctx_free(c);
@@ -302,14 +351,22 @@ static int proc_spawn_impl(const char *path, const char *name, struct ufile *img
         kfree(p);
         return -LX_ENOMEM;
     }
+    c->argv[argc] = NULL;
+    c->envp[envc] = NULL;
     c->img = img ? ufile_get(img) : NULL;
 
     p->threads = 1;
     p->refs = 2;
     p->ppid = parent ? parent->pid : 0;
-    proc_table_add(p);
+    if (!proc_table_add(p)) {
+        spawn_ctx_free(c);
+        fd_close_all(p);
+        mm_destroy(&p->mm);
+        kfree(p);
+        return -LX_EAGAIN;
+    }
 
-    struct task *t = task_create_user(p->name, user_main, c, PRIO_DEFAULT, p, p->mm.pml4, USER_KSTACK_SIZE, 1);
+    struct task *t = task_create_user(p->name, user_main, c, PRIO_DEFAULT, p, p->mm.pml4, USER_KSTACK_SIZE, 0);
     if (!t) {
         spawn_ctx_free(c);
         fd_close_all(p);
@@ -318,6 +375,11 @@ static int proc_spawn_impl(const char *path, const char *name, struct ufile *img
         kfree(p);
         return -LX_ENOMEM;
     }
+
+    uint64_t pf = spin_lock_irqsave(&proc_table_lock);
+    p->pid = (int)t->tid;
+    spin_unlock_irqrestore(&proc_table_lock, pf);
+    task_start(t);
 
     while (!__atomic_load_n(&p->exec_ready, __ATOMIC_ACQUIRE))
         scheduler_wait((void *)&p->exec_ready, &p->exec_ready, 50);
@@ -338,10 +400,16 @@ static int proc_spawn_impl(const char *path, const char *name, struct ufile *img
 
 int proc_spawn_as(struct process *parent, const char *path, int argc, const char *const *argv, int envc,
                   const char *const *envp, int abi, struct process **out) {
+    return proc_spawn_as_cwd(parent, path, argc, argv, envc, envp, abi, out, NULL);
+}
+
+int proc_spawn_as_cwd(struct process *parent, const char *path, int argc, const char *const *argv,
+                      int envc, const char *const *envp, int abi, struct process **out, const char *cwd) {
+    if (!path) return -LX_EINVAL;
     const char *base = path;
     for (const char *s = path; *s; s++)
         if (*s == '/') base = s + 1;
-    return proc_spawn_impl(path, base, NULL, argc, argv, envc, envp, abi, out, parent);
+    return proc_spawn_impl(path, base, NULL, argc, argv, envc, envp, abi, out, parent, cwd);
 }
 
 int proc_spawn_abi(const char *path, int argc, const char *const *argv, int envc, const char *const *envp, int abi,
@@ -352,8 +420,9 @@ int proc_spawn_abi(const char *path, int argc, const char *const *argv, int envc
 /* Starts an ELF image that lives in kernel memory (the embedded script
  * runtime): the bytes are copied into a memfd and execed from there, so
  * the process does not depend on a file in a mounted filesystem. */
-int proc_spawn_image(const void *image, size_t len, const char *name, int argc, const char *const *argv, int envc,
-                     const char *const *envp, int abi, struct process **out) {
+int proc_spawn_image_as_cwd(struct process *parent, const void *image, size_t len, const char *name,
+                            int argc, const char *const *argv, int envc, const char *const *envp,
+                            int abi, struct process **out, const char *cwd) {
     if (!image || !len || !name || !name[0]) return -LX_EINVAL;
     struct ufile *f = NULL;
     int r = vfs_memfd(name, &f);
@@ -369,9 +438,14 @@ int proc_spawn_image(const void *image, size_t len, const char *name, int argc, 
     const char *base = name;
     for (const char *s = name; *s; s++)
         if (*s == '/') base = s + 1;
-    r = proc_spawn_impl(name, base, f, argc, argv, envc, envp, abi, out, proc_current());
+    r = proc_spawn_impl(name, base, f, argc, argv, envc, envp, abi, out, parent, cwd);
     ufile_put(f);
     return r;
+}
+
+int proc_spawn_image(const void *image, size_t len, const char *name, int argc, const char *const *argv, int envc,
+                     const char *const *envp, int abi, struct process **out) {
+    return proc_spawn_image_as_cwd(proc_current(), image, len, name, argc, argv, envc, envp, abi, out, NULL);
 }
 
 int proc_spawn(const char *path, int argc, const char *const *argv, int envc, const char *const *envp,
@@ -403,6 +477,8 @@ void proc_thread_exit(int code) {
     struct task *t = current_task();
     struct process *p = (struct process *)t->proc;
 
+    if (p && t->native_slot) proc_native_finish(t);
+
     if (p && t->clear_child_tid) {
         int zero = 0;
         if (copy_to_user(t->clear_child_tid, &zero, sizeof(zero)) == 0)
@@ -416,8 +492,11 @@ void proc_thread_exit(int code) {
     asm volatile("sti");
 
     if (p) {
-        if (!p->exiting) p->exit_code = code;
-        if (__atomic_sub_fetch(&p->threads, 1, __ATOMIC_ACQ_REL) == 0) proc_teardown(p);
+        uint64_t f = spin_lock_irqsave(&p->native_lock);
+        if (!p->exiting && !t->native_slot) p->exit_code = code;
+        int last = __atomic_sub_fetch(&p->threads, 1, __ATOMIC_ACQ_REL) == 0;
+        spin_unlock_irqrestore(&p->native_lock, f);
+        if (last) proc_teardown(p);
     }
     t->proc = NULL;
     task_exit();
@@ -432,7 +511,12 @@ static void mark_kill(struct task *t, void *ctx) {
 }
 
 void proc_kill(struct process *p, int code) {
-    if (__atomic_exchange_n(&p->exiting, 1, __ATOMIC_ACQ_REL) == 0) p->exit_code = code;
+    uint64_t f = spin_lock_irqsave(&p->native_lock);
+    if (!p->exiting && __atomic_load_n(&p->threads, __ATOMIC_ACQUIRE) > 0) {
+        p->exit_code = code;
+        __atomic_store_n(&p->exiting, 1, __ATOMIC_RELEASE);
+    }
+    spin_unlock_irqrestore(&p->native_lock, f);
     scheduler_for_each_task(mark_kill, p);
     scheduler_wake_matching(match_proc_other, p);
 }
@@ -462,10 +546,40 @@ static void clone_start(void *arg) {
     struct clone_ctx *c = arg;
     struct registers r = c->regs;
     kfree(c);
+    proc_check_pending();
     struct task *t = current_task();
     asm volatile("cli");
     wrmsr(MSR_IA32_FS_BASE, t->fs_base);
     return_to_user(&r);
+}
+
+int proc_native_start(struct process *p, struct native_completion *rec,
+                      uint64_t entry, uint64_t sp, uint64_t arg, uint64_t tls) {
+    struct clone_ctx *c = kmalloc(sizeof(*c));
+    if (!c) return -LX_ENOMEM;
+    memset(c, 0, sizeof(*c));
+    c->regs.rip = entry;
+    c->regs.rsp = sp;
+    c->regs.rdi = arg;
+    c->regs.cs = USER_CS;
+    c->regs.ss = USER_SS;
+    c->regs.rflags = 0x202;
+
+    struct task *t = task_create_user(p->name, clone_start, c, PRIO_DEFAULT, p, p->mm.pml4,
+                                      USER_KSTACK_SIZE, 0);
+    if (!t) {
+        kfree(c);
+        return -LX_EAGAIN;
+    }
+    int tid = (int)t->tid;
+    t->fs_base = tls;
+    t->native_slot = (uint8_t)(rec - p->native + 1);
+    __atomic_add_fetch(&p->threads, 1, __ATOMIC_ACQ_REL);
+    uint64_t f = spin_lock_irqsave(&p->native_lock);
+    rec->tid = tid;
+    spin_unlock_irqrestore(&p->native_lock, f);
+    task_start(t);
+    return tid;
 }
 
 long proc_clone_thread(struct registers *regs, uint64_t flags, uint64_t newsp, uint64_t ptid, uint64_t ctid,

@@ -2,7 +2,8 @@
 // Copyright (c) 2026 korbolajnennikolaj
 
 #include "rmi.h"
-#include "rmi_sys.h"
+#include "rmi_libc.h"
+#include "rmi_thread_state.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -15,7 +16,15 @@
 #include <time.h>
 #include <unistd.h>
 
+#undef errno
 int errno;
+
+int *__errno_location(void) {
+    struct rmi_thread_state *state = rmi_thread_state_current();
+    return rmi_initial_thread_state(state) ? &errno : &state->c_error;
+}
+
+#define errno (*__errno_location())
 
 struct sink {
     char *buf;
@@ -392,8 +401,7 @@ static rmi_space_t sp_time;
 static rmi_space_t sp_proc;
 
 static rmi_space_t space_named(rmi_space_t *cache, const char *name) {
-    if (!*cache) *cache = rmi_import(RMI_NAMED, name);
-    return *cache;
+    return rmi_libc_space(cache, name);
 }
 
 static int console_write(const char *s, size_t n) {
@@ -605,6 +613,7 @@ struct block {
 };
 
 static struct block *heap_head;
+static unsigned int heap_lock;
 static const size_t heap_page = 4096;
 
 static void heap_add(struct block *b) {
@@ -641,7 +650,7 @@ static void heap_split(struct block *b, size_t need) {
     }
 }
 
-void *malloc(size_t n) {
+static void *malloc_locked(size_t n) {
     if (!n) n = 1;
     if (n > (size_t)-16) return NULL;
     size_t need = (n + 15) & ~(size_t)15;
@@ -664,7 +673,7 @@ void *malloc(size_t n) {
     return NULL;
 }
 
-void free(void *p) {
+static void free_locked(void *p) {
     if (!p) return;
     struct block *b = (struct block *)((uint8_t *)p - sizeof(struct block));
     b->used = 0;
@@ -682,8 +691,22 @@ void free(void *p) {
     }
 }
 
+void *malloc(size_t n) {
+    rmi_runtime_lock(&heap_lock);
+    void *p = malloc_locked(n);
+    rmi_runtime_unlock(&heap_lock);
+    if (!p) errno = ENOMEM;
+    return p;
+}
+
+void free(void *p) {
+    rmi_runtime_lock(&heap_lock);
+    free_locked(p);
+    rmi_runtime_unlock(&heap_lock);
+}
+
 void *calloc(size_t n, size_t size) {
-    if (n && size > (size_t)-1 / n) return NULL;
+    if (n && size > (size_t)-1 / n) { errno = ENOMEM; return NULL; }
     size_t total = n * size;
     void *p = malloc(total);
     if (p) memset(p, 0, total);
@@ -696,12 +719,19 @@ void *realloc(void *p, size_t n) {
         free(p);
         return NULL;
     }
+    rmi_runtime_lock(&heap_lock);
     struct block *b = (struct block *)((uint8_t *)p - sizeof(struct block));
-    if (b->size >= n) return p;
-    void *np = malloc(n);
-    if (!np) return NULL;
-    memcpy(np, p, b->size);
-    free(p);
+    if (b->size >= n) {
+        rmi_runtime_unlock(&heap_lock);
+        return p;
+    }
+    void *np = malloc_locked(n);
+    if (np) {
+        memcpy(np, p, b->size);
+        free_locked(p);
+    }
+    rmi_runtime_unlock(&heap_lock);
+    if (!np) errno = ENOMEM;
     return np;
 }
 
@@ -1157,7 +1187,7 @@ FILE *fopen(const char *path, const char *mode) {
         return NULL;
     }
     f->fd = fd;
-    f->eof = 0;
+    __atomic_store_n(&f->eof, 0, __ATOMIC_RELAXED);
     f->err = 0;
     f->mode = flags;
     return f;
@@ -1170,10 +1200,33 @@ int fclose(FILE *f) {
     return r;
 }
 
+/* One byte of pushback fits alongside the native open flags. The public
+ * FILE layout remains unchanged. Sharing a stream requires caller locking. */
+#define FILE_PUSH_VALID (1u << 28)
+#define FILE_PUSH_MASK ((255u << 20) | FILE_PUSH_VALID)
+
+int ungetc(int c, FILE *f) {
+    if (!f || c == EOF || ((unsigned)f->mode & FILE_PUSH_VALID)) return EOF;
+    f->mode = (int)(((unsigned)f->mode & ~FILE_PUSH_MASK) |
+                    FILE_PUSH_VALID | ((unsigned)(unsigned char)c << 20));
+    __atomic_store_n(&f->eof, 0, __ATOMIC_RELAXED);
+    return (unsigned char)c;
+}
+
+int fgetc(FILE *f) {
+    unsigned char c;
+    return fread(&c, 1, 1, f) == 1 ? c : EOF;
+}
+
 size_t fread(void *ptr, size_t size, size_t n, FILE *f) {
     if (!f || !ptr || !size) return 0;
+    if (n > (size_t)-1 / size) { errno = EINVAL; return 0; }
     size_t want = size * n;
     size_t got = 0;
+    if (want && ((unsigned)f->mode & FILE_PUSH_VALID)) {
+        ((unsigned char *)ptr)[got++] = (unsigned char)((unsigned)f->mode >> 20);
+        f->mode = (int)((unsigned)f->mode & ~FILE_PUSH_MASK);
+    }
     /* The RMI fs space returns at most RMI_MSG_BUF_MAX (64 KiB) per call,
      * so a large read (a DOOM WAD lump, for example) arrives in several
      * pieces.  fread() must behave like POSIX fread(): keep going until
@@ -1181,11 +1234,11 @@ size_t fread(void *ptr, size_t size, size_t n, FILE *f) {
     while (got < want) {
         long r = read(f->fd, (unsigned char *)ptr + got, want - got);
         if (r < 0) {
-            f->err = 1;
+            __atomic_store_n(&f->err, 1, __ATOMIC_RELAXED);
             break;
         }
         if (r == 0) {
-            f->eof = 1;
+            __atomic_store_n(&f->eof, 1, __ATOMIC_RELAXED);
             break;
         }
         got += (size_t)r;
@@ -1195,10 +1248,11 @@ size_t fread(void *ptr, size_t size, size_t n, FILE *f) {
 
 size_t fwrite(const void *ptr, size_t size, size_t n, FILE *f) {
     if (!f || !ptr || !size) return 0;
+    if (n > (size_t)-1 / size) { errno = EINVAL; return 0; }
     size_t total = size * n;
     long done = write(f->fd, ptr, total);
     if (done < 0) {
-        f->err = 1;
+        __atomic_store_n(&f->err, 1, __ATOMIC_RELAXED);
         return 0;
     }
     return (size_t)done / size;
@@ -1208,18 +1262,26 @@ char *fgets(char *s, int n, FILE *f) {
     if (!f || !s || n <= 0) return NULL;
     int i = 0;
     while (i + 1 < n) {
-        char ch;
-        long got = read(f->fd, &ch, 1);
-        if (got <= 0) {
+        int ch = fgetc(f);
+        if (ch == EOF) {
             if (i == 0) return NULL;
-            f->eof = 1;
             break;
         }
-        s[i++] = ch;
+        s[i++] = (char)ch;
         if (ch == '\n') break;
     }
     s[i] = '\0';
     return s;
+}
+
+int fputc(int c, FILE *f) {
+    unsigned char value = (unsigned char)c;
+    if (!f) { errno = EINVAL; return EOF; }
+    if (write(f->fd, &value, 1) != 1) {
+        __atomic_store_n(&f->err, 1, __ATOMIC_RELAXED);
+        return EOF;
+    }
+    return value;
 }
 
 int fputs(const char *s, FILE *f) {
@@ -1246,7 +1308,7 @@ int vfprintf(FILE *f, const char *fmt, va_list ap) {
     while (done < n) {
         long w = write(f->fd, out + done, (size_t)(n - done));
         if (w <= 0) {
-            f->err = 1;
+            __atomic_store_n(&f->err, 1, __ATOMIC_RELAXED);
             break;
         }
         done += (int)w;
@@ -1265,21 +1327,28 @@ int fprintf(FILE *f, const char *fmt, ...) {
 
 int fseek(FILE *f, long off, int whence) {
     if (!f) return -1;
-    f->eof = 0;
-    return lseek(f->fd, off, whence) < 0 ? -1 : 0;
+    if (whence == SEEK_CUR && ((unsigned)f->mode & FILE_PUSH_VALID)) {
+        if (off == (-__LONG_MAX__ - 1)) { errno = EINVAL; return -1; }
+        --off;
+    }
+    if (lseek(f->fd, off, whence) < 0) return -1;
+    f->mode = (int)((unsigned)f->mode & ~FILE_PUSH_MASK);
+    __atomic_store_n(&f->eof, 0, __ATOMIC_RELAXED);
+    return 0;
 }
 
 long ftell(FILE *f) {
     if (!f) return -1;
-    return lseek(f->fd, 0, SEEK_CUR);
+    long pos = lseek(f->fd, 0, SEEK_CUR);
+    return pos > 0 && ((unsigned)f->mode & FILE_PUSH_VALID) ? pos - 1 : pos;
 }
 
 int feof(FILE *f) {
-    return f ? f->eof : 0;
+    return f ? __atomic_load_n(&f->eof, __ATOMIC_RELAXED) : 0;
 }
 
 int ferror(FILE *f) {
-    return f ? f->err : 0;
+    return f ? __atomic_load_n(&f->err, __ATOMIC_RELAXED) : 0;
 }
 
 int remove(const char *path) {
@@ -1391,18 +1460,28 @@ ldiv_t ldiv(long num, long den) {
 static unsigned int rand_state = 0x12345678u;
 
 int rand(void) {
-    rand_state ^= rand_state << 13;
-    rand_state ^= rand_state >> 17;
-    rand_state ^= rand_state << 5;
-    return (int)(rand_state & 0x7FFFFFFFu);
+    unsigned int old = __atomic_load_n(&rand_state, __ATOMIC_RELAXED), next;
+    do {
+        next = old;
+        next ^= next << 13;
+        next ^= next >> 17;
+        next ^= next << 5;
+    } while (!__atomic_compare_exchange_n(&rand_state, &old, next, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+    return (int)(next & 0x7FFFFFFFu);
 }
 
 void srand(unsigned int seed) {
-    rand_state = seed ? seed : 0x12345678u;
+    __atomic_store_n(&rand_state, seed ? seed : 0x12345678u, __ATOMIC_RELAXED);
 }
 
+char **environ;
+
 char *getenv(const char *name) {
-    (void)name;
+    if (!name || !*name || strchr(name, '=')) return NULL;
+    size_t n = strlen(name);
+    if (environ)
+        for (char **e = environ; *e; ++e)
+            if (strncmp(*e, name, n) == 0 && (*e)[n] == '=') return *e + n + 1;
     return NULL;
 }
 
@@ -1413,18 +1492,22 @@ size_t strnlen(const char *s, size_t n) {
 }
 
 char *strtok(char *s, const char *delim) {
-    static char *next;
-    if (!s) s = next;
+    struct rmi_thread_state *state = rmi_thread_state_current();
+    return strtok_r(s, delim, &state->strtok_next);
+}
+
+char *strtok_r(char *s, const char *delim, char **save) {
+    if (!s) s = *save;
     if (!s) return NULL;
     while (*s && strchr(delim, *s)) s++;
     if (!*s) {
-        next = s;
+        *save = s;
         return NULL;
     }
     char *start = s;
     while (*s && !strchr(delim, *s)) s++;
     if (*s) *s++ = '\0';
-    next = s;
+    *save = s;
     return start;
 }
 
@@ -1501,8 +1584,57 @@ char *strerror(int err) {
         case ERANGE: return "result out of range";
         case ENOSYS: return "function not implemented";
         case ENOTEMPTY: return "directory not empty";
+        case ESRCH: return "no such process";
+        case EINTR: return "interrupted system call";
+        case ENXIO: return "no such device or address";
+        case E2BIG: return "argument list too long";
+        case ENOEXEC: return "exec format error";
+        case ECHILD: return "no child processes";
+        case EFAULT: return "bad address";
+        case EXDEV: return "cross-device link";
+        case ENODEV: return "no such device";
+        case ENFILE: return "too many open files in system";
+        case EMFILE: return "too many open files";
+        case ENOTTY: return "inappropriate ioctl for device";
+        case ETXTBSY: return "text file busy";
+        case EFBIG: return "file too large";
+        case ESPIPE: return "illegal seek";
+        case EROFS: return "read-only file system";
+        case EMLINK: return "too many links";
+        case EDOM: return "numerical argument out of domain";
+        case EDEADLK: return "resource deadlock avoided";
+        case ENAMETOOLONG: return "file name too long";
+        case ENOBUFS: return "no buffer space available";
+        case EISCONN: return "already connected";
+        case ENOTCONN: return "not connected";
+        case EOPNOTSUPP: return "operation not supported";
+        case ETIMEDOUT: return "connection timed out";
+        case EALREADY: return "operation already in progress";
+        case EINPROGRESS: return "operation now in progress";
+        case ECANCELED: return "operation canceled";
         default: return "unknown error";
     }
+}
+
+/* POSIX and GNU strerror_r have different return ABIs. The POSIX
+ * declaration binds to __xpg_strerror_r, while GNU callers use the
+ * symbol strerror_r and must honor its returned pointer. */
+int __xpg_strerror_r(int err, char *buf, size_t cap) {
+    if (!buf && cap) return EINVAL;
+    const char *msg = strerror(err);
+    int unknown = strcmp(msg, "unknown error") == 0;
+    int n = unknown ? snprintf(buf, cap, "Unknown error %d", err)
+                    : snprintf(buf, cap, "%s", msg);
+    if (n < 0 || (size_t)n >= cap) return ERANGE;
+    return unknown ? EINVAL : 0;
+}
+
+char *rmi_gnu_strerror_r(int err, char *buf, size_t cap) __asm__("strerror_r");
+char *rmi_gnu_strerror_r(int err, char *buf, size_t cap) {
+    char *msg = strerror(err);
+    if (strcmp(msg, "unknown error") != 0 || !buf || !cap) return msg;
+    (void)snprintf(buf, cap, "Unknown error %d", err);
+    return buf;
 }
 
 static time_t realtime_seconds(void) {
@@ -1547,8 +1679,6 @@ static int days_from_civil(int y, unsigned m, unsigned d) {
     return (int)(era * 146097 + (int64_t)doe - 719468);
 }
 
-static struct tm tm_buf;
-
 struct tm *gmtime_r(const time_t *t, struct tm *out) {
     if (!t || !out) return NULL;
     int64_t days = *t / 86400;
@@ -1573,7 +1703,7 @@ struct tm *gmtime_r(const time_t *t, struct tm *out) {
 }
 
 struct tm *gmtime(const time_t *t) {
-    return gmtime_r(t, &tm_buf);
+    return gmtime_r(t, &rmi_thread_state_current()->tm_buf);
 }
 
 struct tm *localtime_r(const time_t *t, struct tm *out) {
@@ -1581,7 +1711,7 @@ struct tm *localtime_r(const time_t *t, struct tm *out) {
 }
 
 struct tm *localtime(const time_t *t) {
-    return gmtime_r(t, &tm_buf);
+    return gmtime_r(t, &rmi_thread_state_current()->tm_buf);
 }
 
 time_t mktime(struct tm *tm) {

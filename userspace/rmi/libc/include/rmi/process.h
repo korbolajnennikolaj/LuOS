@@ -69,6 +69,11 @@ int rmi_process_spawn(const char *path, char *const argv[]);
  * "KEY=VALUE" strings that becomes the environment of the child. */
 int rmi_process_spawn_env(const char *path, char *const argv[], char *const envp[]);
 
+/* Like spawn_env, preserving empty arguments. cwd is resolved relative to
+ * the caller; NULL or "" inherits the working directory. Relative program
+ * paths are resolved from the child's directory. */
+int rmi_process_spawn_options(const char *path, char *const argv[], char *const envp[], const char *cwd);
+
 /* Waits until the child `pid` exited and stores its status. Returns the
  * pid, or -1 with errno = ENOENT when the pid is unknown or was already
  * waited for. */

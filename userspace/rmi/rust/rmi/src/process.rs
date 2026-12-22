@@ -308,11 +308,12 @@ pub struct Command {
     program: String,
     args: Vec<String>,
     env: Vec<(String, String)>,
+    cwd: Option<String>,
 }
 
 impl Command {
     pub fn new<S: AsRef<str>>(program: S) -> Command {
-        Command { program: program.as_ref().to_string(), args: Vec::new(), env: Vec::new() }
+        Command { program: program.as_ref().to_string(), args: Vec::new(), env: Vec::new(), cwd: None }
     }
     pub fn program(&self) -> &str {
         &self.program
@@ -324,7 +325,16 @@ impl Command {
     pub fn get_envs(&self) -> &[(String, String)] {
         &self.env
     }
-    /// Adds one argument (empty arguments are dropped by the kernel).
+    /// Sets the child working directory. Relative program paths are resolved
+    /// from this directory; the caller's directory is unchanged.
+    pub fn current_dir<S: AsRef<str>>(mut self, cwd: S) -> Command {
+        self.cwd = Some(cwd.as_ref().to_string());
+        self
+    }
+    pub fn get_current_dir(&self) -> Option<&str> {
+        self.cwd.as_deref()
+    }
+    /// Adds one argument, including an empty argument.
     pub fn arg<S: AsRef<str>>(mut self, arg: S) -> Command {
         self.args.push(arg.as_ref().to_string());
         self
@@ -354,6 +364,10 @@ impl Command {
     }
     fn packed(&self) -> Result<(Vec<u8>, Vec<u8>), i32> {
         check_text(&self.program, "program")?;
+        if let Some(cwd) = &self.cwd { check_text(cwd, "cwd")?; }
+        if self.env.iter().any(|(k, _)| k.is_empty() || k.contains('=') || k.contains('\0')) {
+            return Err(crate::ERR_INVAL);
+        }
         if self.args.len() > MAX_ARGS {
             return Err(crate::ERR_TOOBIG);
         }
@@ -367,15 +381,11 @@ impl Command {
         let (args, env) = self.packed()?;
         let sp = process_space()?;
         let mut out = [Value::Nil; MAX_RET];
-        let n = if self.env.is_empty() {
-            sp.call("spawn", &[Value::Str(self.program.as_bytes()), Value::Bytes(&args)], &mut out)?
-        } else {
-            if self.env.len() > MAX_ENV {
-                return Err(crate::ERR_TOOBIG);
-            }
-            sp.call("spawn_env", &[Value::Str(self.program.as_bytes()), Value::Bytes(&args), Value::Bytes(&env)], &mut out)?
-        };
-        let _ = n;
+        let n = sp.call("spawn_options", &[
+            Value::Str(self.program.as_bytes()), Value::Bytes(&args),
+            Value::Bytes(&env), Value::Str(self.cwd.as_deref().unwrap_or("").as_bytes())
+        ], &mut out)?;
+        if n == 0 { return Err(crate::ERR_PROTO); }
         let pid = out[0].as_int().unwrap_or(-1);
         if pid <= 0 {
             return Err(crate::ERR_IO);
@@ -556,6 +566,15 @@ mod tests {
         assert!(c.packed().is_ok());
         assert_eq!(c.packed().unwrap().0, b"a\0b\0c\0");
         assert_eq!(c.packed().unwrap().1, b"A=2\0B=x\0");
+    }
+
+    #[test]
+    fn command_cwd_and_empty_args() {
+        let c = Command::new("program").arg("").arg("a b").current_dir("/work");
+        assert_eq!(c.get_current_dir(), Some("/work"));
+        assert_eq!(c.packed().unwrap().0, b"\0a b\0");
+        assert_eq!(Command::new("x").current_dir("bad\0cwd").packed().unwrap_err(), crate::ERR_INVAL);
+        assert_eq!(Command::new("x").env("A=B", "v").packed().unwrap_err(), crate::ERR_INVAL);
     }
 
     #[test]

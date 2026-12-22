@@ -18,12 +18,16 @@
 #include "py/builtin.h"
 #include "py/mperrno.h"
 #include "shared/runtime/pyexec.h"
+#include "shared/runtime/gchelper.h"
 #include "stdio.h"
 #include "stdlib.h"
 #include "mp_luos.h"
 #include "mp_kernel.h"
 #include "script.h"
 #include "time.h"
+#include <unistd.h>
+#include <errno.h>
+#include "rmi.h"
 
 #define MP_LUOS_HEAP_SIZE (4 * 1024 * 1024)
 #define MP_LUOS_STACK_LIMIT (256 * 1024)
@@ -45,33 +49,47 @@ void nlr_jump_fail(void *val) {
 
 void gc_collect(void) {
     gc_collect_start();
-    /* Conservatively scan the stack between the current SP and the top
-     * recorded when the runtime was started (mp_stack_top_ptr). */
-    void *dummy;
-    if ((char *)mp_stack_top_ptr > (char *)&dummy)
-        gc_collect_root((void **)&dummy, ((mp_uint_t)mp_stack_top_ptr - (mp_uint_t)&dummy) / sizeof(mp_uint_t));
+    gc_helper_collect_regs_and_stack();
     gc_collect_end();
 }
 
-/* No module imports from disk: a script is loaded as a whole by the
- * runtime, not imported by MicroPython. */
 mp_import_stat_t mp_import_stat(const char *path) {
-    (void)path;
-    return MP_IMPORT_STAT_NO_EXIST;
+    rmi_space_t fs = rmi_import(RMI_NAMED, "fs");
+    if (!fs) return MP_IMPORT_STAT_NO_EXIST;
+    rmi_value_t arg = { .type = RMI_STR, .u.s = path }, ret;
+    int n = 0;
+    if (rmi_call(fs, "stat", &arg, 1, &ret, 1, &n) != RMI_OK || n != 1 || ret.type != RMI_STR)
+        return MP_IMPORT_STAT_NO_EXIST;
+    bool dir = strstr(ret.u.s, " dir=1") != NULL;
+    rmi_value_free(&ret);
+    return dir ? MP_IMPORT_STAT_DIR : MP_IMPORT_STAT_FILE;
 }
 
-#if !(MICROPY_READER_POSIX || MICROPY_READER_VFS)
 mp_lexer_t *mp_lexer_new_from_file(qstr filename) {
-    (void)filename;
-    mp_raise_OSError(MP_ENOENT);
+    int fd = open(qstr_str(filename), O_RDONLY);
+    if (fd < 0) mp_raise_OSError(errno);
+    long size = lseek(fd, 0, SEEK_END);
+    if (size < 0 || size > 1024 * 1024 || lseek(fd, 0, SEEK_SET) < 0) {
+        close(fd);
+        mp_raise_OSError(MP_EIO);
+    }
+    char *buf = m_new_maybe(char, (size_t)size + 1);
+    if (!buf) { close(fd); mp_raise_OSError(MP_ENOMEM); }
+    size_t off = 0;
+    while (off < (size_t)size) {
+        long n = read(fd, buf + off, (size_t)size - off);
+        if (n <= 0) { close(fd); m_del(char, buf, (size_t)size + 1); mp_raise_OSError(MP_EIO); }
+        off += n;
+    }
+    close(fd);
+    return mp_lexer_new_from_str_len(filename, buf, off, (size_t)size + 1);
 }
-#endif
 
 /* ---------------------------------------------------------------- */
 /* Initialization / deinitialization                                 */
 /* ---------------------------------------------------------------- */
 
-static void mp_luos_bind_stack(void *here) {
+void mp_luos_bind_stack(void *here) {
     /* A nested entry (a callback into the running interpreter) leaves the
      * top where it is: the collection still has to see the frames of the
      * outer entry, and the top stays valid when the nested entry has
@@ -83,13 +101,11 @@ static void mp_luos_bind_stack(void *here) {
 }
 
 void mp_luos_bind_thread(void) {
-    int stack_dummy;
-    mp_luos_bind_stack(&stack_dummy);
+    mp_luos_bind_stack(__builtin_frame_address(0));
 }
 
 int mp_luos_init(void) {
     if (mp_heap) return 0;
-    int stack_dummy;
 
     char *heap = (char *)malloc(MP_LUOS_HEAP_SIZE);
     if (!heap) return -1;
@@ -99,7 +115,7 @@ int mp_luos_init(void) {
     memset(&mp_state_ctx, 0, sizeof(mp_state_ctx));
     mp_heap = heap;
 
-    mp_luos_bind_stack(&stack_dummy);
+    mp_luos_bind_stack(__builtin_frame_address(0));
     gc_init(mp_heap, mp_heap + MP_LUOS_HEAP_SIZE);
 
     mp_init();
@@ -111,6 +127,7 @@ void mp_luos_deinit(void) {
     if (!heap) return;
     script_py_reset();
     mp_heap = NULL;
+    gc_sweep_all();
     mp_deinit();
     free(heap);
 }
@@ -121,8 +138,7 @@ void mp_luos_deinit(void) {
 
 int mp_luos_exec_str(const char *src) {
     if (!mp_heap) return -1;
-    int stack_dummy;
-    mp_luos_bind_stack(&stack_dummy);
+    mp_luos_bind_stack(__builtin_frame_address(0));
     nlr_buf_t nlr;
     if (nlr_push(&nlr) == 0) {
         mp_lexer_t *lex = mp_lexer_new_from_str_len(MP_QSTR__lt_stdin_gt_, src, strlen(src), 0);
@@ -144,8 +160,7 @@ const char *mp_luos_version_string(void) {
 
 void mp_luos_run_repl(void) {
     if (!mp_heap) return;
-    int stack_dummy;
-    mp_luos_bind_stack(&stack_dummy);
+    mp_luos_bind_stack(__builtin_frame_address(0));
     printf("\nMicroPython REPL on LuOS\n");
     printf("Type \"import luos; luos.reboot()\" to test bridges.\n\n");
 
