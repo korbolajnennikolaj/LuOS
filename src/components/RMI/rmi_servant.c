@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 korbolajnennikolaj
 
+#include "drivers/GPU/gpu_core.h"
 #include "rmi_internal.h"
 #include "components/Memory/heap.h"
 #include "components/logger.h"
@@ -299,6 +300,7 @@ void rmi_servant_detach(struct rmi_servant *srv) {
 
 void rmi_proc_exit_hook(struct process *p) {
     if (!p) return;
+    gpu_scanout_drop(p->pid);
     rmi_stream_drop_process(p);
     rmi_space_process_on_exit(p);
     int puts = 0;

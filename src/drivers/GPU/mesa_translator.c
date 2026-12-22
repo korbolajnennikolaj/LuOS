@@ -48,6 +48,7 @@ struct mesa_frame {
     bool used;
     bool ready;
     bool sent;
+    uint32_t direct_epoch;
     uint32_t seq;
     uint32_t slot_seq;
     int dev_idx;
@@ -88,6 +89,7 @@ static char mesa_env[MESA_HOST_ENV_MAX];
 static struct mesa_host_info mesa_info_v;
 static uint32_t mesa_frame_seq;
 static volatile int mesa_host_card;
+static int host_pinned;
 static uint64_t mesa_boot_rets[MESA_MAX_CALLS];
 static volatile uint32_t mesa_boot_nrets;
 
@@ -981,10 +983,32 @@ static void mesa_host_task(void *arg) {
     }
 }
 
+/* While retained GBM/EGL handles exist, don't launch a replacement host
+ * into which those numeric values could accidentally be replayed. */
+bool mesa_pin_host(uint32_t *epoch) {
+    uint64_t f = spin_lock_irqsave(&mesa_host_proc_lock);
+    bool ok = !host_pinned && mesa_host_proc && !mesa_host_starting && mesa_ready();
+    if (ok) { host_pinned = 1; *epoch = mesa_epoch_get(); }
+    spin_unlock_irqrestore(&mesa_host_proc_lock, f);
+    return ok;
+}
+void mesa_unpin_host(void) {
+    uint64_t f = spin_lock_irqsave(&mesa_host_proc_lock);
+    host_pinned = 0;
+    spin_unlock_irqrestore(&mesa_host_proc_lock, f);
+}
 int mesa_start_async(void) {
-    if (mesa_host_pid || mesa_failed_v || mesa_host_starting)
+    uint64_t f = spin_lock_irqsave(&mesa_host_proc_lock);
+    if (host_pinned) {
+        spin_unlock_irqrestore(&mesa_host_proc_lock, f);
+        return GPU_ERR_BUSY;
+    }
+    if (mesa_host_pid || mesa_failed_v || mesa_host_starting) {
+        spin_unlock_irqrestore(&mesa_host_proc_lock, f);
         return mesa_host_pid || mesa_host_starting ? GPU_ERR_BUSY : GPU_ERR_NO_TRANSLATOR;
+    }
     mesa_host_starting = 1;
+    spin_unlock_irqrestore(&mesa_host_proc_lock, f);
     struct task *t = task_create_ex("mesa-host", mesa_host_task, NULL, 2, -1, 64 * 1024);
     if (!t) {
         mesa_host_starting = 0;
@@ -1042,6 +1066,15 @@ static void mesa_host_kill(void) {
     if (!p) return;
     proc_kill(p, PROC_EXIT_SIGNAL | 9);
     proc_put(p);
+}
+
+void mesa_retire_pinned_host(void) {
+    if (!host_pinned) return;
+    /* A failed resource-creating batch may have run before timing out.
+     * Its process owns any handles we did not receive. No other GPU client
+     * is admitted while the presentation owner retires this host. */
+    mesa_host_kill();
+    for (unsigned i = 0; i < 500 && mesa_host_pid; ++i) scheduler_sleep_ms(2);
 }
 
 int mesa_start(void) {
@@ -1149,6 +1182,10 @@ int mesa_frame_drain(int dev_idx, uint8_t *buf, uint32_t cap, uint32_t *out_len)
     for (int i = 0; i < MESA_MAX_FRAMES; i++) {
         struct mesa_frame *f = &mesa_frames[i];
         if (!f->used || !f->ready || f->sent) continue;
+        if (f->slot_seq == MESA_DIRECT_SEQ && f->direct_epoch != mesa_epoch_get()) {
+            mesa_frame_free(f);
+            continue;
+        }
         if (f->slot_seq == 0xFFFFFFFEu) {
             pick = f;
             break;
@@ -1455,6 +1492,7 @@ void mesa_dc_fix(struct mesa_dc *d, uint32_t where, uint32_t target) {
 int mesa_dc_run(struct mesa_dc *d, uint64_t *rets, int max_rets, void *outs, uint32_t outs_cap,
                 uint32_t timeout_ms) {
     if (!d || d->b.overflow || !d->b.calls_n) return GPU_ERR_PARAM;
+    uint32_t epoch = mesa_epoch_get();
     if (!mesa_ready()) return GPU_ERR_NO_TRANSLATOR;
     while (__atomic_exchange_n(&mesa_dcr.busy, 1, __ATOMIC_ACQ_REL)) scheduler_sleep_ms(1);
     struct mesa_frame *f = NULL;
@@ -1477,6 +1515,7 @@ int mesa_dc_run(struct mesa_dc *d, uint64_t *rets, int max_rets, void *outs, uin
         __atomic_store_n(&mesa_dcr.busy, 0, __ATOMIC_RELEASE);
         return GPU_ERR_OVERFLOW;
     }
+    f->direct_epoch = epoch;
     mesa_frame_publish(f);
     int w = scheduler_wait((void *)&mesa_dcr.done, &mesa_dcr.done, timeout_ms);
     int r = GPU_OK;

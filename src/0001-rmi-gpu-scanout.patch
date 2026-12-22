@@ -1,0 +1,1111 @@
+diff --git a/Makefile b/Makefile
+index fd36ec3..3f1064e 100755
+--- a/Makefile
++++ b/Makefile
+@@ -194,6 +194,7 @@ vbios-list:
+ 
+ RMI_LIBC = userspace/rmi/libc/librmi.a
+ RMI_HELLO = examples/rmi/rootfs/hello
++RMI_SCANOUT = examples/rmi/rootfs/scanout_triangle
+ RMI_SERVANT = examples/rmi/rootfs/rmi-script-servant
+ 
+ $(RMI_LIBC): FORCE
+@@ -203,6 +204,10 @@ $(RMI_HELLO): userspace/rmi/examples/hello.c $(RMI_LIBC)
+ 	@$(MAKE) -C userspace/rmi/examples hello
+ 	@cp userspace/rmi/examples/hello $@
+ 
++$(RMI_SCANOUT): userspace/rmi/examples/scanout_triangle.c $(RMI_LIBC)
++	@$(MAKE) -C userspace/rmi/examples scanout_triangle
++	@cp userspace/rmi/examples/scanout_triangle $@
++
+ # The ring-3 script runtime: Lua and MicroPython live here, not in the
+ # kernel.  The kernel starts it for every lua/python command and for every
+ # script space; without it in the built-in filesystem scripts cannot run.
+@@ -212,7 +217,7 @@ $(RMI_SERVANT): $(SCRIPT_RUNTIME)
+ $(SCRIPT_RUNTIME): FORCE
+ 	@$(MAKE) -C $(SCRIPT_DIR)
+ 
+-$(INITFS_DEFAULT): userspace/sysroot/mkinitfs.py userspace/sysroot/vbios.py userspace/sysroot/firmware.list userspace/mesa/mesa_host.c $(VBIOS_FILES) $(RMI_HELLO) $(RMI_SERVANT)
++$(INITFS_DEFAULT): userspace/sysroot/mkinitfs.py userspace/sysroot/vbios.py userspace/sysroot/firmware.list userspace/mesa/mesa_host.c $(VBIOS_FILES) $(RMI_HELLO) $(RMI_SERVANT) $(RMI_SCANOUT)
+ 	@mkdir -p $(dir $@)
+ 	@echo "[FS]  Built-in filesystem ($(INITFS_PROFILE), firmware: $(or $(INITFS_FW_TAG),none)) from Ubuntu packages -> $@"
+ 	@echo "[FS]  Firmware groups are packed into one compressed /lib/firmware.zip in the image, read on the fly"
+diff --git a/linux/kpi/src/gpu_bridge.c b/linux/kpi/src/gpu_bridge.c
+index c7cb5c0..5eab2a2 100755
+--- a/linux/kpi/src/gpu_bridge.c
++++ b/linux/kpi/src/gpu_bridge.c
+@@ -270,6 +270,26 @@ long lkpi_gpu_gem_vmap(void *handle, unsigned int gem_handle, void **map_token,
+         return 0;
+ }
+ 
++/* A scanout lease owns its own O_NONBLOCK primary file. No other reader
++ * consumes its events. A successful ioctl is NOT flip completion. */
++int lkpi_gpu_flip_poll(void *handle, unsigned int crtc_id, unsigned long long cookie)
++{
++        struct file *f = handle;
++        struct drm_event_vblank ev = {};
++        struct task_struct *t = current;
++        long n;
++        if (!f || !(f->f_flags & O_NONBLOCK) || !f->f_op || !f->f_op->read)
++                return -EOPNOTSUPP;
++        t->uaccess_kds++;
++        n = f->f_op->read(f, (char __user *)&ev, sizeof(ev), &f->f_pos);
++        t->uaccess_kds--;
++        if (n == -EAGAIN) return 0;
++        if (n != sizeof(ev) || ev.base.length != sizeof(ev) ||
++            ev.base.type != DRM_EVENT_FLIP_COMPLETE || ev.user_data != cookie ||
++            ev.crtc_id != crtc_id) return -EIO;
++        return 1;
++}
++
+ long lkpi_gpu_gem_share(void *dst_handle, void *src_file, unsigned int src_gem, unsigned int *dst_gem)
+ {
+         struct file *dst = dst_handle, *src = src_file;
+diff --git a/linux/linux.mk b/linux/linux.mk
+index ec32979..046c19b 100755
+--- a/linux/linux.mk
++++ b/linux/linux.mk
+@@ -28,7 +28,7 @@ LINUX_EXPORTS = lkpi_init lkpi_status lkpi_gpu_reinit lkpi_gpu_restart lkpi_chrd
+ 	lkpi_zstd_workspace_size lkpi_zstd_decompress \
+ 	lkpi_gpu_enumerate lkpi_gpu_driver_list lkpi_gpu_bind_one lkpi_gpu_unbind_one \
+ 	lkpi_gpu_open_dev lkpi_gpu_close_dev lkpi_gpu_ioctl lkpi_gpu_drm_version lkpi_console_hold_connector lkpi_console_restore \
+-	lkpi_gpu_gem_vmap lkpi_gpu_gem_vunmap lkpi_gpu_gem_share lkpi_gpu_take_master \
++	lkpi_gpu_gem_vmap lkpi_gpu_gem_vunmap lkpi_gpu_gem_share lkpi_gpu_flip_poll lkpi_gpu_take_master \
+ 	lkpi_backlight_count lkpi_backlight_get lkpi_backlight_set lkpi_monitor_brightness
+ 
+ LINUX_CFLAGS = -std=gnu11 -O2 -m64 -funsigned-char -fno-strict-aliasing -fno-common -fno-delete-null-pointer-checks \
+@@ -68,7 +68,7 @@ $(LINUX_BUILD)/%.o: $(LINUX_DIR)/%.c
+ 		-DKBUILD_MODNAME='"$(or $(LINUX_MODNAME),$(basename $(notdir $<)))"' \
+ 		-DKBUILD_BASENAME='"$(basename $(notdir $<))"' -c $< -o $@
+ 
+-$(LINUX_OBJ): $(LINUX_OBJECTS)
++$(LINUX_OBJ): $(LINUX_OBJECTS) $(LINUX_DIR)/linux.mk
+ 	@echo "[LD]  Linux driver environment"
+ 	@$(LD) -r -m elf_x86_64 -o $@.tmp $(LINUX_OBJECTS)
+ 	@$(OBJCOPY) $(addprefix --keep-global-symbol=, $(LINUX_EXPORTS)) $@.tmp $@
+diff --git a/src/components/RMI/rmi_servant.c b/src/components/RMI/rmi_servant.c
+index 329fd39..4b8139e 100755
+--- a/src/components/RMI/rmi_servant.c
++++ b/src/components/RMI/rmi_servant.c
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 korbolajnennikolaj
+ 
++#include "drivers/GPU/gpu_core.h"
+ #include "rmi_internal.h"
+ #include "components/Memory/heap.h"
+ #include "components/logger.h"
+@@ -299,6 +300,7 @@ void rmi_servant_detach(struct rmi_servant *srv) {
+ 
+ void rmi_proc_exit_hook(struct process *p) {
+     if (!p) return;
++    gpu_scanout_drop(p->pid);
+     rmi_stream_drop_process(p);
+     rmi_space_process_on_exit(p);
+     int puts = 0;
+diff --git a/src/components/RMI/spaces/rmi_space_gpu.c b/src/components/RMI/spaces/rmi_space_gpu.c
+index c728961..4dd32e2 100755
+--- a/src/components/RMI/spaces/rmi_space_gpu.c
++++ b/src/components/RMI/spaces/rmi_space_gpu.c
+@@ -910,7 +910,62 @@ static int gfn_api_info(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret
+     return ret_str(ret, cap, line);
+ }
+ 
++/* Typed native entry points. Unlike legacy GL calls, never coerce a float or
++ * truncate a 64-bit value to an index; never accept a pointer or a GEM ID. */
++static int scanout_err(int r) {
++    switch (r) {
++    case GPU_OK: return RMI_OK;
++    case GPU_ERR_BUSY: return RMI_ERR_BUSY;
++    case GPU_ERR_NOMEM: return RMI_ERR_NOMEM;
++    case GPU_ERR_STATE: return RMI_ERR_NOENT;
++    case GPU_ERR_PARAM: return RMI_ERR_INVAL;
++    case GPU_ERR_UNSUPPORTED: return RMI_ERR_NOIMPL;
++    default: return RMI_ERR_IO;
++    }
++}
++static int scanout_open(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, int cap) {
++    (void)ctx;
++    struct process *p = rmi_caller();
++    if (!p || p->exiting) return RMI_ERR_ACCESS;
++    if (n != 4 || !a) return RMI_ERR_INVAL;
++    if (cap < 4) return RMI_ERR_TOOBIG;
++    for (int i = 0; i < 4; ++i) if (a[i].type != RMI_INT) return RMI_ERR_INVAL;
++    if (a[0].u.i != 1 || a[3].u.i != 1 || a[1].u.i < 0 || a[1].u.i >= GPU_DEVICE_MAX ||
++        a[2].u.i < 0 || a[2].u.i >= GPU_MON_MAX) return RMI_ERR_INVAL;
++    int64_t h; int mode, w, height;
++    int r = gpu_scanout_open(p->pid, (int)a[1].u.i, (int)a[2].u.i, &h, &mode, &w, &height);
++    if (r) return scanout_err(r);
++    if (p->exiting || p->done) { gpu_scanout_close(p->pid, h); return RMI_ERR_NOENT; }
++    int64_t fields[4] = {h, mode, w, height};
++    for (int i = 0; i < 4; ++i) ret_int(&ret[i], 1, fields[i]);
++    return 4;
++}
++static int scanout_frame(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, int cap) {
++    (void)ctx;
++    int pid = current_pid();
++    if (pid <= 0) return RMI_ERR_ACCESS;
++    if (n != 3 || !a || a[0].type != RMI_INT || a[1].type != RMI_INT || a[2].type != RMI_BYTES ||
++        a[0].u.i <= 0 || a[1].u.i < 0 || a[1].u.i > 0xffffff) return RMI_ERR_INVAL;
++    if (cap < 1) return RMI_ERR_TOOBIG;
++    int r = gpu_scanout_frame(pid, a[0].u.i, (uint32_t)a[1].u.i, a[2].u.b.data, a[2].u.b.len);
++    return r ? scanout_err(r) : ret_int(ret, cap, 0);
++}
++static int scanout_close(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, int cap) {
++    (void)ctx;
++    int pid = current_pid();
++    if (pid <= 0) return RMI_ERR_ACCESS;
++    if (n != 1 || !a || a[0].type != RMI_INT || a[0].u.i <= 0) return RMI_ERR_INVAL;
++    if (cap < 1) return RMI_ERR_TOOBIG;
++    int r = gpu_scanout_close(pid, a[0].u.i);
++    return r ? scanout_err(r) : ret_int(ret, cap, 0);
++}
++
+ static const struct rmi_sym_def gpu_syms[] = {
++    RMI_FUNC_DEF("scanout_open", RMI_ACCESS_PUBLIC_RW, scanout_open, NULL,
++                 "(version:int,dev:int,monitor:int,fullscreen:int)->(handle:int,path:int,width:int,height:int)"),
++    RMI_FUNC_DEF("scanout_frame", RMI_ACCESS_PUBLIC_RW, scanout_frame, NULL,
++                 "(handle:int,rgb:int,triangles:bytes)->int"),
++    RMI_FUNC_DEF("scanout_close", RMI_ACCESS_PUBLIC_RW, scanout_close, NULL, "(handle:int)->int"),
+     RMI_VAR_GETTER("device_count", RMI_INT, RMI_ACCESS_PUBLIC_READ, gget_device_count, NULL),
+     RMI_VAR_GETTER("monitor_count", RMI_INT, RMI_ACCESS_PUBLIC_READ, gget_monitor_count, NULL),
+     RMI_VAR_GETTER("stack_started", RMI_INT, RMI_ACCESS_PUBLIC_READ, gget_stack_started, NULL),
+diff --git a/src/drivers/GPU/gpu_core.c b/src/drivers/GPU/gpu_core.c
+index f0ef69c..8819450 100755
+--- a/src/drivers/GPU/gpu_core.c
++++ b/src/drivers/GPU/gpu_core.c
+@@ -149,7 +149,7 @@ struct gpu_client {
+     uint8_t batch[GPU_BATCH_BYTES];
+ };
+ 
+-static struct gpu_client gpu_clients[GPU_MAX_CLIENTS];
++static struct gpu_client gpu_clients[GPU_MAX_CLIENTS + 1]; /* last slot is never a public client ID */
+ static spinlock_t gpu_client_lock = SPINLOCK_INIT;
+ 
+ 
+@@ -223,6 +223,7 @@ static int gpu_probe_run(int mode, const char *pci_name, int timeout_ms) {
+             return GPU_ERR_BUSY;
+         }
+     }
++    gpu_scanout_drop(0); /* retire lease before bind/reinit can replace the device */
+     memset((void *)&gpu_probe, 0, sizeof(gpu_probe));
+     gpu_probe.mode = mode;
+     gpu_probe.epoch = __atomic_load_n(&gpu_probe_epoch, __ATOMIC_ACQUIRE);
+@@ -1499,13 +1500,124 @@ int gpu_present_frame(gpu_present *p, const uint32_t *rgba, uint32_t w, uint32_t
+     return GPU_OK;
+ }
+ 
++/* Private DRM file, same hardware head throughout; no positional device
++ * lookup on release, no dumb-buffer allocation, no CPU mapping of a frame. */
++static long zc_ioctl(gpu_present *p, uint32_t cmd, void *arg, uint32_t size) {
++    return p->lease_card ? lkpi_gpu_ioctl(p->lease_card, cmd, arg) : kms_ioctl(p->dev_idx, cmd, arg, size);
++}
++
++static bool lease_route(gpu_present *p) {
++    uint32_t conns[32];
++    gpu_drm_card_res_uapi res = {.connector_id_ptr = (uintptr_t)conns, .count_connectors = 32};
++    if (lkpi_gpu_ioctl(p->lease_card, GPU_DRM_IOWR(0xa0, gpu_drm_card_res_uapi), &res) ||
++        res.count_connectors > 32) return false;
++    bool found = false;
++    for (uint32_t i = 0; i < res.count_connectors; ++i) {
++        gpu_drm_modeinfo_uapi dummy;
++        gpu_drm_get_connector_uapi c = {.connector_id = conns[i], .count_modes = 1, .modes_ptr = (uintptr_t)&dummy};
++        if (lkpi_gpu_ioctl(p->lease_card, GPU_DRM_IOC_GETCONNECTOR, &c)) return false;
++        if (!c.encoder_id) continue;
++        gpu_drm_get_encoder_uapi e = {.encoder_id = c.encoder_id};
++        if (lkpi_gpu_ioctl(p->lease_card, GPU_DRM_IOC_GETENCODER, &e)) return false;
++        if (e.crtc_id != p->crtc_id) continue;
++        if (c.connector_id != p->connector_id || c.connection != GPU_DRM_CONN_CONNECTED) return false;
++        found = true; /* reject a cloned/shared CRTC, even if not in LuOS's monitor table */
++    }
++    return found;
++}
++
++int gpu_present_lease_alive(gpu_present *p) {
++    if (!p->lease_card || !lease_route(p)) return 0;
++    gpu_drm_crtc_uapi c = {.crtc_id = p->crtc_id};
++    if (lkpi_gpu_ioctl(p->lease_card, GPU_DRM_IOC_GETCRTC, &c) || !c.mode_valid || c.x || c.y ||
++        c.mode.hdisplay != p->fb_w || c.mode.vdisplay != p->fb_h) return 0;
++    return c.fb_id == p->lease_front || (p->lease_pending && c.fb_id == p->lease_pending);
++}
++
++int gpu_present_lease_open(gpu_present *p, int dev, int mon) {
++    memset(p, 0, sizeof(*p));
++    if (__atomic_load_n(&gpu_probe_live, __ATOMIC_ACQUIRE)) return GPU_ERR_BUSY;
++    const gpu_monitor *m = gpu_monitor_get(mon);
++    struct gpu_device *d = gpu_get_device(dev);
++    if (!d || !m || m->dev_idx != dev || !m->enabled || !m->connected || m->cloned ||
++        !m->fb_id || !m->crtc_id || m->mode_current < 0 || m->mode_current >= m->mode_count)
++        return GPU_ERR_UNSUPPORTED;
++    p->dev_idx = dev;
++    p->crtc_id = m->crtc_id;
++    p->connector_id = m->connector_id;
++    p->lease_front = p->lease_orig = m->fb_id;
++    p->fb_w = m->modes[m->mode_current].hdisplay;
++    p->fb_h = m->modes[m->mode_current].vdisplay;
++    if (!p->fb_w || !p->fb_h || p->fb_w > 4096 || p->fb_h > 2160) return GPU_ERR_UNSUPPORTED;
++    if (lkpi_gpu_open_dev(d->primary_devt, 2 | 04000 /* RDWR | NONBLOCK */, &p->lease_card))
++        return GPU_ERR_DRM;
++    /* Unlike the shell demo never evict a master, change a mode, or release a console hold. */
++    if (lkpi_gpu_ioctl(p->lease_card, GPU_DRM_IO(0x1e), NULL) || !gpu_present_lease_alive(p)) {
++        lkpi_gpu_close_dev(p->lease_card);
++        p->lease_card = NULL;
++        return GPU_ERR_BUSY;
++    }
++    p->kms = true;
++    return GPU_OK;
++}
++
++static int lease_wait(gpu_present *p) {
++    for (unsigned poll = 0; poll < 1000; ++poll) {
++        int r = lkpi_gpu_flip_poll(p->lease_card, p->crtc_id, p->lease_cookie);
++        if (r < 0) return GPU_ERR_DRM;
++        if (r > 0) {
++            p->lease_front = p->lease_pending;
++            p->lease_pending = 0;
++            return GPU_OK;
++        }
++        scheduler_sleep_ms(1);
++    }
++    return GPU_ERR_TIMEOUT;
++}
++static int lease_flip(gpu_present *p, uint32_t fb) {
++    if (p->lease_pending || !gpu_present_lease_alive(p)) return GPU_ERR_STATE;
++    gpu_drm_page_flip_uapi flip = {.crtc_id = p->crtc_id, .fb_id = fb,
++        .flags = GPU_DRM_PAGE_FLIP_EVENT, .user_data = ++p->lease_cookie};
++    if (lkpi_gpu_ioctl(p->lease_card, GPU_DRM_IOC_PAGE_FLIP, &flip)) return GPU_ERR_DRM;
++    p->lease_pending = fb;
++    return lease_wait(p);
++}
++
++int gpu_present_lease_close(gpu_present *p) {
++    if (!p->lease_card) return GPU_OK;
++    int r = p->lease_pending ? lease_wait(p) : GPU_OK;
++    if (!r && p->lease_orig != p->lease_front) r = lease_flip(p, p->lease_orig);
++    if (r && gpu_present_lease_alive(p)) {
++        /* Event lost or page-flip unsupported when restoring. Restore ONLY
++         * the original LuOS FB and unchanged route; never SETCRTC a frame. */
++        gpu_drm_crtc_uapi c = {.crtc_id = p->crtc_id};
++        if (!lkpi_gpu_ioctl(p->lease_card, GPU_DRM_IOC_GETCRTC, &c) && c.mode_valid &&
++            (c.fb_id == p->lease_front || (p->lease_pending && c.fb_id == p->lease_pending))) {
++            c.fb_id = p->lease_orig;
++            c.count_connectors = 1;
++            c.set_connectors_ptr = (uintptr_t)&p->connector_id;
++            if (!lkpi_gpu_ioctl(p->lease_card, GPU_DRM_IOC_SETCRTC, &c)) r = GPU_OK;
++        }
++    }
++    /* CLOSEFB rather than RMFB: a late/pending KMS commit or an active plane
++     * keeps its own reference until retirement. Never recycle uncertain BOs. */
++    struct closefb { uint32_t fb, pad; };
++    for (int i = 0; i < p->zc_count; ++i) {
++        struct closefb close = {.fb = p->zc_fb[i]};
++        if (lkpi_gpu_ioctl(p->lease_card, GPU_DRM_IOWR(0xd0, struct closefb), &close)) r = GPU_ERR_DRM;
++    }
++    lkpi_gpu_close_dev(p->lease_card); /* also drops all per-file GEM handles/master */
++    memset(p, 0, sizeof(*p));
++    return r;
++}
++
+ int gpu_present_zc_add(gpu_present *p, void *host_file, uint32_t host_gem, uint32_t pitch) {
+     if (!p->kms || p->zc_count >= GPU_ZC_MAX || !host_file || !pitch) return GPU_ERR_PARAM;
+-    void *card = gpu_card_get(p->dev_idx);
++    void *card = p->lease_card ? p->lease_card : gpu_card_get(p->dev_idx);
+     if (!card) return GPU_ERR_NODEV;
+     unsigned int gem = 0;
+     long r = lkpi_gpu_gem_share(card, host_file, host_gem, &gem);
+-    gpu_card_put(card);
++    if (!p->lease_card) gpu_card_put(card);
+     if (r) {
+         LOG_WARNING("present: cannot take the renderer's buffer %u (%ld)", host_gem, r);
+         return GPU_ERR_DRM;
+@@ -1518,10 +1630,10 @@ int gpu_present_zc_add(gpu_present *p, void *host_file, uint32_t host_gem, uint3
+     fb.bpp = 32;
+     fb.depth = 24;
+     fb.handle = gem;
+-    r = kms_ioctl(p->dev_idx, GPU_DRM_IOC_ADDFB, &fb, sizeof(fb));
++    r = zc_ioctl(p, GPU_DRM_IOC_ADDFB, &fb, sizeof(fb));
+     if (r) {
+         gpu_drm_gem_close_uapi gc = { .handle = gem, .pad = 0 };
+-        kms_ioctl(p->dev_idx, GPU_DRM_IOW(0x09, gpu_drm_gem_close_uapi), &gc, sizeof(gc));
++        zc_ioctl(p, GPU_DRM_IOW(0x09, gpu_drm_gem_close_uapi), &gc, sizeof(gc));
+         LOG_WARNING("present: ADDFB %ux%u pitch %u of the renderer's buffer failed (%ld)", p->fb_w, p->fb_h,
+                     pitch, r);
+         return GPU_ERR_DRM;
+@@ -1533,6 +1645,7 @@ int gpu_present_zc_add(gpu_present *p, void *host_file, uint32_t host_gem, uint3
+ 
+ int gpu_present_zc_show(gpu_present *p, int slot) {
+     if (!p->kms || slot < 0 || slot >= p->zc_count) return GPU_ERR_PARAM;
++    if (p->lease_card) return lease_flip(p, p->zc_fb[slot]);
+     if (p->can_flip) {
+         gpu_drm_page_flip_uapi flip;
+         memset(&flip, 0, sizeof(flip));
+@@ -1577,7 +1690,7 @@ static void kms_zc_release(gpu_present *p) {
+ }
+ 
+ void gpu_present_zc_reset(gpu_present *p) {
+-    if (!p->kms || !p->zc_count) return;
++    if (!p->kms || !p->zc_count || p->lease_card) return; /* private file closed as a unit */
+     uint32_t own = p->fb_id[p->cur];
+     if (own && p->crtc_id) {
+         gpu_drm_crtc_uapi cur;
+@@ -1798,7 +1911,7 @@ static int gpu_exec_drm_card(struct gpu_client *c, gpu_cmd_rec *rec, struct gpu_
+ 
+ 
+ static struct gpu_client *client_get(int client_id) {
+-    if (client_id < 0 || client_id >= GPU_MAX_CLIENTS) return NULL;
++    if (client_id < 0 || client_id > GPU_MAX_CLIENTS) return NULL;
+     struct gpu_client *c = &gpu_clients[client_id];
+     return c->used ? c : NULL;
+ }
+@@ -1841,21 +1954,26 @@ int gpu_slot_publish(int dev_idx, uint32_t seq, uint32_t status) {
+     return GPU_OK;
+ }
+ 
+-int gpu_client_open(int dev_idx, uint8_t api) {
++/* The current Mesa host has a single GL context. Reserve it across clients
++ * rather than letting an unrelated batch replace our bindings/objects. */
++static int exclusive_client = -1;
++static int client_open_impl(int dev_idx, uint8_t api, bool exclusive) {
+     struct gpu_device *d = core_dev(dev_idx);
+     if (!d) return GPU_ERR_NODEV;
+     if (api >= GPU_API_COUNT) return GPU_ERR_PARAM;
+ 
+     uint64_t flags = spin_lock_irqsave(&gpu_client_lock);
+     int id = -1;
+-    for (int i = 0; i < GPU_MAX_CLIENTS; i++) {
++    if (exclusive_client >= 0) goto busy;
++    for (int i = 0; exclusive && i < GPU_MAX_CLIENTS; i++)
++        if (gpu_clients[i].used) goto busy;
++    if (exclusive) id = GPU_MAX_CLIENTS;
++    else for (int i = 0; i < GPU_MAX_CLIENTS; i++) {
+         if (!gpu_clients[i].used) { id = i; break; }
+     }
+-    if (id < 0) {
+-        spin_unlock_irqrestore(&gpu_client_lock, flags);
+-        return GPU_ERR_BUSY;
+-    }
++    if (id < 0) goto busy;
+     memset(&gpu_clients[id], 0, sizeof(gpu_clients[id]));
++    if (exclusive) exclusive_client = id;
+     gpu_clients[id].used = 1;
+     gpu_clients[id].dev_idx = dev_idx;
+     gpu_clients[id].api = api;
+@@ -1868,12 +1986,23 @@ int gpu_client_open(int dev_idx, uint8_t api) {
+              api == GPU_API_VULKAN ? "Vulkan" : (api == GPU_API_NONE ? "DRM-direct" : "OpenGL"),
+              d->card[0] ? d->card : d->pci_name, d->driver);
+     return id;
++busy:
++    spin_unlock_irqrestore(&gpu_client_lock, flags);
++    return GPU_ERR_BUSY;
++}
++
++int gpu_client_open(int dev_idx, uint8_t api) {
++    return client_open_impl(dev_idx, api, false);
++}
++int gpu_client_open_exclusive(int dev_idx) {
++    return client_open_impl(dev_idx, GPU_API_OPENGL, true);
+ }
+ 
+ int gpu_client_close(int client_id) {
+     struct gpu_client *c = client_get(client_id);
+     if (!c) return GPU_ERR_PARAM;
+     uint64_t flags = spin_lock_irqsave(&gpu_client_lock);
++    if (exclusive_client == client_id) exclusive_client = -1;
+     memset(c, 0, sizeof(*c));
+     spin_unlock_irqrestore(&gpu_client_lock, flags);
+     return GPU_OK;
+diff --git a/src/drivers/GPU/gpu_core.h b/src/drivers/GPU/gpu_core.h
+index c5f360e..1256813 100755
+--- a/src/drivers/GPU/gpu_core.h
++++ b/src/drivers/GPU/gpu_core.h
+@@ -598,11 +598,24 @@ typedef struct gpu_present {
+     uint32_t cur;
+     int64_t period_ms;
+     uint8_t *snapshot;
++    /* Non-NULL only for an explicitly acquired native scanout lease. */
++    void *lease_card;
++    uint32_t lease_orig, lease_front, lease_pending;
++    uint64_t lease_cookie;
+     int zc_count;
+     uint32_t zc_fb[GPU_ZC_MAX];
+     uint32_t zc_gem[GPU_ZC_MAX];
+ } gpu_present;
+ 
++int gpu_client_open_exclusive(int dev_idx);
++/* v1: interleaved little-endian normalized i16 x/y + RGBA8; 3 vertices/triangle. */
++int gpu_scanout_open(int owner, int dev, int mon, int64_t *handle, int *mode, int *w, int *h);
++int gpu_scanout_frame(int owner, int64_t handle, uint32_t clear_rgb, const void *verts, uint32_t bytes);
++int gpu_scanout_close(int owner, int64_t handle);
++void gpu_scanout_drop(int owner);
++int gpu_present_lease_open(gpu_present *p, int dev, int mon);
++int gpu_present_lease_alive(gpu_present *p);
++int gpu_present_lease_close(gpu_present *p);
+ int gpu_present_open(gpu_present *p, const gpu_cube_opts *opts, uint32_t want_w, uint32_t want_h);
+ int gpu_present_frame(gpu_present *p, const uint32_t *rgba, uint32_t w, uint32_t h);
+ void gpu_present_close(gpu_present *p);
+diff --git a/src/drivers/GPU/gpu_demo_gl.c b/src/drivers/GPU/gpu_demo_gl.c
+index fec2026..c10fcc7 100755
+--- a/src/drivers/GPU/gpu_demo_gl.c
++++ b/src/drivers/GPU/gpu_demo_gl.c
+@@ -33,6 +33,7 @@
+ 
+ struct gls {
+     int cl;
++    uint32_t epoch; /* nonzero for epoch-pinned native lease */
+     char err[128];
+     uint64_t r64;
+     uint16_t rlen;
+@@ -62,6 +63,10 @@ static void gls_fail(struct gls *g, const char *what) {
+ }
+ 
+ static int gls_flush(struct gls *g, uint32_t timeout_ms) {
++    if (g->epoch) {
++        if (!mesa_ready() || mesa_epoch_get() != g->epoch) return GLS_ERR;
++        if (timeout_ms > 3000) timeout_ms = 3000;
++    }
+     int r = gpu_flush(g->cl, timeout_ms);
+     if (r != GPU_OK) {
+         if (!g->err[0]) snprintf(g->err, sizeof(g->err), "gpu_flush: %d", r);
+@@ -348,9 +353,9 @@ static void gls_zc_free(struct gls *g, struct gls_zc *z) {
+                 calls++;
+             if (z->bo[i] && mesa_dc_call(d, "gbm_bo_destroy", 1, (uint64_t[]){z->bo[i]}, 0, 0) >= 0) calls++;
+         }
+-        if (calls) mesa_dc_run(d, NULL, 0, NULL, 0, GLS_ZC_TIMEOUT_MS);
++        if (calls && mesa_dc_run(d, NULL, 0, NULL, 0, GLS_ZC_TIMEOUT_MS)) gls_fail(g, "scanout release");
+         mesa_dc_free(d);
+-    }
++    } else gls_fail(g, "scanout release allocation");
+     memset(z, 0, sizeof(*z));
+ }
+ 
+@@ -448,7 +453,7 @@ static int gls_zc_setup(struct gls *g, gpu_present *pt, struct gls_zc *z) {
+     return GLS_OK;
+ 
+ fail:
+-    LOG_WARNING("present: scanout buffers unavailable on this renderer, using the CPU copy path");
++    LOG_WARNING("present: scanout buffers unavailable on this renderer");
+     g->err[0] = '\0';
+     gls_zc_free(g, z);
+     gpu_present_zc_reset(pt);
+@@ -470,6 +475,7 @@ static int gls_zc_show(struct gls *g, gpu_present *pt, struct gls_zc *z) {
+     }
+     if (gls_put(g, GPU_CMD_GL_FINISH, GLS_A0, NULL, 0)) return GLS_ERR;
+     if (gls_flush(g, GLS_FRAME_TIMEOUT_MS)) return GLS_ERR;
++    if (pt->lease_card && gls_check(g, "render/finish")) return GLS_ERR;
+     if (gpu_present_zc_show(pt, z->slot[z->cur])) {
+         gls_fail(g, "scanout flip");
+         return GLS_ERR;
+@@ -478,6 +484,177 @@ static int gls_zc_show(struct gls *g, gpu_present *pt, struct gls_zc *z) {
+     return GLS_OK;
+ }
+ 
++/* Deliberately small native API, not an unrestricted GL command decoder.
++ * BO, EGLImage, FB, VBO, shader and DRM file names never leave the kernel. */
++static struct {
++    struct gls g;
++    struct gls_zc z;
++    gpu_present pt;
++    uint64_t dpy, boot_ctx, private_ctx;
++    uint32_t vs, fs, prog, vbo;
++    int64_t h;
++    int pid;
++    bool reset_host;
++} lease;
++static int lease_gate;
++static int64_t lease_serial; /* never wrap or reuse */
++static void enter_lease(void) {
++    while (__atomic_exchange_n(&lease_gate, 1, __ATOMIC_ACQUIRE)) scheduler_sleep_ms(1);
++}
++static void leave_lease(void) { __atomic_store_n(&lease_gate, 0, __ATOMIC_RELEASE); }
++
++/* New, unshared context: prior clients' GL masks, arrays and object names
++ * must not affect a native frame. The Mesa host dispatches both calls on
++ * its single render thread, just as in the bootstrap sequence. */
++static bool lease_context(bool create) {
++    struct mesa_dc *d = mesa_dc_new();
++    if (!d) return false;
++    int a, b;
++    if (create) {
++        uint32_t end = 0x3038; /* EGL_NONE */
++        uint32_t off = mesa_dc_in(d, &end, sizeof(end));
++        a = mesa_dc_call(d, "eglCreateContext", 4, (uint64_t[]){lease.dpy,0,0,off}, 1u<<3, 0);
++        b = mesa_dc_call(d, "eglMakeCurrent", 4, (uint64_t[]){lease.dpy,0,0,0}, 0, 1u<<3);
++    } else {
++        a = mesa_dc_call(d, "eglMakeCurrent", 4, (uint64_t[]){lease.dpy,0,0,lease.boot_ctx}, 0, 0);
++        b = mesa_dc_call(d, "eglDestroyContext", 2, (uint64_t[]){lease.dpy,lease.private_ctx}, 0, 0);
++    }
++    uint64_t ret[2] = {0,0};
++    bool ok = a == 0 && b == 1 && !mesa_dc_run(d, ret, 2, NULL, 0, 3000) && ret[0] && ret[1];
++    if (ok && create) lease.private_ctx = ret[0];
++    mesa_dc_free(d);
++    return ok;
++}
++
++static int lease_destroy(void) {
++    struct gls *g = &lease.g;
++    int status = gpu_present_lease_close(&lease.pt);
++    if (g->cl >= 0) {
++        gpu_cmd_abort(g->cl); /* harmless if there is no unfinished CPU batch */
++        if (!lease.reset_host && g->epoch && mesa_ready() && g->epoch == mesa_epoch_get()) {
++            gls_zc_free(g, &lease.z);
++            gls_one(g, GPU_CMD_GL_USE_PROGRAM, GLS_A(0));
++            gls_delete(g, GPU_CMD_GL_DELETE_BUFFERS, &lease.vbo);
++            if (lease.prog) gls_one(g, GPU_CMD_GL_DELETE_PROGRAM, GLS_A(lease.prog));
++            if (lease.vs) gls_one(g, GPU_CMD_GL_DELETE_SHADER, GLS_A(lease.vs));
++            if (lease.fs) gls_one(g, GPU_CMD_GL_DELETE_SHADER, GLS_A(lease.fs));
++            if (lease.private_ctx && !lease_context(false)) lease.reset_host = true;
++            if (g->err[0]) lease.reset_host = true;
++        }
++        if (g->epoch && lease.reset_host) mesa_retire_pinned_host();
++        gpu_client_close(g->cl);
++    }
++    if (g->epoch) mesa_unpin_host();
++    lease.h = 0;
++    __atomic_store_n(&lease.pid, 0, __ATOMIC_RELEASE);
++    return status;
++}
++
++static void lease_watch(void *arg) {
++    int64_t h = (int64_t)(uintptr_t)arg;
++    for (;;) {
++        scheduler_sleep_ms(500);
++        enter_lease();
++        bool done = lease.h != h;
++        if (!done && (!mesa_ready() || lease.g.epoch != mesa_epoch_get() || !gpu_present_lease_alive(&lease.pt))) {
++            lease_destroy();
++            done = true;
++        }
++        leave_lease();
++        if (done) return;
++    }
++}
++
++void gpu_scanout_drop(int owner) {
++    /* owner==0: a stack reconfiguration, including one racing acquisition. */
++    if (owner && __atomic_load_n(&lease.pid, __ATOMIC_ACQUIRE) != owner) return;
++    enter_lease();
++    if (lease.h && (!owner || lease.pid == owner)) lease_destroy();
++    leave_lease();
++}
++
++int gpu_scanout_open(int owner, int dev, int mon, int64_t *handle, int *mode, int *w, int *h) {
++    static const char vs[] = "#version 120\nattribute vec2 pos; attribute vec4 col; varying vec4 c;"
++        "void main(){c=col;gl_Position=vec4(pos,0.,1.);}";
++    static const char fs[] = "#version 120\nvarying vec4 c; void main(){gl_FragColor=c;}";
++    struct mesa_card_ctx mc;
++    if (owner <= 0 || !handle || !mode || !w || !h) return GPU_ERR_PARAM;
++    enter_lease();
++    if (lease.h || lease_serial == INT64_MAX) { leave_lease(); return GPU_ERR_BUSY; }
++    memset(&lease.g, 0, sizeof(lease.g));
++    memset(&lease.z, 0, sizeof(lease.z));
++    lease.reset_host = false;
++    lease.private_ctx = 0;
++    lease.prog = lease.vbo = lease.vs = lease.fs = 0;
++    lease.g.cl = -1;
++    __atomic_store_n(&lease.pid, owner, __ATOMIC_RELEASE);
++    int rc = gpu_present_lease_open(&lease.pt, dev, mon);
++    if (rc) goto fail;
++    if ((rc = mesa_start()) || !mesa_pin_host(&lease.g.epoch)) { rc = GPU_ERR_UNSUPPORTED; goto fail; }
++    if (!mesa_card_context(&mc) || mc.dev_idx != dev) { rc = GPU_ERR_UNSUPPORTED; goto fail; }
++    lease.g.cl = gpu_client_open_exclusive(dev);
++    if (lease.g.cl < 0) { rc = lease.g.cl; goto fail; }
++    struct gls *g = &lease.g;
++    rc = GPU_ERR_UNSUPPORTED;
++    lease.dpy = mc.dpy; lease.boot_ctx = mc.ctx;
++    if (!lease_context(true) || gls_zc_setup(g, &lease.pt, &lease.z) ||
++        gls_shader(g, GL_VERTEX_SHADER, vs, &lease.vs) || gls_shader(g, GL_FRAGMENT_SHADER, fs, &lease.fs) ||
++        gls_program(g, lease.vs, lease.fs, "pos\0col", 2, &lease.prog) ||
++        gls_gen(g, GPU_CMD_GL_GEN_BUFFERS, &lease.vbo) ||
++        gls_one(g, GPU_CMD_GL_BIND_BUFFER, GLS_A(GL_ARRAY_BUFFER, lease.vbo)) ||
++        gls_one(g, GPU_CMD_GL_USE_PROGRAM, GLS_A(lease.prog)) ||
++        gls_one(g, GPU_CMD_GL_ENABLE_VERTEX_ATTRIB_ARRAY, GLS_A(0)) ||
++        gls_one(g, GPU_CMD_GL_ENABLE_VERTEX_ATTRIB_ARRAY, GLS_A(1)) ||
++        gls_one(g, GPU_CMD_GL_VERTEX_ATTRIB_POINTER, GLS_A(0, 2, GL_SHORT, 1, 8, 0)) ||
++        gls_one(g, GPU_CMD_GL_VERTEX_ATTRIB_POINTER, GLS_A(1, 4, GL_UNSIGNED_BYTE, 1, 8, 4)) ||
++        gls_check(g, "scanout pipeline")) goto fail;
++    lease.h = ++lease_serial;
++    if (!task_create_ex("scanout-watch", lease_watch, (void *)(uintptr_t)lease.h, PRIO_DEFAULT, -1, 64*1024)) {
++        rc = GPU_ERR_NOMEM; goto fail;
++    }
++    *handle = lease.h; *mode = lease.z.copy ? 2 : 1; *w = lease.z.w; *h = lease.z.h;
++    leave_lease();
++    return GPU_OK;
++fail:
++    lease.reset_host = true;
++    lease_destroy();
++    leave_lease();
++    return rc;
++}
++
++int gpu_scanout_frame(int owner, int64_t handle, uint32_t rgb, const void *v, uint32_t bytes) {
++    if (owner <= 0 || handle <= 0 || rgb > 0xffffff || bytes > 12288 || bytes % 24 || (!v && bytes))
++        return GPU_ERR_PARAM;
++    enter_lease();
++    int r = GPU_ERR_STATE;
++    if (owner != lease.pid || handle != lease.h) goto out;
++    struct gls *g = &lease.g;
++    r = GPU_ERR_DRM;
++    if (!gpu_present_lease_alive(&lease.pt) || !mesa_ready() || mesa_epoch_get() != g->epoch ||
++        gpu_cmd_begin(g->cl) || gls_zc_bind(g, &lease.z) ||
++        gls_put(g, GPU_CMD_GL_CLEAR_COLOR, GLS_A(f32b(((rgb>>16)&255)/255.f), f32b(((rgb>>8)&255)/255.f),
++                       f32b((rgb&255)/255.f), f32b(1.f)), NULL, 0) ||
++        gls_put(g, GPU_CMD_GL_CLEAR, GLS_A(GL_COLOR_BUFFER_BIT), NULL, 0)) goto broken;
++    if (bytes && (gls_put(g, GPU_CMD_GL_BUFFER_DATA, GLS_A(GL_ARRAY_BUFFER, bytes, 0, GL_STREAM_DRAW), v, bytes) ||
++                  gls_put(g, GPU_CMD_GL_DRAW_ARRAYS, GLS_A(GL_TRIANGLES, 0, bytes/8), NULL, 0))) goto broken;
++    if (gls_zc_show(g, &lease.pt, &lease.z)) goto broken;
++    r = GPU_OK;
++    goto out;
++broken:
++    lease.reset_host = true;
++    lease_destroy(); /* no further write or retry into a possibly-scanned buffer */
++out:
++    leave_lease();
++    return r;
++}
++
++int gpu_scanout_close(int owner, int64_t handle) {
++    enter_lease();
++    int r = owner > 0 && handle > 0 && owner == lease.pid && handle == lease.h ? lease_destroy() : GPU_ERR_STATE;
++    leave_lease();
++    return r;
++}
++
+ static bool gls_abort(void) {
+     struct keyboard_driver *kbd = get_self_driver(KEYBOARD_DRIVER, VIRTUAL_KEYBOARD);
+     if (!kbd) return false;
+diff --git a/src/drivers/GPU/mesa.h b/src/drivers/GPU/mesa.h
+index 1b1905e..f1abbdb 100755
+--- a/src/drivers/GPU/mesa.h
++++ b/src/drivers/GPU/mesa.h
+@@ -126,6 +126,9 @@ struct gpu_pix_xfer {
+ } __attribute__((packed));
+ 
+ int mesa_start(void);
++bool mesa_pin_host(uint32_t *epoch);
++void mesa_unpin_host(void);
++void mesa_retire_pinned_host(void);
+ bool mesa_host_pid_get(void);
+ void mesa_host_attached(void);
+ uint32_t mesa_epoch_get(void);
+diff --git a/src/drivers/GPU/mesa_translator.c b/src/drivers/GPU/mesa_translator.c
+index f760c4e..1b18fdd 100755
+--- a/src/drivers/GPU/mesa_translator.c
++++ b/src/drivers/GPU/mesa_translator.c
+@@ -48,6 +48,7 @@ struct mesa_frame {
+     bool used;
+     bool ready;
+     bool sent;
++    uint32_t direct_epoch;
+     uint32_t seq;
+     uint32_t slot_seq;
+     int dev_idx;
+@@ -88,6 +89,7 @@ static char mesa_env[MESA_HOST_ENV_MAX];
+ static struct mesa_host_info mesa_info_v;
+ static uint32_t mesa_frame_seq;
+ static volatile int mesa_host_card;
++static int host_pinned;
+ static uint64_t mesa_boot_rets[MESA_MAX_CALLS];
+ static volatile uint32_t mesa_boot_nrets;
+ 
+@@ -981,10 +983,32 @@ static void mesa_host_task(void *arg) {
+     }
+ }
+ 
++/* While retained GBM/EGL handles exist, don't launch a replacement host
++ * into which those numeric values could accidentally be replayed. */
++bool mesa_pin_host(uint32_t *epoch) {
++    uint64_t f = spin_lock_irqsave(&mesa_host_proc_lock);
++    bool ok = !host_pinned && mesa_host_proc && !mesa_host_starting && mesa_ready();
++    if (ok) { host_pinned = 1; *epoch = mesa_epoch_get(); }
++    spin_unlock_irqrestore(&mesa_host_proc_lock, f);
++    return ok;
++}
++void mesa_unpin_host(void) {
++    uint64_t f = spin_lock_irqsave(&mesa_host_proc_lock);
++    host_pinned = 0;
++    spin_unlock_irqrestore(&mesa_host_proc_lock, f);
++}
+ int mesa_start_async(void) {
+-    if (mesa_host_pid || mesa_failed_v || mesa_host_starting)
++    uint64_t f = spin_lock_irqsave(&mesa_host_proc_lock);
++    if (host_pinned) {
++        spin_unlock_irqrestore(&mesa_host_proc_lock, f);
++        return GPU_ERR_BUSY;
++    }
++    if (mesa_host_pid || mesa_failed_v || mesa_host_starting) {
++        spin_unlock_irqrestore(&mesa_host_proc_lock, f);
+         return mesa_host_pid || mesa_host_starting ? GPU_ERR_BUSY : GPU_ERR_NO_TRANSLATOR;
++    }
+     mesa_host_starting = 1;
++    spin_unlock_irqrestore(&mesa_host_proc_lock, f);
+     struct task *t = task_create_ex("mesa-host", mesa_host_task, NULL, 2, -1, 64 * 1024);
+     if (!t) {
+         mesa_host_starting = 0;
+@@ -1044,6 +1068,15 @@ static void mesa_host_kill(void) {
+     proc_put(p);
+ }
+ 
++void mesa_retire_pinned_host(void) {
++    if (!host_pinned) return;
++    /* A failed resource-creating batch may have run before timing out.
++     * Its process owns any handles we did not receive. No other GPU client
++     * is admitted while the presentation owner retires this host. */
++    mesa_host_kill();
++    for (unsigned i = 0; i < 500 && mesa_host_pid; ++i) scheduler_sleep_ms(2);
++}
++
+ int mesa_start(void) {
+     if (mesa_host_pid) {
+         if (mesa_host_gen == mesa_prime_gen) return GPU_OK;
+@@ -1149,6 +1182,10 @@ int mesa_frame_drain(int dev_idx, uint8_t *buf, uint32_t cap, uint32_t *out_len)
+     for (int i = 0; i < MESA_MAX_FRAMES; i++) {
+         struct mesa_frame *f = &mesa_frames[i];
+         if (!f->used || !f->ready || f->sent) continue;
++        if (f->slot_seq == MESA_DIRECT_SEQ && f->direct_epoch != mesa_epoch_get()) {
++            mesa_frame_free(f);
++            continue;
++        }
+         if (f->slot_seq == 0xFFFFFFFEu) {
+             pick = f;
+             break;
+@@ -1455,6 +1492,7 @@ void mesa_dc_fix(struct mesa_dc *d, uint32_t where, uint32_t target) {
+ int mesa_dc_run(struct mesa_dc *d, uint64_t *rets, int max_rets, void *outs, uint32_t outs_cap,
+                 uint32_t timeout_ms) {
+     if (!d || d->b.overflow || !d->b.calls_n) return GPU_ERR_PARAM;
++    uint32_t epoch = mesa_epoch_get();
+     if (!mesa_ready()) return GPU_ERR_NO_TRANSLATOR;
+     while (__atomic_exchange_n(&mesa_dcr.busy, 1, __ATOMIC_ACQ_REL)) scheduler_sleep_ms(1);
+     struct mesa_frame *f = NULL;
+@@ -1477,6 +1515,7 @@ int mesa_dc_run(struct mesa_dc *d, uint64_t *rets, int max_rets, void *outs, uin
+         __atomic_store_n(&mesa_dcr.busy, 0, __ATOMIC_RELEASE);
+         return GPU_ERR_OVERFLOW;
+     }
++    f->direct_epoch = epoch;
+     mesa_frame_publish(f);
+     int w = scheduler_wait((void *)&mesa_dcr.done, &mesa_dcr.done, timeout_ms);
+     int r = GPU_OK;
+diff --git a/src/kernel/lkpi/lkpi.h b/src/kernel/lkpi/lkpi.h
+index 561d78d..0223a07 100755
+--- a/src/kernel/lkpi/lkpi.h
++++ b/src/kernel/lkpi/lkpi.h
+@@ -62,6 +62,7 @@ long lkpi_gpu_gem_vmap(void *handle, unsigned int gem_handle, void **map_token,
+ long lkpi_gpu_gem_vunmap(void *map_token);
+ void lkpi_file_put(void *lx);
+ void lkpi_file_get(void *lx);
++int lkpi_gpu_flip_poll(void *handle, unsigned int crtc_id, unsigned long long cookie);
+ long lkpi_gpu_gem_share(void *dst_handle, void *src_file, unsigned int src_gem, unsigned int *dst_gem);
+ long lkpi_gpu_take_master(void *handle);
+ 
+diff --git a/tests/host/scanout.sh b/tests/host/scanout.sh
+new file mode 100644
+index 0000000..d33980e
+--- /dev/null
++++ b/tests/host/scanout.sh
+@@ -0,0 +1,10 @@
++#!/bin/sh
++set -eu
++cd "$(dirname "$0")/../.."
++d=$(mktemp -d)
++trap 'rm -rf "$d"' EXIT
++for t in scanout_wire scanout_kms scanout_render; do
++    ${CC:-cc} -O2 '-DMAX(a,b)=((a)>(b)?(a):(b))' -ffunction-sections -fdata-sections -Isrc -iquote include -iquote lib \
++        "tests/host/$t.c" -Wl,--gc-sections -o "$d/$t"
++    "$d/$t"
++done
+diff --git a/tests/host/scanout_kms.c b/tests/host/scanout_kms.c
+new file mode 100644
+index 0000000..50bdd8f
+--- /dev/null
++++ b/tests/host/scanout_kms.c
+@@ -0,0 +1,74 @@
++/* SPDX-License-Identifier: MIT
++ * Exercise the production KMS lease code against a scripted DRM file. */
++#include "../../src/drivers/GPU/gpu_core.c"
++#include <assert.h>
++
++static int flip_count, poll_count, polls_before_event, closefb_count, close_count, sets, no_master, cloned;
++static uint32_t front = 25, pending;
++static uint64_t cookie;
++static int wanted_poll_rc = 1;
++static int token;
++int lkpi_gpu_open_dev(unsigned int devt, unsigned int flags, void **file) {
++    assert(devt == 12 && (flags & 04000)); *file=&token; return 0;
++}
++void lkpi_gpu_close_dev(void *f) { assert(f==&token); close_count++; }
++void scheduler_sleep_ms(uint64_t ms) { assert(ms==1); }
++int lkpi_gpu_flip_poll(void *f, unsigned int crtc, unsigned long long c) {
++    assert(f==&token && crtc==19 && c==cookie);
++    if (++poll_count <= polls_before_event || !wanted_poll_rc) return 0;
++    if (wanted_poll_rc<0) return -1;
++    front=pending; pending=0; return 1;
++}
++long lkpi_gpu_ioctl(void *f,unsigned int cmd,void *arg) {
++    assert(f==&token);
++    if (cmd==GPU_DRM_IO(0x1e)) return no_master ? -16 : 0;
++    if (cmd==GPU_DRM_IOWR(0xa0,gpu_drm_card_res_uapi)) {
++        gpu_drm_card_res_uapi *r=arg;
++        uint32_t *ids=(void*)(uintptr_t)r->connector_id_ptr;
++        ids[0]=10; ids[1]=11; r->count_connectors=2; return 0;
++    }
++    if (cmd==GPU_DRM_IOC_GETCONNECTOR) {
++        gpu_drm_get_connector_uapi *c=arg; c->connection=GPU_DRM_CONN_CONNECTED;
++        c->encoder_id=c->connector_id==10 ? 2 : (cloned ? 3 : 0); return 0;
++    }
++    if (cmd==GPU_DRM_IOC_GETENCODER) { ((gpu_drm_get_encoder_uapi*)arg)->crtc_id=19; return 0; }
++    if (cmd==GPU_DRM_IOC_GETCRTC) {
++        gpu_drm_crtc_uapi *c=arg; c->mode_valid=1; c->fb_id=front;
++        c->mode.hdisplay=800; c->mode.vdisplay=600; return 0;
++    }
++    if (cmd==GPU_DRM_IOC_PAGE_FLIP) {
++        gpu_drm_page_flip_uapi *q=arg; assert(!pending && q->crtc_id==19 && q->flags==GPU_DRM_PAGE_FLIP_EVENT);
++        assert(q->user_data); cookie=q->user_data; pending=q->fb_id; ++flip_count; return 0;
++    }
++    if (cmd==GPU_DRM_IOC_SETCRTC) {
++        gpu_drm_crtc_uapi *c=arg; assert(c->fb_id==25 && c->count_connectors==1);
++        sets++; front=25; pending=0; return 0;
++    }
++    if ((cmd&255)==0xd0) { ++closefb_count; return 0; }
++    assert(!"unexpected ioctl (no RMFB, dirtyfb, dumb buffer or forced takeover)"); return -1;
++}
++
++int main(void) {
++    gpu_present p;
++    gpu_device_count=gpu_mon_count=1; gpu_devices[0].valid=1; gpu_devices[0].primary_devt=12;
++    gpu_mons[0]=(gpu_monitor){.connected=1,.enabled=1,.crtc_id=19,.fb_id=25,.connector_id=10,.mode_count=1};
++    gpu_mons[0].modes[0].hdisplay=800;gpu_mons[0].modes[0].vdisplay=600;
++    no_master=1; assert(gpu_present_lease_open(&p,0,0)==GPU_ERR_BUSY && !flip_count);
++    no_master=0; cloned=1; assert(gpu_present_lease_open(&p,0,0)==GPU_ERR_BUSY && !flip_count);
++    cloned=0; assert(!gpu_present_lease_open(&p,0,0) && !flip_count);
++    p.zc_count=2;p.zc_fb[0]=30;p.zc_fb[1]=31;
++    polls_before_event=3;assert(!lease_flip(&p,30) && poll_count==4 && p.lease_front==30 && !p.lease_pending);
++    assert(!lease_flip(&p,31) && p.lease_front==31);
++    assert(!gpu_present_lease_close(&p) && front==25 && closefb_count==2 && !sets);
++    assert(!gpu_present_lease_open(&p,0,0));
++    p.zc_count=1;p.zc_fb[0]=32; wanted_poll_rc=0;
++    assert(lease_flip(&p,32)==GPU_ERR_TIMEOUT && p.lease_pending==32 && p.lease_front==25);
++    assert(lease_flip(&p,32)==GPU_ERR_STATE); /* never render another frame on this lease */
++    assert(!gpu_present_lease_close(&p) && sets==1 && front==25 && closefb_count==3);
++    wanted_poll_rc=1; assert(!gpu_present_lease_open(&p,0,0));
++    p.zc_count=1;p.zc_fb[0]=33; assert(!lease_flip(&p,33));
++    front=77; assert(!gpu_present_lease_alive(&p));
++    assert(gpu_present_lease_close(&p)!=GPU_OK && sets==1 && front==77); /* don't take over a changed head */
++    assert(close_count==5);
++    puts("scanout KMS: PASS"); return 0;
++}
+diff --git a/tests/host/scanout_render.c b/tests/host/scanout_render.c
+new file mode 100644
+index 0000000..ad68a37
+--- /dev/null
++++ b/tests/host/scanout_render.c
+@@ -0,0 +1,61 @@
++/* SPDX-License-Identifier: MIT
++ * Production frame encoder and lease ownership, with a recording GPU.
++ * This is a command/order test, not a graphics driver or visual test. */
++#include "../../src/drivers/GPU/gpu_demo_gl.c"
++#include <assert.h>
++
++static int draws, blits, finishes, completed, flips, fail, drops, upload_bytes;
++static const unsigned char vertices[24]={0};
++int gpu_cmd_begin(int cl) {assert(cl==8); return 0;}
++int gpu_cmd_abort(int cl) {(void)cl;return 0;}
++int gpu_cmd_gl(int cl,uint16_t op,uint8_t argc,const uint64_t *a,const void *p,uint16_t n,uint16_t cap) {
++    (void)cap; assert(cl==8);
++    switch (op) {
++    case GPU_CMD_GL_BIND_FRAMEBUFFER: case GPU_CMD_GL_CLEAR: case GPU_CMD_GL_CLEAR_COLOR:
++    case GPU_CMD_GL_GET_ERROR: break;
++    case GPU_CMD_GL_BUFFER_DATA:assert(argc==4 && a[1]==24 && p==vertices && n==24);upload_bytes+=n;break;
++    case GPU_CMD_GL_DRAW_ARRAYS:assert(argc==3 && a[0]==GL_TRIANGLES && a[2]==3);draws++;break;
++    case GPU_CMD_GL_BLIT_FRAMEBUFFER:assert(draws && n==32);blits++;break;
++    case GPU_CMD_GL_FINISH:assert(draws);finishes++;break;
++    default:assert(!"unexpected GPU opcode (no CPU readback)");return -1;
++    }
++    return 0;
++}
++int gpu_flush(int cl,uint32_t ms) {assert(cl==8 && ms);if(fail) return GPU_ERR_TIMEOUT;completed=finishes;return 0;}
++int gpu_result(int cl,uint16_t idx,void *out,uint16_t cap,uint16_t *n) {
++    assert(cl==8 && idx==0 && cap>=4); memset(out,0,4);*n=4;return 0;
++}
++uint32_t mesa_epoch_get(void) {return 1;}
++bool mesa_ready(void) {return true;}
++int gpu_present_lease_alive(gpu_present *p) {(void)p;return 1;}
++int gpu_present_zc_show(gpu_present *p,int slot) {assert(p==&lease.pt && slot==lease.z.cur && completed==flips+1);++flips;return 0;}
++int gpu_present_lease_close(gpu_present *p) {(void)p;++drops;return 0;}
++void mesa_unpin_host(void) {}
++void mesa_retire_pinned_host(void) {}
++int gpu_client_close(int cl) {assert(cl==8);return 0;}
++struct mesa_dc *mesa_dc_new(void) {return NULL;}
++uint32_t mesa_dc_in(struct mesa_dc *d,const void *p,uint32_t n) {(void)d;(void)p;(void)n;return 0;}
++void mesa_dc_free(struct mesa_dc *d) {(void)d;}
++int mesa_dc_call(struct mesa_dc *d,const char *s,uint8_t c,const uint64_t *a,uint32_t p,uint32_t r) {
++    (void)d;(void)s;(void)c;(void)a;(void)p;(void)r;return -1;
++}
++int mesa_dc_run(struct mesa_dc *d,uint64_t *r,int n,void *o,uint32_t l,uint32_t ms) {
++    (void)d;(void)r;(void)n;(void)o;(void)l;(void)ms;return -1;
++}
++void scheduler_sleep_ms(uint64_t ms) {(void)ms;}
++int main(void) {
++    lease.pid=41;lease.h=57;lease.g.cl=8;lease.g.epoch=1;lease.pt.lease_card=&lease;
++    lease.z.n=3;lease.z.slot[0]=0;lease.z.slot[1]=1;lease.z.slot[2]=2;
++    lease.z.w=800;lease.z.h=600;
++    assert(gpu_scanout_frame(42,57,0,vertices,24)==GPU_ERR_STATE);
++    assert(gpu_scanout_frame(41,58,0,vertices,24)==GPU_ERR_STATE);
++    assert(gpu_scanout_frame(41,57,0,vertices,23)==GPU_ERR_PARAM);
++    assert(gpu_scanout_frame(41,57,0,vertices,12288+24)==GPU_ERR_PARAM);
++    assert(gpu_scanout_frame(41,57,0,NULL,24)==GPU_ERR_PARAM && !flips && !draws);
++    assert(!gpu_scanout_frame(41,57,0,vertices,24) && flips==1 && blits==0);
++    lease.z.copy=true;
++    assert(!gpu_scanout_frame(41,57,0,vertices,24) && flips==2 && blits==1 && upload_bytes==48);
++    fail=1;assert(gpu_scanout_frame(41,57,0,vertices,24)==GPU_ERR_DRM && flips==2 && drops==1);
++    assert(gpu_scanout_frame(41,57,0,vertices,24)==GPU_ERR_STATE);
++    puts("scanout render/ownership: PASS");return 0;
++}
+diff --git a/tests/host/scanout_wire.c b/tests/host/scanout_wire.c
+new file mode 100644
+index 0000000..c0309c6
+--- /dev/null
++++ b/tests/host/scanout_wire.c
+@@ -0,0 +1,32 @@
++/* SPDX-License-Identifier: MIT
++ * Use the real RMI adapters; no host test executes kernel syscalls. */
++#include "../../src/components/RMI/spaces/rmi_space_gpu.c"
++#include <assert.h>
++static struct process client={.pid=17};
++static int opened,frames,closed;
++struct process *rmi_caller(void) { return &client; }
++void rmi_value_clear(rmi_value_t *v) { memset(v,0,sizeof(*v)); }
++int gpu_scanout_open(int owner,int dev,int mon,int64_t *h,int *mode,int *w,int *height) {
++    assert(owner==17 && dev==1 && mon==2); ++opened;*h=51;*mode=1;*w=800;*height=600;return 0;
++}
++int gpu_scanout_frame(int owner,int64_t h,uint32_t rgb,const void *p,uint32_t bytes) {
++    assert(rgb==123 && p && bytes==24); if(owner!=17 || h!=51) return GPU_ERR_STATE;
++    ++frames;return 0;
++}
++int gpu_scanout_close(int owner,int64_t h) {if(owner!=17 || h!=51) return GPU_ERR_STATE; ++closed;return 0;}
++static rmi_value_t val(int64_t n) {return (rmi_value_t){.type=RMI_INT,.u.i=n};}
++int main(void) {
++    rmi_value_t a[]={val(1),val(1),val(2),val(1)},r[4]={0};
++    assert(scanout_open(0,a,4,r,1)==RMI_ERR_TOOBIG);
++    a[3]=val(0);assert(scanout_open(0,a,4,r,4)==RMI_ERR_INVAL);
++    a[3]=val(1);a[1]=val(1LL<<32);assert(scanout_open(0,a,4,r,4)==RMI_ERR_INVAL);
++    a[1]=val(1);a[1].type=RMI_FLOAT;assert(scanout_open(0,a,4,r,4)==RMI_ERR_INVAL);
++    assert(!opened);a[1]=val(1);assert(scanout_open(0,a,4,r,4)==4 && r[0].u.i==51 && r[2].u.i==800);
++    uint8_t v[24]={0};a[0]=val(51);a[1]=val(123);a[2]=(rmi_value_t){.type=RMI_BYTES,.u.b={.data=v,.len=24}};
++    assert(scanout_frame(0,a,3,r,0)==RMI_ERR_TOOBIG);
++    client.pid=18;assert(scanout_frame(0,a,3,r,1)==RMI_ERR_NOENT && !frames);
++    client.pid=17;assert(scanout_frame(0,a,3,r,1)==1 && frames==1);
++    a[0]=val(52);assert(scanout_close(0,a,1,r,1)==RMI_ERR_NOENT && !closed);
++    a[0]=val(51);assert(scanout_close(0,a,1,r,1)==1 && closed==1);
++    puts("scanout RMI wire: PASS"); return 0;
++}
+diff --git a/userspace/rmi/SCANOUT.md b/userspace/rmi/SCANOUT.md
+new file mode 100644
+index 0000000..06fdef4
+--- /dev/null
++++ b/userspace/rmi/SCANOUT.md
+@@ -0,0 +1,33 @@
++# Native RMI scanout v1 (LuOS 0.11.20 candidate)
++
++This API lets one native process explicitly present its own colored triangles fullscreen on an existing, enabled KMS monitor. It is not a new desktop compositor, window service, generic GL context, or automatic optimization for existing games. Applications using CPU framebuffers do not change unless ported. The CPU still marshals control messages and vertex data. It does not read back, map, or copy the completed color buffer to display it.
++
++## Lifecycle and ABI
++
++Import the named `gpu` space and make synchronous calls:
++
++- `scanout_open(1, device_index, monitor_index, 1) -> (handle, path, width, height)`. All arguments/returns are RMI integers. Last argument means **explicit fullscreen consent**; no implicit monitor/device or automatic startup. Supply room for four results. Path 1: render into a GBM BO attached to the FBO and scan out that same BO. Path 2 (nouveau): render into a private color renderbuffer and GPU-blit to the scanout BO. Both avoid frame transfers by LuOS on the CPU; only path 1 is direct rendering. These tags describe the application/KMS path, not unobservable driver internals.
++- `scanout_frame(handle, rgb, vertices) -> 0`. One frame. RGB is a 24-bit 0xRRGGBB background. The bytes contain zero to 512 independent triangles; three 8-byte vertices per triangle. Each vertex is little-endian signed normalized int16 x/y followed by four unsigned normalized bytes R/G/B/A. Positions span GL clip space [-1,1], no depth or blending, XRGB8888 output. An empty bytes value clears the display. Data is copied as bounded vertex input to a VBO, not as pixels. No caller-supplied pointers, GL names, GEM handles, file descriptors, shader text, or foreign framebuffer IDs.
++- `scanout_close(handle) -> 0` restores the previous framebuffer on the unchanged route and closes the lease. Call even when ending early. Caller PID and positive signed 64-bit generation are checked on every call; generations do not repeat or wrap in a boot. Do not retry a frame after an IO error: the lease has been invalidated. Obtain a fresh handle after the output is ready.
++- Malformed/out-of-range arguments: INVAL. Too few result slots: TOOBIG. Other owner or stale handle: NOENT. Contended context/master: BUSY. No matching usable monitor/renderer: NOIMPL (other driver failures may report IO). On an unsupported configuration no CPU fallback is selected; an application may explicitly choose its old CPU path separately.
++- A successful open allocates private resources but does not flip or promise the hardware will accept a flip. Successful frame return requires GPU completion (`glFinish`), no reported GL error, KMS acceptance, and a matching flip-complete event (private nonblocking file, exact type, CRTC and cookie); only then is the ring advanced. No reuse based on a timer, successful submission alone or GETCRTC readback. A timeout invalidates the session; release tries to restore the prior framebuffer, using SETCRTC only for recovery on the unchanged route. CLOSEFB drops file ownership without disabling a foreign plane or recycling a still-scanned BO. A disappeared/wedged output can prevent visible restoration. Do not interpret teardown as proof a detached display changed.
++- One active lease system-wide, with a new unshared EGL context in the managed hardware Mesa host. Ordinary GPU clients cannot open during the lease; existing clients prevent acquisition. The ABI is for the local process, not remote presentation. Owner exit, GPU reprobe/restart, render/flip failure, changed route, and Mesa epoch loss revoke it. An idle lease is also checked every 500 ms against DRM's connector state; unplug detection depends on the driver reporting the change. Explicit release normally restores the prior EGL context, too.
++
++## Build and exercise
++
++From the repository root, after applying both patches:
++
++    sh tests/host/scanout.sh
++    make -C userspace/rmi/libc
++    make -C userspace/rmi/examples scanout_triangle
++    make -j4 all INITFS_PROFILE=rmi
++
++The last command builds a small RMI-only kernel image with the new sample. It is useful for booting and testing rejection, not hardware rendering. For the hardware run, use the normal Mesa/tests initfs and firmware for the target (for example `make -j4 all INITFS_PROFILE=tests INITFS_FIRMWARE=intel`), then boot using the project's usual Limine/ISO workflow. Use NASM, GCC, GNU ld, Python 3 and zstd; Mesa-profile builds additionally need the configured Ubuntu package sources accessible. The new Make target embeds `/scanout_triangle` in generated initfs images; for a custom initfs, copy the built ELF there explicitly.
++
++On a spare output or a machine on which you intend to change the full display:
++
++1. Run `gpu-devs`, `gpu-mons`, and `gpu-prime`; identify the real card and a connected monitor. Start the driver stack via the project's `gpu-init` procedure if needed. If necessary, select the matching hardware renderer with `gpu-prime N` (its list is separate from zero-based device indices). Use `gpu-mon-on MONITOR` only if you intend to enable that output. The API itself does not force a mode, steal DRM master, disable console flushing, or choose another output. Stop other rendering clients first. A cloned head or an output not already showing its LuOS-managed FB is refused.
++2. Run `rmi exec /scanout_triangle --fullscreen DEVICE MONITOR` (replace both numbers). Record emitted path, actual width/height, and completed flip count. Expected: animated RGB triangle on blue, 180/180 completed flips, then previous FB. Missing capability means an error, not a software frame. No-argument invocation prints usage and makes no GPU request.
++3. For real-device regression: test direct and nouveau separately, rapid repeat open/close, owner exit without close, disconnect, driver restart, another owner's handle, and an occupied DRM master. Check restoration, lack of leaked resources, and that stale handles cannot present again. To substantiate a performance claim, collect GPU/CPU traces and frame timings; no throughput claim is made here.
++
++Host regression tests run production RMI validation, the actual frame encoder and synchronization ordering, and the KMS lease state machine against scripted dependencies. They do not prove a physical display flipped. A headless no-modeset guest likewise tests only the unsupported path. Positive output remains to be verified on a supported physical GPU.
+diff --git a/userspace/rmi/examples/Makefile b/userspace/rmi/examples/Makefile
+index 3518eb6..0499030 100755
+--- a/userspace/rmi/examples/Makefile
++++ b/userspace/rmi/examples/Makefile
+@@ -19,6 +19,9 @@ gpu_clear: gpu_clear.c ../libc/librmi.a
+ mp_demo: mp_demo.c ../libc/librmi.a ../libc/include/rmi/process.h ../libc/include/rmi/scheduler.h
+ 	$(CC) $(CFLAGS) -o $@ mp_demo.c ../libc/librmi.a $(LDFLAGS)
+ 
++scanout_triangle: scanout_triangle.c ../libc/librmi.a
++	$(CC) $(CFLAGS) -o $@ $< ../libc/librmi.a $(LDFLAGS)
++
+ # Opt-in ring-3 regression; run the result inside LuOS, not on the host.
+ event_contract: event_contract.c ../libc/librmi.a
+ 	$(CC) $(CFLAGS) -o $@ event_contract.c ../libc/librmi.a $(LDFLAGS)
+@@ -36,6 +39,6 @@ shared_contract: shared_contract.c ../libc/librmi.a ../libc/include/rmi/shared.h
+ 	$(CC) $(CFLAGS) -o $@ shared_contract.c ../libc/librmi.a $(LDFLAGS)
+ 
+ clean:
+-	rm -f hello gpu_clear mp_demo event_contract stream_wc stream_bench shared_stream shared_contract
++	rm -f hello gpu_clear scanout_triangle mp_demo event_contract stream_wc stream_bench shared_stream shared_contract
+ 
+ .PHONY: all clean
+diff --git a/userspace/rmi/examples/scanout_triangle.c b/userspace/rmi/examples/scanout_triangle.c
+new file mode 100644
+index 0000000..23df4b4
+--- /dev/null
++++ b/userspace/rmi/examples/scanout_triangle.c
+@@ -0,0 +1,45 @@
++// SPDX-License-Identifier: MIT
++#include <rmi.h>
++#include <stdio.h>
++#include <stdint.h>
++#include <string.h>
++
++struct vertex { int16_t x, y; uint8_t r, g, b, a; };
++_Static_assert(sizeof(struct vertex) == 8, "v1 vertex size");
++static rmi_value_t num(int64_t v) { return (rmi_value_t){.type=RMI_INT,.u.i=v}; }
++static int index_of(const char *s) {
++    int v = 0;
++    if (!*s) return -1;
++    for (; *s; ++s) {
++        if (*s < '0' || *s > '9' || v > 100) return -1;
++        v = 10*v + (*s-'0');
++    }
++    return v;
++}
++
++int main(int argc, char **argv) {
++    if (argc != 4 || strcmp(argv[1], "--fullscreen") || index_of(argv[2]) < 0 || index_of(argv[3]) < 0) {
++        printf("usage: scanout_triangle --fullscreen DEVICE MONITOR\n"); return 2;
++    }
++    rmi_space_t gpu = rmi_import(RMI_NAMED, "gpu");
++    rmi_value_t a[4] = {num(1),num(index_of(argv[2])),num(index_of(argv[3])),num(1)}, ret[4] = {0};
++    int n = 0, rc = rmi_call(gpu,"scanout_open",a,4,ret,4,&n);
++    if (rc || n != 4) { printf("scanout_open: %s (%d), no frame presented\n",rmi_strerror(rc),rc); return 1; }
++    int64_t h = ret[0].u.i;
++    printf("%dx%d: %s\n",(int)ret[2].u.i,(int)ret[3].u.i,
++           ret[1].u.i == 1 ? "direct render-to-scanout" : "GPU blit to scanout");
++    a[0] = num(h);
++    a[1] = num(0x102040);
++    struct vertex v[] = {{-22000,-18000,255,40,20,255},{22000,-18000,30,255,50,255},{0,23000,25,70,255,255}};
++    a[2] = (rmi_value_t){.type=RMI_BYTES,.u.b={.data=(uint8_t*)v,.len=sizeof(v)}};
++    int frames = 0;
++    for (; frames < 180; ++frames) {
++        v[2].x = (int16_t)((frames % 90 - 45)*300);
++        rc = rmi_call(gpu,"scanout_frame",a,3,ret,1,&n);
++        if (rc || n != 1) break;
++    }
++    printf("completed flips: %d/180, frame status %d\n",frames,rc);
++    rc = rmi_call(gpu,"scanout_close",a,1,ret,1,&n);
++    if (rc) printf("close: %s (%d)\n",rmi_strerror(rc),rc);
++    return frames == 180 && !rc ? 0 : 1;
++}

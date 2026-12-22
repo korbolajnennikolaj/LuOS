@@ -270,6 +270,26 @@ long lkpi_gpu_gem_vmap(void *handle, unsigned int gem_handle, void **map_token,
         return 0;
 }
 
+/* A scanout lease owns its own O_NONBLOCK primary file. No other reader
+ * consumes its events. A successful ioctl is NOT flip completion. */
+int lkpi_gpu_flip_poll(void *handle, unsigned int crtc_id, unsigned long long cookie)
+{
+        struct file *f = handle;
+        struct drm_event_vblank ev = {};
+        struct task_struct *t = current;
+        long n;
+        if (!f || !(f->f_flags & O_NONBLOCK) || !f->f_op || !f->f_op->read)
+                return -EOPNOTSUPP;
+        t->uaccess_kds++;
+        n = f->f_op->read(f, (char __user *)&ev, sizeof(ev), &f->f_pos);
+        t->uaccess_kds--;
+        if (n == -EAGAIN) return 0;
+        if (n != sizeof(ev) || ev.base.length != sizeof(ev) ||
+            ev.base.type != DRM_EVENT_FLIP_COMPLETE || ev.user_data != cookie ||
+            ev.crtc_id != crtc_id) return -EIO;
+        return 1;
+}
+
 long lkpi_gpu_gem_share(void *dst_handle, void *src_file, unsigned int src_gem, unsigned int *dst_gem)
 {
         struct file *dst = dst_handle, *src = src_file;

@@ -149,7 +149,7 @@ struct gpu_client {
     uint8_t batch[GPU_BATCH_BYTES];
 };
 
-static struct gpu_client gpu_clients[GPU_MAX_CLIENTS];
+static struct gpu_client gpu_clients[GPU_MAX_CLIENTS + 1]; /* last slot is never a public client ID */
 static spinlock_t gpu_client_lock = SPINLOCK_INIT;
 
 
@@ -223,6 +223,7 @@ static int gpu_probe_run(int mode, const char *pci_name, int timeout_ms) {
             return GPU_ERR_BUSY;
         }
     }
+    gpu_scanout_drop(0); /* retire lease before bind/reinit can replace the device */
     memset((void *)&gpu_probe, 0, sizeof(gpu_probe));
     gpu_probe.mode = mode;
     gpu_probe.epoch = __atomic_load_n(&gpu_probe_epoch, __ATOMIC_ACQUIRE);
@@ -1499,13 +1500,124 @@ int gpu_present_frame(gpu_present *p, const uint32_t *rgba, uint32_t w, uint32_t
     return GPU_OK;
 }
 
+/* Private DRM file, same hardware head throughout; no positional device
+ * lookup on release, no dumb-buffer allocation, no CPU mapping of a frame. */
+static long zc_ioctl(gpu_present *p, uint32_t cmd, void *arg, uint32_t size) {
+    return p->lease_card ? lkpi_gpu_ioctl(p->lease_card, cmd, arg) : kms_ioctl(p->dev_idx, cmd, arg, size);
+}
+
+static bool lease_route(gpu_present *p) {
+    uint32_t conns[32];
+    gpu_drm_card_res_uapi res = {.connector_id_ptr = (uintptr_t)conns, .count_connectors = 32};
+    if (lkpi_gpu_ioctl(p->lease_card, GPU_DRM_IOWR(0xa0, gpu_drm_card_res_uapi), &res) ||
+        res.count_connectors > 32) return false;
+    bool found = false;
+    for (uint32_t i = 0; i < res.count_connectors; ++i) {
+        gpu_drm_modeinfo_uapi dummy;
+        gpu_drm_get_connector_uapi c = {.connector_id = conns[i], .count_modes = 1, .modes_ptr = (uintptr_t)&dummy};
+        if (lkpi_gpu_ioctl(p->lease_card, GPU_DRM_IOC_GETCONNECTOR, &c)) return false;
+        if (!c.encoder_id) continue;
+        gpu_drm_get_encoder_uapi e = {.encoder_id = c.encoder_id};
+        if (lkpi_gpu_ioctl(p->lease_card, GPU_DRM_IOC_GETENCODER, &e)) return false;
+        if (e.crtc_id != p->crtc_id) continue;
+        if (c.connector_id != p->connector_id || c.connection != GPU_DRM_CONN_CONNECTED) return false;
+        found = true; /* reject a cloned/shared CRTC, even if not in LuOS's monitor table */
+    }
+    return found;
+}
+
+int gpu_present_lease_alive(gpu_present *p) {
+    if (!p->lease_card || !lease_route(p)) return 0;
+    gpu_drm_crtc_uapi c = {.crtc_id = p->crtc_id};
+    if (lkpi_gpu_ioctl(p->lease_card, GPU_DRM_IOC_GETCRTC, &c) || !c.mode_valid || c.x || c.y ||
+        c.mode.hdisplay != p->fb_w || c.mode.vdisplay != p->fb_h) return 0;
+    return c.fb_id == p->lease_front || (p->lease_pending && c.fb_id == p->lease_pending);
+}
+
+int gpu_present_lease_open(gpu_present *p, int dev, int mon) {
+    memset(p, 0, sizeof(*p));
+    if (__atomic_load_n(&gpu_probe_live, __ATOMIC_ACQUIRE)) return GPU_ERR_BUSY;
+    const gpu_monitor *m = gpu_monitor_get(mon);
+    struct gpu_device *d = gpu_get_device(dev);
+    if (!d || !m || m->dev_idx != dev || !m->enabled || !m->connected || m->cloned ||
+        !m->fb_id || !m->crtc_id || m->mode_current < 0 || m->mode_current >= m->mode_count)
+        return GPU_ERR_UNSUPPORTED;
+    p->dev_idx = dev;
+    p->crtc_id = m->crtc_id;
+    p->connector_id = m->connector_id;
+    p->lease_front = p->lease_orig = m->fb_id;
+    p->fb_w = m->modes[m->mode_current].hdisplay;
+    p->fb_h = m->modes[m->mode_current].vdisplay;
+    if (!p->fb_w || !p->fb_h || p->fb_w > 4096 || p->fb_h > 2160) return GPU_ERR_UNSUPPORTED;
+    if (lkpi_gpu_open_dev(d->primary_devt, 2 | 04000 /* RDWR | NONBLOCK */, &p->lease_card))
+        return GPU_ERR_DRM;
+    /* Unlike the shell demo never evict a master, change a mode, or release a console hold. */
+    if (lkpi_gpu_ioctl(p->lease_card, GPU_DRM_IO(0x1e), NULL) || !gpu_present_lease_alive(p)) {
+        lkpi_gpu_close_dev(p->lease_card);
+        p->lease_card = NULL;
+        return GPU_ERR_BUSY;
+    }
+    p->kms = true;
+    return GPU_OK;
+}
+
+static int lease_wait(gpu_present *p) {
+    for (unsigned poll = 0; poll < 1000; ++poll) {
+        int r = lkpi_gpu_flip_poll(p->lease_card, p->crtc_id, p->lease_cookie);
+        if (r < 0) return GPU_ERR_DRM;
+        if (r > 0) {
+            p->lease_front = p->lease_pending;
+            p->lease_pending = 0;
+            return GPU_OK;
+        }
+        scheduler_sleep_ms(1);
+    }
+    return GPU_ERR_TIMEOUT;
+}
+static int lease_flip(gpu_present *p, uint32_t fb) {
+    if (p->lease_pending || !gpu_present_lease_alive(p)) return GPU_ERR_STATE;
+    gpu_drm_page_flip_uapi flip = {.crtc_id = p->crtc_id, .fb_id = fb,
+        .flags = GPU_DRM_PAGE_FLIP_EVENT, .user_data = ++p->lease_cookie};
+    if (lkpi_gpu_ioctl(p->lease_card, GPU_DRM_IOC_PAGE_FLIP, &flip)) return GPU_ERR_DRM;
+    p->lease_pending = fb;
+    return lease_wait(p);
+}
+
+int gpu_present_lease_close(gpu_present *p) {
+    if (!p->lease_card) return GPU_OK;
+    int r = p->lease_pending ? lease_wait(p) : GPU_OK;
+    if (!r && p->lease_orig != p->lease_front) r = lease_flip(p, p->lease_orig);
+    if (r && gpu_present_lease_alive(p)) {
+        /* Event lost or page-flip unsupported when restoring. Restore ONLY
+         * the original LuOS FB and unchanged route; never SETCRTC a frame. */
+        gpu_drm_crtc_uapi c = {.crtc_id = p->crtc_id};
+        if (!lkpi_gpu_ioctl(p->lease_card, GPU_DRM_IOC_GETCRTC, &c) && c.mode_valid &&
+            (c.fb_id == p->lease_front || (p->lease_pending && c.fb_id == p->lease_pending))) {
+            c.fb_id = p->lease_orig;
+            c.count_connectors = 1;
+            c.set_connectors_ptr = (uintptr_t)&p->connector_id;
+            if (!lkpi_gpu_ioctl(p->lease_card, GPU_DRM_IOC_SETCRTC, &c)) r = GPU_OK;
+        }
+    }
+    /* CLOSEFB rather than RMFB: a late/pending KMS commit or an active plane
+     * keeps its own reference until retirement. Never recycle uncertain BOs. */
+    struct closefb { uint32_t fb, pad; };
+    for (int i = 0; i < p->zc_count; ++i) {
+        struct closefb close = {.fb = p->zc_fb[i]};
+        if (lkpi_gpu_ioctl(p->lease_card, GPU_DRM_IOWR(0xd0, struct closefb), &close)) r = GPU_ERR_DRM;
+    }
+    lkpi_gpu_close_dev(p->lease_card); /* also drops all per-file GEM handles/master */
+    memset(p, 0, sizeof(*p));
+    return r;
+}
+
 int gpu_present_zc_add(gpu_present *p, void *host_file, uint32_t host_gem, uint32_t pitch) {
     if (!p->kms || p->zc_count >= GPU_ZC_MAX || !host_file || !pitch) return GPU_ERR_PARAM;
-    void *card = gpu_card_get(p->dev_idx);
+    void *card = p->lease_card ? p->lease_card : gpu_card_get(p->dev_idx);
     if (!card) return GPU_ERR_NODEV;
     unsigned int gem = 0;
     long r = lkpi_gpu_gem_share(card, host_file, host_gem, &gem);
-    gpu_card_put(card);
+    if (!p->lease_card) gpu_card_put(card);
     if (r) {
         LOG_WARNING("present: cannot take the renderer's buffer %u (%ld)", host_gem, r);
         return GPU_ERR_DRM;
@@ -1518,10 +1630,10 @@ int gpu_present_zc_add(gpu_present *p, void *host_file, uint32_t host_gem, uint3
     fb.bpp = 32;
     fb.depth = 24;
     fb.handle = gem;
-    r = kms_ioctl(p->dev_idx, GPU_DRM_IOC_ADDFB, &fb, sizeof(fb));
+    r = zc_ioctl(p, GPU_DRM_IOC_ADDFB, &fb, sizeof(fb));
     if (r) {
         gpu_drm_gem_close_uapi gc = { .handle = gem, .pad = 0 };
-        kms_ioctl(p->dev_idx, GPU_DRM_IOW(0x09, gpu_drm_gem_close_uapi), &gc, sizeof(gc));
+        zc_ioctl(p, GPU_DRM_IOW(0x09, gpu_drm_gem_close_uapi), &gc, sizeof(gc));
         LOG_WARNING("present: ADDFB %ux%u pitch %u of the renderer's buffer failed (%ld)", p->fb_w, p->fb_h,
                     pitch, r);
         return GPU_ERR_DRM;
@@ -1533,6 +1645,7 @@ int gpu_present_zc_add(gpu_present *p, void *host_file, uint32_t host_gem, uint3
 
 int gpu_present_zc_show(gpu_present *p, int slot) {
     if (!p->kms || slot < 0 || slot >= p->zc_count) return GPU_ERR_PARAM;
+    if (p->lease_card) return lease_flip(p, p->zc_fb[slot]);
     if (p->can_flip) {
         gpu_drm_page_flip_uapi flip;
         memset(&flip, 0, sizeof(flip));
@@ -1577,7 +1690,7 @@ static void kms_zc_release(gpu_present *p) {
 }
 
 void gpu_present_zc_reset(gpu_present *p) {
-    if (!p->kms || !p->zc_count) return;
+    if (!p->kms || !p->zc_count || p->lease_card) return; /* private file closed as a unit */
     uint32_t own = p->fb_id[p->cur];
     if (own && p->crtc_id) {
         gpu_drm_crtc_uapi cur;
@@ -1798,7 +1911,7 @@ static int gpu_exec_drm_card(struct gpu_client *c, gpu_cmd_rec *rec, struct gpu_
 
 
 static struct gpu_client *client_get(int client_id) {
-    if (client_id < 0 || client_id >= GPU_MAX_CLIENTS) return NULL;
+    if (client_id < 0 || client_id > GPU_MAX_CLIENTS) return NULL;
     struct gpu_client *c = &gpu_clients[client_id];
     return c->used ? c : NULL;
 }
@@ -1841,21 +1954,26 @@ int gpu_slot_publish(int dev_idx, uint32_t seq, uint32_t status) {
     return GPU_OK;
 }
 
-int gpu_client_open(int dev_idx, uint8_t api) {
+/* The current Mesa host has a single GL context. Reserve it across clients
+ * rather than letting an unrelated batch replace our bindings/objects. */
+static int exclusive_client = -1;
+static int client_open_impl(int dev_idx, uint8_t api, bool exclusive) {
     struct gpu_device *d = core_dev(dev_idx);
     if (!d) return GPU_ERR_NODEV;
     if (api >= GPU_API_COUNT) return GPU_ERR_PARAM;
 
     uint64_t flags = spin_lock_irqsave(&gpu_client_lock);
     int id = -1;
-    for (int i = 0; i < GPU_MAX_CLIENTS; i++) {
+    if (exclusive_client >= 0) goto busy;
+    for (int i = 0; exclusive && i < GPU_MAX_CLIENTS; i++)
+        if (gpu_clients[i].used) goto busy;
+    if (exclusive) id = GPU_MAX_CLIENTS;
+    else for (int i = 0; i < GPU_MAX_CLIENTS; i++) {
         if (!gpu_clients[i].used) { id = i; break; }
     }
-    if (id < 0) {
-        spin_unlock_irqrestore(&gpu_client_lock, flags);
-        return GPU_ERR_BUSY;
-    }
+    if (id < 0) goto busy;
     memset(&gpu_clients[id], 0, sizeof(gpu_clients[id]));
+    if (exclusive) exclusive_client = id;
     gpu_clients[id].used = 1;
     gpu_clients[id].dev_idx = dev_idx;
     gpu_clients[id].api = api;
@@ -1868,12 +1986,23 @@ int gpu_client_open(int dev_idx, uint8_t api) {
              api == GPU_API_VULKAN ? "Vulkan" : (api == GPU_API_NONE ? "DRM-direct" : "OpenGL"),
              d->card[0] ? d->card : d->pci_name, d->driver);
     return id;
+busy:
+    spin_unlock_irqrestore(&gpu_client_lock, flags);
+    return GPU_ERR_BUSY;
+}
+
+int gpu_client_open(int dev_idx, uint8_t api) {
+    return client_open_impl(dev_idx, api, false);
+}
+int gpu_client_open_exclusive(int dev_idx) {
+    return client_open_impl(dev_idx, GPU_API_OPENGL, true);
 }
 
 int gpu_client_close(int client_id) {
     struct gpu_client *c = client_get(client_id);
     if (!c) return GPU_ERR_PARAM;
     uint64_t flags = spin_lock_irqsave(&gpu_client_lock);
+    if (exclusive_client == client_id) exclusive_client = -1;
     memset(c, 0, sizeof(*c));
     spin_unlock_irqrestore(&gpu_client_lock, flags);
     return GPU_OK;

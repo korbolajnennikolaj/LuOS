@@ -126,6 +126,9 @@ struct gpu_pix_xfer {
 } __attribute__((packed));
 
 int mesa_start(void);
+bool mesa_pin_host(uint32_t *epoch);
+void mesa_unpin_host(void);
+void mesa_retire_pinned_host(void);
 bool mesa_host_pid_get(void);
 void mesa_host_attached(void);
 uint32_t mesa_epoch_get(void);

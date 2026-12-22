@@ -910,7 +910,62 @@ static int gfn_api_info(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret
     return ret_str(ret, cap, line);
 }
 
+/* Typed native entry points. Unlike legacy GL calls, never coerce a float or
+ * truncate a 64-bit value to an index; never accept a pointer or a GEM ID. */
+static int scanout_err(int r) {
+    switch (r) {
+    case GPU_OK: return RMI_OK;
+    case GPU_ERR_BUSY: return RMI_ERR_BUSY;
+    case GPU_ERR_NOMEM: return RMI_ERR_NOMEM;
+    case GPU_ERR_STATE: return RMI_ERR_NOENT;
+    case GPU_ERR_PARAM: return RMI_ERR_INVAL;
+    case GPU_ERR_UNSUPPORTED: return RMI_ERR_NOIMPL;
+    default: return RMI_ERR_IO;
+    }
+}
+static int scanout_open(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, int cap) {
+    (void)ctx;
+    struct process *p = rmi_caller();
+    if (!p || p->exiting) return RMI_ERR_ACCESS;
+    if (n != 4 || !a) return RMI_ERR_INVAL;
+    if (cap < 4) return RMI_ERR_TOOBIG;
+    for (int i = 0; i < 4; ++i) if (a[i].type != RMI_INT) return RMI_ERR_INVAL;
+    if (a[0].u.i != 1 || a[3].u.i != 1 || a[1].u.i < 0 || a[1].u.i >= GPU_DEVICE_MAX ||
+        a[2].u.i < 0 || a[2].u.i >= GPU_MON_MAX) return RMI_ERR_INVAL;
+    int64_t h; int mode, w, height;
+    int r = gpu_scanout_open(p->pid, (int)a[1].u.i, (int)a[2].u.i, &h, &mode, &w, &height);
+    if (r) return scanout_err(r);
+    if (p->exiting || p->done) { gpu_scanout_close(p->pid, h); return RMI_ERR_NOENT; }
+    int64_t fields[4] = {h, mode, w, height};
+    for (int i = 0; i < 4; ++i) ret_int(&ret[i], 1, fields[i]);
+    return 4;
+}
+static int scanout_frame(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, int cap) {
+    (void)ctx;
+    int pid = current_pid();
+    if (pid <= 0) return RMI_ERR_ACCESS;
+    if (n != 3 || !a || a[0].type != RMI_INT || a[1].type != RMI_INT || a[2].type != RMI_BYTES ||
+        a[0].u.i <= 0 || a[1].u.i < 0 || a[1].u.i > 0xffffff) return RMI_ERR_INVAL;
+    if (cap < 1) return RMI_ERR_TOOBIG;
+    int r = gpu_scanout_frame(pid, a[0].u.i, (uint32_t)a[1].u.i, a[2].u.b.data, a[2].u.b.len);
+    return r ? scanout_err(r) : ret_int(ret, cap, 0);
+}
+static int scanout_close(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, int cap) {
+    (void)ctx;
+    int pid = current_pid();
+    if (pid <= 0) return RMI_ERR_ACCESS;
+    if (n != 1 || !a || a[0].type != RMI_INT || a[0].u.i <= 0) return RMI_ERR_INVAL;
+    if (cap < 1) return RMI_ERR_TOOBIG;
+    int r = gpu_scanout_close(pid, a[0].u.i);
+    return r ? scanout_err(r) : ret_int(ret, cap, 0);
+}
+
 static const struct rmi_sym_def gpu_syms[] = {
+    RMI_FUNC_DEF("scanout_open", RMI_ACCESS_PUBLIC_RW, scanout_open, NULL,
+                 "(version:int,dev:int,monitor:int,fullscreen:int)->(handle:int,path:int,width:int,height:int)"),
+    RMI_FUNC_DEF("scanout_frame", RMI_ACCESS_PUBLIC_RW, scanout_frame, NULL,
+                 "(handle:int,rgb:int,triangles:bytes)->int"),
+    RMI_FUNC_DEF("scanout_close", RMI_ACCESS_PUBLIC_RW, scanout_close, NULL, "(handle:int)->int"),
     RMI_VAR_GETTER("device_count", RMI_INT, RMI_ACCESS_PUBLIC_READ, gget_device_count, NULL),
     RMI_VAR_GETTER("monitor_count", RMI_INT, RMI_ACCESS_PUBLIC_READ, gget_monitor_count, NULL),
     RMI_VAR_GETTER("stack_started", RMI_INT, RMI_ACCESS_PUBLIC_READ, gget_stack_started, NULL),

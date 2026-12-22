@@ -194,6 +194,7 @@ vbios-list:
 
 RMI_LIBC = userspace/rmi/libc/librmi.a
 RMI_HELLO = examples/rmi/rootfs/hello
+RMI_SCANOUT = examples/rmi/rootfs/scanout_triangle
 RMI_SERVANT = examples/rmi/rootfs/rmi-script-servant
 
 $(RMI_LIBC): FORCE
@@ -202,6 +203,10 @@ $(RMI_LIBC): FORCE
 $(RMI_HELLO): userspace/rmi/examples/hello.c $(RMI_LIBC)
 	@$(MAKE) -C userspace/rmi/examples hello
 	@cp userspace/rmi/examples/hello $@
+
+$(RMI_SCANOUT): userspace/rmi/examples/scanout_triangle.c $(RMI_LIBC)
+	@$(MAKE) -C userspace/rmi/examples scanout_triangle
+	@cp userspace/rmi/examples/scanout_triangle $@
 
 # The ring-3 script runtime: Lua and MicroPython live here, not in the
 # kernel.  The kernel starts it for every lua/python command and for every
@@ -212,7 +217,7 @@ $(RMI_SERVANT): $(SCRIPT_RUNTIME)
 $(SCRIPT_RUNTIME): FORCE
 	@$(MAKE) -C $(SCRIPT_DIR)
 
-$(INITFS_DEFAULT): userspace/sysroot/mkinitfs.py userspace/sysroot/vbios.py userspace/sysroot/firmware.list userspace/mesa/mesa_host.c $(VBIOS_FILES) $(RMI_HELLO) $(RMI_SERVANT)
+$(INITFS_DEFAULT): userspace/sysroot/mkinitfs.py userspace/sysroot/vbios.py userspace/sysroot/firmware.list userspace/mesa/mesa_host.c $(VBIOS_FILES) $(RMI_HELLO) $(RMI_SERVANT) $(RMI_SCANOUT)
 	@mkdir -p $(dir $@)
 	@echo "[FS]  Built-in filesystem ($(INITFS_PROFILE), firmware: $(or $(INITFS_FW_TAG),none)) from Ubuntu packages -> $@"
 	@echo "[FS]  Firmware groups are packed into one compressed /lib/firmware.zip in the image, read on the fly"

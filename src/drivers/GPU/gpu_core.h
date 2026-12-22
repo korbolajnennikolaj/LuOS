@@ -598,11 +598,24 @@ typedef struct gpu_present {
     uint32_t cur;
     int64_t period_ms;
     uint8_t *snapshot;
+    /* Non-NULL only for an explicitly acquired native scanout lease. */
+    void *lease_card;
+    uint32_t lease_orig, lease_front, lease_pending;
+    uint64_t lease_cookie;
     int zc_count;
     uint32_t zc_fb[GPU_ZC_MAX];
     uint32_t zc_gem[GPU_ZC_MAX];
 } gpu_present;
 
+int gpu_client_open_exclusive(int dev_idx);
+/* v1: interleaved little-endian normalized i16 x/y + RGBA8; 3 vertices/triangle. */
+int gpu_scanout_open(int owner, int dev, int mon, int64_t *handle, int *mode, int *w, int *h);
+int gpu_scanout_frame(int owner, int64_t handle, uint32_t clear_rgb, const void *verts, uint32_t bytes);
+int gpu_scanout_close(int owner, int64_t handle);
+void gpu_scanout_drop(int owner);
+int gpu_present_lease_open(gpu_present *p, int dev, int mon);
+int gpu_present_lease_alive(gpu_present *p);
+int gpu_present_lease_close(gpu_present *p);
 int gpu_present_open(gpu_present *p, const gpu_cube_opts *opts, uint32_t want_w, uint32_t want_h);
 int gpu_present_frame(gpu_present *p, const uint32_t *rgba, uint32_t w, uint32_t h);
 void gpu_present_close(gpu_present *p);
