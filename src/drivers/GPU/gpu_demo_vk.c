@@ -110,6 +110,9 @@ struct vkres {
     uint64_t vbuf, vmem, image, imem, iview, pass, fb;
     uint64_t dimage, dmem, dview;
     uint64_t vsmod, fsmod, layout, pipeline, cbuf, cmem;
+    uint64_t teximage,texmem,texview,texsampler,texlayout,texpool,texset;
+    uint32_t texwidth,texheight;
+    bool texready;
 };
 
 #define VKKMV_DEPTH_FORMAT VK_FORMAT_D16_UNORM
@@ -130,6 +133,12 @@ static void vk_destroy(struct vks *v, struct vkres *r) {
     uint64_t z[6] = {0};
     if (r->pipeline) vks_one(v, GPU_CMD_VK_DESTROY_PIPELINE, 2, (uint64_t[]){r->dev, r->pipeline}, NULL, 0, 0);
     if (r->layout) vks_one(v, GPU_CMD_VK_DESTROY_PIPELINE_LAYOUT, 2, (uint64_t[]){r->dev, r->layout}, NULL, 0, 0);
+    if (r->texpool) vks_one(v,GPU_CMD_VK_DESTROY_DESCRIPTOR_POOL,2,(uint64_t[]){r->dev,r->texpool},NULL,0,0);
+    if (r->texlayout) vks_one(v,GPU_CMD_VK_DESTROY_DESCRIPTOR_SET_LAYOUT,2,(uint64_t[]){r->dev,r->texlayout},NULL,0,0);
+    if (r->texsampler) vks_one(v,GPU_CMD_VK_DESTROY_SAMPLER,2,(uint64_t[]){r->dev,r->texsampler},NULL,0,0);
+    if (r->texview) vks_one(v,GPU_CMD_VK_DESTROY_IMAGE_VIEW,2,(uint64_t[]){r->dev,r->texview},NULL,0,0);
+    if (r->teximage) vks_one(v,GPU_CMD_VK_DESTROY_IMAGE,2,(uint64_t[]){r->dev,r->teximage},NULL,0,0);
+    if (r->texmem) vks_one(v,GPU_CMD_VK_FREE_MEMORY,2,(uint64_t[]){r->dev,r->texmem},NULL,0,0);
     if (r->vsmod) vks_one(v, GPU_CMD_VK_DESTROY_SHADER_MODULE, 2, (uint64_t[]){r->dev, r->vsmod}, NULL, 0, 0);
     if (r->fsmod) vks_one(v, GPU_CMD_VK_DESTROY_SHADER_MODULE, 2, (uint64_t[]){r->dev, r->fsmod}, NULL, 0, 0);
     if (r->fb) vks_one(v, GPU_CMD_VK_DESTROY_FRAMEBUFFER, 2, (uint64_t[]){r->dev, r->fb}, NULL, 0, 0);

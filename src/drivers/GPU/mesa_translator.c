@@ -84,6 +84,7 @@ static int mesa_prime_resolved = MESA_PRIME_LLVM;
 static volatile uint32_t mesa_prime_gen;
 static volatile uint32_t mesa_host_gen;
 static volatile int mesa_prime_boot_fails;
+static int mesa_rejected_card;
 static volatile uint32_t mesa_epoch;
 static char mesa_env[MESA_HOST_ENV_MAX];
 static struct mesa_host_info mesa_info_v;
@@ -1006,6 +1007,7 @@ static void mesa_host_task(void *arg) {
 
     struct process *p = NULL;
     mesa_host_gen = mesa_prime_gen;
+    mesa_info_v.gl_ok=mesa_info_v.vk_ok=0;
     mesa_host_card = mesa_prime_resolved;
     mesa_boot_nrets = 0;
     int pid = proc_spawn_abi(MESA_HOST_BIN, 1, argv, e, env, PROC_ABI_LINUX, &p);
@@ -1029,8 +1031,10 @@ static void mesa_host_task(void *arg) {
     proc_put(p);
     bool booted = mesa_boot_done;
     mesa_host_pid = 0;
+    if (mesa_attached) gpu_translator_detach(mesa_host_card>0?mesa_host_card-1:GPU_SOFTWARE_DEVICE);
     mesa_attached = false;
     mesa_boot_done = false;
+    mesa_info_v.gl_ok=mesa_info_v.vk_ok=0;
     mesa_epoch++;
 
     for (int i = 0; i < MESA_MAX_FRAMES; i++) {
@@ -1058,11 +1062,12 @@ static void mesa_host_task(void *arg) {
     }
 
     if (!booted) {
-        if (mesa_prime_resolved != MESA_PRIME_LLVM) {
+        if (mesa_host_card>0 && mesa_host_card==mesa_prime_resolved) {
             int fails = ++mesa_prime_boot_fails;
             if (fails >= 2) {
                 LOG_WARNING("mesa: card PRIME host died before boot %d time(s) - falling back to llvmpipe",
                             fails);
+                mesa_rejected_card=mesa_host_card;
                 mesa_prime_resolved = MESA_PRIME_LLVM;
                 mesa_prime_gen++;
                 mesa_prime_boot_fails = 0;
@@ -1118,7 +1123,7 @@ static int mesa_ensure_prime(void) {
         gpu_core_refresh();
         for (int i = 0; i < gpu_get_device_count(); i++) {
             struct gpu_device *d = gpu_get_device(i);
-            if (d && (d->flags & GPU_DEV_FLAG_BOUND) && strcmp(d->driver, "simpledrm") != 0) {
+            if (d && (d->flags & GPU_DEV_FLAG_BOUND) && strcmp(d->driver, "simpledrm") != 0 && i+1!=mesa_rejected_card) {
                 mesa_prime_resolved = i + 1;
                 break;
             }
@@ -1131,7 +1136,7 @@ static int mesa_ensure_prime(void) {
             struct gpu_device *d = gpu_get_device(i);
             if (!d || !(d->flags & GPU_DEV_FLAG_BOUND) || strcmp(d->driver, "simpledrm") == 0) continue;
             if (++slot == mesa_prime_sel) {
-                mesa_prime_resolved = i + 1;
+                if (i+1!=mesa_rejected_card) mesa_prime_resolved = i + 1;
                 break;
             }
         }
@@ -1173,7 +1178,16 @@ void mesa_retire_pinned_host(void) {
 
 int mesa_start(void) {
     if (mesa_host_pid) {
-        if (mesa_host_gen == mesa_prime_gen) return GPU_OK;
+        if (mesa_host_gen == mesa_prime_gen) {
+            uint64_t start=sys_monotonic_ns();
+            while (mesa_host_pid && !mesa_boot_done && !mesa_failed_v) {
+                if ((sys_monotonic_ns()-start)/1000000ULL>MESA_HOST_BOOT_MS) return GPU_ERR_TIMEOUT;
+                scheduler_sleep_ms(20);
+            }
+            if (mesa_failed_v && mesa_host_pid) mesa_host_kill();
+            return mesa_ready()?GPU_OK:GPU_ERR_NO_TRANSLATOR;
+        }
+        if (host_pinned) return GPU_ERR_BUSY;
         uint64_t tw = sys_monotonic_ns();
         bool killed = false;
         while (mesa_host_pid) {
@@ -1203,11 +1217,12 @@ int mesa_start(void) {
     }
     if (!mesa_attached) return mesa_failed_v ? GPU_ERR_NO_TRANSLATOR : GPU_ERR_TIMEOUT;
     t0 = sys_monotonic_ns();
-    while (!mesa_boot_done && mesa_host_pid) {
+    while (!mesa_boot_done && !mesa_failed_v && mesa_host_pid) {
         scheduler_sleep_ms(20);
         if ((sys_monotonic_ns() - t0) / 1000000ULL > MESA_HOST_BOOT_MS) return GPU_ERR_TIMEOUT;
     }
-    return mesa_boot_done ? GPU_OK : GPU_ERR_TIMEOUT;
+    if (mesa_failed_v && mesa_host_pid) mesa_host_kill();
+    return mesa_boot_done ? GPU_OK : (mesa_failed_v?GPU_ERR_NO_TRANSLATOR:GPU_ERR_TIMEOUT);
 }
 
 bool mesa_ready(void) { return mesa_host_pid != 0 && mesa_boot_done; }
@@ -1215,7 +1230,7 @@ bool mesa_failed(void) { return mesa_failed_v; }
 bool mesa_boot_ok(void) { return mesa_boot_done; }
 const char *mesa_renderer(void) { return mesa_info_v.renderer; }
 
-void mesa_prime_refresh(void) { mesa_ensure_prime(); }
+void mesa_prime_refresh(void) { mesa_rejected_card=0;mesa_prime_boot_fails=0;mesa_ensure_prime(); }
 
 int mesa_prime_count(void) {
     gpu_core_refresh();
@@ -1242,7 +1257,9 @@ const char *mesa_prime_card(int idx) {
 int mesa_prime_set(int sel) {
     if (sel < -1 || sel >= mesa_prime_count()) return GPU_ERR_PARAM;
     if (sel == mesa_prime_sel) return GPU_OK;
+    if (host_pinned) return GPU_ERR_BUSY;
     mesa_prime_sel = sel;
+    mesa_rejected_card=0;mesa_prime_boot_fails=0;
     mesa_ensure_prime();
     return GPU_OK;
 }
@@ -1320,6 +1337,7 @@ int mesa_pix_write(uint32_t pix_seq, uint32_t off, const void *data, uint32_t le
 uint32_t mesa_pix_seq(void) { return mesa_pix_seq_v; }
 uint8_t *mesa_pix_data(void) { return mesa_pix; }
 uint32_t mesa_pix_len(void) { return mesa_pix_len_v; }
+bool mesa_pix_complete(uint32_t bytes) { return bytes && bytes==mesa_pix_len_v && bytes==mesa_pix_done; }
 int mesa_host_info(struct mesa_host_info *out) {
     if (!out) return GPU_ERR_PARAM;
     memcpy(out, &mesa_info_v, sizeof(*out));
@@ -1335,44 +1353,34 @@ static void mesa_boot_complete(const struct mesa_done_hdr *h, const uint8_t *dat
     if (sizeof(*h) + (size_t)rets * 8 > len) return;
     const uint8_t *outs = p + (size_t)rets * 8;
     uint32_t remain = len - sizeof(*h) - rets * 8;
-    uint64_t first8 = 0;
-    if (remain >= 8) memcpy(&first8, outs, 8);
-    LOG_INFO("mesa dbg: rets=%u bytes=%u remain=%u outs0=%02x%02x%02x%02x outs4=%02x%02x%02x%02x vend=%.28s rend=%.28s",
-             h->rets, h->bytes, remain,
-             (unsigned)(first8 >> 0) & 0xFF, (unsigned)(first8 >> 8) & 0xFF,
-             (unsigned)(first8 >> 16) & 0xFF, (unsigned)(first8 >> 24) & 0xFF,
-             (unsigned)(first8 >> 32) & 0xFF, (unsigned)(first8 >> 40) & 0xFF,
-             (unsigned)(first8 >> 48) & 0xFF, (unsigned)(first8 >> 56) & 0xFF,
-             remain > 8 + 256 ? (const char *)outs + 8 : "",
-             remain > 8 + 512 ? (const char *)outs + 8 + 256 : "");
-    uint32_t off = 0;
-    uint32_t maj = 0, min = 0;
-    for (int k = 0; k < 2 && off + 4 <= remain; k++, off += 4) {
-        uint32_t v;
-        memcpy(&v, outs + off, 4);
-        if (k == 0) maj = v;
-        if (k == 1) min = v;
-    }
-    static char vendor[128];
-    static char renderer_s[128];
-    if (off + 256 <= remain) {
-        memcpy(vendor, outs + off, 128);
-        vendor[127] = 0;
-    }
-    if (off + 256 + 256 <= remain) {
-        memcpy(renderer_s, outs + off + 256, 128);
-        renderer_s[127] = 0;
-    }
+    uint32_t base=mesa_host_card>0?2u:0u;
+    if (h->status || rets<base+7 || remain<520) goto invalid;
+    uint64_t handles[7]={0};
+    memcpy(handles,p,(size_t)(base+5)*8);
+    if ((base && ((int32_t)handles[0]<0 || !handles[1])) ||
+        !handles[base] || !handles[base+1] || !handles[base+2] ||
+        !handles[base+3] || !handles[base+4]) goto invalid;
+    uint32_t maj=0,min=0;
+    memcpy(&maj,outs,4);memcpy(&min,outs+4,4);
+    char vendor[128]={0},renderer_s[128]={0};
+    memcpy(vendor,outs+8,127);memcpy(renderer_s,outs+264,127);
+    if (!maj || !vendor[0] || !renderer_s[0]) goto invalid;
+    bool software=strstr(renderer_s,"llvmpipe") || strstr(renderer_s,"softpipe");
+    if (base?software:!strstr(renderer_s,"llvmpipe")) goto invalid;
     uint32_t keep = rets < MESA_MAX_CALLS ? rets : MESA_MAX_CALLS;
     memcpy(mesa_boot_rets, p, (size_t)keep * 8);
     __atomic_store_n(&mesa_boot_nrets, keep, __ATOMIC_RELEASE);
     mesa_info_v.gl_ok = 1;
-    mesa_info_v.vk_ok = 1;
+    mesa_info_v.vk_ok = 0;
     snprintf(mesa_info_v.renderer, sizeof(mesa_info_v.renderer), "EGL %u.%u %s / %s", maj, min,
              vendor, renderer_s);
     strncpy(mesa_info_v.env, mesa_env, sizeof(mesa_info_v.env) - 1);
     mesa_boot_done = true;
     LOG_INFO("mesa: context ready - EGL %u.%u, renderer: %s", maj, min, renderer_s);
+    return;
+invalid:
+    mesa_failed_v=true;
+    LOG_WARNING("mesa: EGL bootstrap failed for selected backend");
 }
 
 int mesa_frame_complete(int dev_idx, uint32_t slot_seq, uint32_t seq, const uint8_t *data,
@@ -1479,6 +1487,25 @@ int mesa_frame_complete(int dev_idx, uint32_t slot_seq, uint32_t seq, const uint
 }
 
 bool mesa_host_pid_get(void) { return mesa_host_pid != 0; }
+
+bool mesa_host_authorized(void) {
+    struct process *p=proc_current();
+    if (!p || p->abi!=PROC_ABI_LINUX) return false;
+    /* proc_spawn_abi may schedule the new process before returning its reference. */
+    for (unsigned retry=0;retry<1000;retry++) {
+        uint64_t f=spin_lock_irqsave(&mesa_host_proc_lock);
+        bool ok=mesa_host_proc==p;
+        bool starting=mesa_host_starting && !mesa_host_proc;
+        spin_unlock_irqrestore(&mesa_host_proc_lock,f);
+        if (ok || !starting) return ok;
+        scheduler_sleep_ms(1);
+    }
+    return false;
+}
+
+int mesa_host_device(void) {
+    return mesa_host_card>0?mesa_host_card-1:GPU_SOFTWARE_DEVICE;
+}
 
 void mesa_host_attached(void) {
     mesa_attached = true;
@@ -1630,6 +1657,16 @@ int mesa_dc_run(struct mesa_dc *d, uint64_t *rets, int max_rets, void *outs, uin
     mesa_dcr.seq = 0;
     __atomic_store_n(&mesa_dcr.busy, 0, __ATOMIC_RELEASE);
     return r;
+}
+
+bool mesa_surface_context(struct mesa_card_ctx *out) {
+    if (!out || !mesa_ready()) return false;
+    if (mesa_host_card>=1) return mesa_card_context(out);
+    if (__atomic_load_n(&mesa_boot_nrets,__ATOMIC_ACQUIRE)<5 || !mesa_boot_rets[0] ||
+        !mesa_boot_rets[1] || !mesa_boot_rets[2] || !mesa_boot_rets[3] || !mesa_boot_rets[4] ||
+        !strstr(mesa_info_v.renderer,"llvmpipe")) return false;
+    *out=(struct mesa_card_ctx){.dev_idx=GPU_SOFTWARE_DEVICE,.drm_fd=-1,.dpy=mesa_boot_rets[0],.ctx=mesa_boot_rets[3]};
+    return true;
 }
 
 bool mesa_card_context(struct mesa_card_ctx *out) {

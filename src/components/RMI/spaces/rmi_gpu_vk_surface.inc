@@ -19,8 +19,9 @@ static int vk_surface_owner(void) {
 static int vr_open(void *ctx,const rmi_value_t *a,int n,rmi_value_t *ret,int cap) {
     (void)ctx;
     int r=vk_surface_args(a,n,4,ret,cap,5);if (r) return r;
-    if (a[0].u.i!=1 || a[3].u.i!=1 || a[1].u.i<0 || a[1].u.i>=GPU_DEVICE_MAX ||
-        a[2].u.i<0 || a[2].u.i>=GPU_MON_MAX) return RMI_ERR_INVAL;
+    if (a[0].u.i!=1 || a[3].u.i!=1 ||
+        !((a[1].u.i==-1 && a[2].u.i==-1) || (a[1].u.i>=0 && a[1].u.i<GPU_DEVICE_MAX &&
+          a[2].u.i>=0 && a[2].u.i<GPU_MON_MAX))) return RMI_ERR_INVAL;
     int owner=vk_surface_owner();if (owner<=0) return RMI_ERR_ACCESS;
     int64_t session;int w,h;
     r=gpu_vk_surface_open(owner,(int)a[1].u.i,(int)a[2].u.i,&session,&w,&h);
@@ -110,6 +111,60 @@ static int vr_draw(void *ctx,const rmi_value_t *a,int n,rmi_value_t *ret,int cap
     int owner=vk_surface_owner();if(owner<=0)return RMI_ERR_ACCESS;
     int r=gpu_vk_cmd_draw(owner,a[0].u.i,a[1].u.i,a[2].u.i,(uint32_t)a[3].u.i,(uint32_t)a[4].u.i,a[5].u.b.data,a[5].u.b.len);
     return r?vk_surface_err(r):ret_int(ret,cap,0);
+}
+static int vr_pipeline_spirv(void *ctx,const rmi_value_t *a,int n,rmi_value_t *ret,int cap) {
+    (void)ctx;
+    if(!a || n!=5 || a[0].type!=RMI_INT || a[0].u.i<=0 || a[1].type!=RMI_BYTES || a[2].type!=RMI_BYTES ||
+       a[3].type!=RMI_INT || a[4].type!=RMI_INT || a[3].u.i<0 || a[4].u.i<0 || a[3].u.i>64 || a[4].u.i>64) return RMI_ERR_INVAL;
+    if(!ret || cap<1)return RMI_ERR_TOOBIG;
+    int owner=vk_surface_owner();if(owner<=0)return RMI_ERR_ACCESS;
+    int64_t pipeline;int r=gpu_vk_pipeline_create_spirv(owner,a[0].u.i,a[1].u.b.data,a[1].u.b.len,a[2].u.b.data,
+        a[2].u.b.len,(uint32_t)a[3].u.i,(uint32_t)a[4].u.i,&pipeline);
+    return r?vk_surface_err(r):ret_int(ret,cap,pipeline);
+}
+static int vr_pipeline_texture(void *ctx,const rmi_value_t *a,int n,rmi_value_t *ret,int cap) {
+    (void)ctx;int r=vk_surface_args(a,n,3,ret,cap,1);if(r)return r;
+    if(a[0].u.i<=0||a[1].u.i<=0||a[1].u.i>UINT32_MAX||a[2].u.i<=0||a[2].u.i>UINT32_MAX)return RMI_ERR_INVAL;
+    int owner=vk_surface_owner();if(owner<=0)return RMI_ERR_ACCESS;
+    int64_t p;r=gpu_vk_pipeline_create_texture(owner,a[0].u.i,(uint32_t)a[1].u.i,(uint32_t)a[2].u.i,&p);
+    return r?vk_surface_err(r):ret_int(ret,cap,p);
+}
+static int vr_upload_texture(void *ctx,const rmi_value_t *a,int n,rmi_value_t *ret,int cap) {
+    (void)ctx;if(!a||n!=3||a[2].type!=RMI_BYTES||a[0].type!=RMI_INT||a[1].type!=RMI_INT||a[0].u.i<=0||a[1].u.i<=0)return RMI_ERR_INVAL;
+    if(!ret||cap<1)return RMI_ERR_TOOBIG;
+    int owner=vk_surface_owner();if(owner<=0)return RMI_ERR_ACCESS;
+    int r=gpu_vk_cmd_upload_texture(owner,a[0].u.i,a[1].u.i,a[2].u.b.data,a[2].u.b.len);
+    return r?vk_surface_err(r):ret_int(ret,cap,0);
+}
+static int vr_upload_indices(void *ctx,const rmi_value_t *a,int n,rmi_value_t *ret,int cap) {
+    (void)ctx;if(!a||n!=4||a[3].type!=RMI_BYTES)return RMI_ERR_INVAL;
+    for(int i=0;i<3;++i)if(a[i].type!=RMI_INT)return RMI_ERR_INVAL;
+    if(a[0].u.i<=0||a[1].u.i<=0||(a[2].u.i!=0&&a[2].u.i!=1))return RMI_ERR_INVAL;
+    if(!ret||cap<1)return RMI_ERR_TOOBIG;
+    int owner=vk_surface_owner();if(owner<=0)return RMI_ERR_ACCESS;
+    int r=gpu_vk_cmd_upload_indices(owner,a[0].u.i,a[1].u.i,(uint32_t)a[2].u.i,a[3].u.b.data,a[3].u.b.len);
+    return r?vk_surface_err(r):ret_int(ret,cap,0);
+}
+static int vr_draw_extended(const rmi_value_t *a,int n,rmi_value_t *ret,int cap,bool indexed) {
+    if(!a||n!=(indexed?9:8)||a[n-1].type!=RMI_BYTES)return RMI_ERR_INVAL;
+    for(int i=0;i<n-1;++i)if(a[i].type!=RMI_INT)return RMI_ERR_INVAL;
+    for(int i=0;i<3;++i)if(a[i].u.i<=0)return RMI_ERR_INVAL;
+    for(int i=3;i<n-1;++i){
+        if(indexed&&i==5){if(a[i].u.i<INT32_MIN||a[i].u.i>INT32_MAX)return RMI_ERR_INVAL;}
+        else if(a[i].u.i<0||a[i].u.i>UINT32_MAX)return RMI_ERR_INVAL;
+    }
+    if(!ret||cap<1)return RMI_ERR_TOOBIG;
+    int owner=vk_surface_owner();if(owner<=0)return RMI_ERR_ACCESS;
+    int r;
+    if(indexed)r=gpu_vk_cmd_draw_indexed(owner,a[0].u.i,a[1].u.i,a[2].u.i,(uint32_t)a[3].u.i,(uint32_t)a[4].u.i,(int32_t)a[5].u.i,(uint32_t)a[6].u.i,(uint32_t)a[7].u.i,a[8].u.b.data,a[8].u.b.len);
+    else r=gpu_vk_cmd_draw_instanced(owner,a[0].u.i,a[1].u.i,a[2].u.i,(uint32_t)a[3].u.i,(uint32_t)a[4].u.i,(uint32_t)a[5].u.i,(uint32_t)a[6].u.i,a[7].u.b.data,a[7].u.b.len);
+    return r?vk_surface_err(r):ret_int(ret,cap,0);
+}
+static int vr_draw_instanced(void *ctx,const rmi_value_t *a,int n,rmi_value_t *ret,int cap) {
+    (void)ctx;return vr_draw_extended(a,n,ret,cap,false);
+}
+static int vr_draw_indexed(void *ctx,const rmi_value_t *a,int n,rmi_value_t *ret,int cap) {
+    (void)ctx;return vr_draw_extended(a,n,ret,cap,true);
 }
 #define VK_RMI_TWO(wrapper,fn) \
 static int wrapper(void *ctx,const rmi_value_t *a,int n,rmi_value_t *ret,int cap) { \
@@ -211,7 +266,13 @@ poison:
     kfree(out);
     return vk_surface_err(r);
 }
+#include "rmi_gpu_vk_shader.inc"
+#include "rmi_gpu_vk_query.inc"
+#include "rmi_gpu_vk_pipeline_state.inc"
 #define VK_SURFACE_RMI_SYMS \
+    VK_PIPELINE_STATE_RMI_SYMS \
+    VK_QUERY_RMI_SYMS \
+    RMI_FUNC_DEF("vk_surface_shader_object",RMI_ACCESS_PUBLIC_RW,vr_shader_object,NULL,"(session:int,code:bytes|object:int)->int[]"), \
     RMI_FUNC_DEF("vk_surface_query_graph",RMI_ACCESS_PUBLIC_RW,vr_query_graph,NULL,"(session:int,name:str,args:bytes,payload:bytes)->bytes"), \
     RMI_FUNC_DEF("vk_surface_open",RMI_ACCESS_PUBLIC_RW,vr_open,NULL,"(version:int,dev:int,monitor:int,fullscreen:int)->(session:int,width:int,height:int,format:int,count:int)"), \
     RMI_FUNC_DEF("vk_surface_acquire",RMI_ACCESS_PUBLIC_RW,vr_acquire,NULL,"(session:int)->(image:int,index:int)"), \
@@ -224,6 +285,12 @@ poison:
     RMI_FUNC_DEF("vk_surface_cmd_upload_vertices",RMI_ACCESS_PUBLIC_RW,vr_upload,NULL,"(session:int,cmd:int,vertices:bytes)->int"), \
     RMI_FUNC_DEF("vk_surface_cmd_begin_render_pass",RMI_ACCESS_PUBLIC_RW,vr_render_begin,NULL,"(session:int,cmd:int,pipeline:int,clear_rgba:int)->int"), \
     RMI_FUNC_DEF("vk_surface_cmd_draw",RMI_ACCESS_PUBLIC_RW,vr_draw,NULL,"(session:int,cmd:int,pipeline:int,first:int,count:int,matrix:bytes)->int"), \
+    RMI_FUNC_DEF("vk_surface_pipeline_create_spirv",RMI_ACCESS_PUBLIC_RW,vr_pipeline_spirv,NULL,"(session:int,vertex:bytes,fragment:bytes,width:int,height:int)->pipeline:int"), \
+    RMI_FUNC_DEF("vk_surface_pipeline_create_texture",RMI_ACCESS_PUBLIC_RW,vr_pipeline_texture,NULL,"(session:int,width:int,height:int)->pipeline:int"), \
+    RMI_FUNC_DEF("vk_surface_cmd_upload_texture",RMI_ACCESS_PUBLIC_RW,vr_upload_texture,NULL,"(session:int,cmd:int,rgba8:bytes)->int"), \
+    RMI_FUNC_DEF("vk_surface_cmd_upload_indices",RMI_ACCESS_PUBLIC_RW,vr_upload_indices,NULL,"(session:int,cmd:int,index_type:int,indices:bytes)->int"), \
+    RMI_FUNC_DEF("vk_surface_cmd_draw_instanced",RMI_ACCESS_PUBLIC_RW,vr_draw_instanced,NULL,"(session:int,cmd:int,pipeline:int,first:int,count:int,instances:int,first_instance:int,matrix:bytes)->int"), \
+    RMI_FUNC_DEF("vk_surface_cmd_draw_indexed",RMI_ACCESS_PUBLIC_RW,vr_draw_indexed,NULL,"(session:int,cmd:int,pipeline:int,first:int,count:int,vertex_offset:int,instances:int,first_instance:int,matrix:bytes)->int"), \
     RMI_FUNC_DEF("vk_surface_cmd_end_render_pass",RMI_ACCESS_PUBLIC_RW,vr_render_end,NULL,"(session:int,cmd:int)->int"), \
     RMI_FUNC_DEF("vk_surface_cmd_end",RMI_ACCESS_PUBLIC_RW,vr_end,NULL,"(session:int,cmd:int)->int"), \
     RMI_FUNC_DEF("vk_surface_queue_submit",RMI_ACCESS_PUBLIC_RW,vr_submit,NULL,"(session:int,cmd:int)->int"), \

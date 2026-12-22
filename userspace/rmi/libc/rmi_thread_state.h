@@ -26,6 +26,9 @@ struct rmi_thread_state {
     char *strtok_next;
     struct tm tm_buf;
     struct rmi_once_call *once_calls;
+    struct rmi_gl_context *gl_current;
+    uint32_t egl_error, egl_api;
+    uintptr_t egl_context, egl_surface;
     unsigned char cxx_eh_globals[16] __attribute__((aligned(16)));
 };
 

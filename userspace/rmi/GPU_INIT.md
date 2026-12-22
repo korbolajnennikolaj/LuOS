@@ -43,3 +43,34 @@ Host regressions: `sh tests/host/gpu_init.sh` exercises the RMI adapters and
 probe state/ordering with fake LKPI/firmware and a host-safe lock shim; the
 registration checks ensure the two administrative methods are private. It
 does not execute GPU drivers or require a monitor.
+
+## User rendering before hardware initialization
+
+A native application can explicitly request software presentation by opening a
+GL or Vulkan surface with device and monitor both `-1`. No enumerated DRM
+device or monitor is needed; a live LuOS console framebuffer is required.
+The Mesa service uses a private software command ring, which is not an
+enumerated DRM card. The normal application still runs through the RMI ABI.
+
+With PRIME set to `auto` and no bound hardware card, Mesa uses its
+surfaceless llvmpipe EGL backend and the lavapipe Vulkan ICD. GL surfaces
+report path 3 (CPU readback and framebuffer copy), not the GPU DMA-BUF
+zero-copy paths 1/2. Vulkan software surfaces have ordinary BGRA8 images
+and a private synchronized readback allocation. A missing software ICD,
+EGL context, or framebuffer is an error rather than simulated output.
+
+To choose software explicitly when a card is already bound, close the
+managed surface and run `gpu-prime llvm` in the kernel shell. To return to
+card selection, close the software surface and choose `gpu-prime auto`,
+or the requested card's PRIME slot. A hardware surface names an actual
+compatible active device and monitor. Reprobing the stack revokes the
+managed surface and refreshes the renderer selection. The app must reopen
+its surface and recreate its resources; native GL/Vulkan handles are never
+migrated into a replacement renderer process. A card which fails Mesa
+bootstrap twice is excluded from automatic selection until reprobe or PRIME
+reselection. Hardware rendering is not implied by a successful driver bind.
+
+The GPU transport node `/dev/gpu` is exclusive to the exact kernel-spawned
+Mesa service process. User applications use checked RMI surface operations;
+they cannot impersonate the service, access its raw command frames or publish
+synthetic completion and pixel packets.

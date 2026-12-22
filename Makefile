@@ -196,6 +196,13 @@ RMI_LIBC = userspace/rmi/libc/librmi.a
 RMI_HELLO = examples/rmi/rootfs/hello
 RMI_SCANOUT = examples/rmi/rootfs/scanout_triangle
 RMI_SURFACES = $(addprefix examples/rmi/rootfs/,gl_surface_triangle vk_surface vk_surface_draw vk_surface_ir)
+RMI_GL_VK_TESTS = egl_standard_test gl_standard_test gpu_surface_ownership_test \
+                   vk_surface_draw_indexed vk_surface_draw_indexed_variants vk_surface_draw_indexed_standard \
+                   vk_physical_query_test vk_device_resources_test vk_transfer_contract \
+                   vk_descriptor_test vk_uniform_draw_test vk_sync_test
+ifeq ($(INITFS_PROFILE),tests)
+RMI_SURFACES += $(addprefix examples/rmi/rootfs/,$(RMI_GL_VK_TESTS))
+endif
 RMI_SERVANT = examples/rmi/rootfs/rmi-script-servant
 
 $(RMI_LIBC): FORCE
@@ -209,7 +216,7 @@ $(RMI_SCANOUT): userspace/rmi/examples/scanout_triangle.c $(RMI_LIBC)
 	@$(MAKE) -C userspace/rmi/examples scanout_triangle
 	@cp userspace/rmi/examples/scanout_triangle $@
 
-$(RMI_SURFACES): examples/rmi/rootfs/%: userspace/rmi/examples/%.c $(RMI_LIBC)
+$(RMI_SURFACES): examples/rmi/rootfs/%: userspace/rmi/examples/%.c $(RMI_LIBC) $(wildcard userspace/rmi/libc/include/rmi/vk_*.h userspace/rmi/libc/include/rmi/gl_*.h userspace/rmi/libc/include/rmi/egl_*.h userspace/rmi/libc/include/vulkan/*.h userspace/rmi/libc/include/vk_video/*.h userspace/rmi/tests/vk_spirv/*.h)
 	@$(MAKE) -C userspace/rmi/examples $*
 	@cp userspace/rmi/examples/$* $@
 
@@ -222,7 +229,7 @@ $(RMI_SERVANT): $(SCRIPT_RUNTIME)
 $(SCRIPT_RUNTIME): FORCE
 	@$(MAKE) -C $(SCRIPT_DIR)
 
-$(INITFS_DEFAULT): userspace/sysroot/mkinitfs.py userspace/sysroot/vbios.py userspace/sysroot/firmware.list userspace/mesa/mesa_host.c $(VBIOS_FILES) $(RMI_HELLO) $(RMI_SERVANT) $(RMI_SCANOUT) $(RMI_SURFACES)
+$(INITFS_DEFAULT): userspace/sysroot/mkinitfs.py userspace/sysroot/vbios.py userspace/sysroot/firmware.list userspace/mesa/mesa_host.c userspace/mesa/LICENSE-SPIRV-Tools $(VBIOS_FILES) $(RMI_HELLO) $(RMI_SERVANT) $(RMI_SCANOUT) $(RMI_SURFACES)
 	@mkdir -p $(dir $@)
 	@echo "[FS]  Built-in filesystem ($(INITFS_PROFILE), firmware: $(or $(INITFS_FW_TAG),none)) from Ubuntu packages -> $@"
 	@echo "[FS]  Firmware groups are packed into one compressed /lib/firmware.zip in the image, read on the fly"

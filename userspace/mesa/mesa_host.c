@@ -12,6 +12,36 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#ifdef LUOS_SPIRV_TOOLS
+#include <spirv-tools/libspirv.h>
+#endif
+
+/* The trusted kernel also restricts stage/interface/capabilities and declared
+ * resources. This validation is a second, independent SPIR-V/Vulkan check.
+ * A host built without SPIRV-Tools cannot admit arbitrary shader modules. */
+static unsigned long luosValidateShaderSpirv(const uint32_t *words,uint32_t word_count) {
+#ifdef LUOS_SPIRV_TOOLS
+    if (!words || word_count<5 || word_count>1024 ||
+        words[0]!=0x07230203u || words[1]!=0x00010000u ||
+        !words[3] || words[3]>256 || words[4]) return 0;
+    spv_context ctx=spvContextCreate(SPV_ENV_VULKAN_1_0);
+    if (!ctx) return 0;
+    spv_validator_options opts=spvValidatorOptionsCreate();
+    if (!opts) { spvContextDestroy(ctx); return 0; }
+    spvValidatorOptionsSetUniversalLimit(opts,spv_validator_limit_max_id_bound,256);
+    spv_const_binary_t binary={words,word_count};
+    spv_diagnostic diagnostic=NULL;
+    spv_result_t status=spvValidateWithOptions(ctx,opts,&binary,&diagnostic);
+    if (diagnostic) spvDiagnosticDestroy(diagnostic);
+    spvValidatorOptionsDestroy(opts);
+    spvContextDestroy(ctx);
+    return status==SPV_SUCCESS?1ul:0ul;
+#else
+    (void)words;(void)word_count;
+    return 0;
+#endif
+}
+
 
 #define MESA_FRAME_MAGIC 0x4C584D46u
 #define MESA_ACLS_INT 0
@@ -263,6 +293,7 @@ static void open_libs(void) {
 }
 
 static void *resolve(const char *name) {
+    if (!strcmp(name,"luosValidateShaderSpirv")) return (void *)luosValidateShaderSpirv;
     void *fn = NULL;
     if (p_eglGetProcAddress && (name[0] == 'g' && name[1] == 'l')) {
         fn = p_eglGetProcAddress(name);

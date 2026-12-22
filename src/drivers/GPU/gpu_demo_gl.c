@@ -467,6 +467,27 @@ fail:
     return GLS_ERR;
 }
 
+/* Renderbuffer-only FBO: no private texture name can be guessed by a client. */
+static int gls_software_setup(struct gls *g,gpu_present *pt,struct gls_zc *z,uint64_t dpy) {
+    z->dpy=dpy; z->w=pt->fb_w; z->h=pt->fb_h;
+    if (gls_gen(g,GPU_CMD_GL_GEN_RENDERBUFFERS,&z->rb[0]) ||
+        gls_one(g,GPU_CMD_GL_BIND_RENDERBUFFER,GLS_A(GL_RENDERBUFFER,z->rb[0])) ||
+        gls_one(g,GPU_CMD_GL_RENDERBUFFER_STORAGE,GLS_A(GL_RENDERBUFFER,GL_RGBA8,z->w,z->h)) ||
+        gls_gen(g,GPU_CMD_GL_GEN_RENDERBUFFERS,&z->depth) ||
+        gls_one(g,GPU_CMD_GL_BIND_RENDERBUFFER,GLS_A(GL_RENDERBUFFER,z->depth)) ||
+        gls_one(g,GPU_CMD_GL_RENDERBUFFER_STORAGE,GLS_A(GL_RENDERBUFFER,GL_DEPTH24_STENCIL8,z->w,z->h)) ||
+        gls_gen(g,GPU_CMD_GL_GEN_FRAMEBUFFERS,&z->fbo[0]) ||
+        gls_one(g,GPU_CMD_GL_BIND_FRAMEBUFFER,GLS_A(GL_FRAMEBUFFER,z->fbo[0])) ||
+        gls_one(g,GPU_CMD_GL_FRAMEBUFFER_RENDERBUFFER,GLS_A(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_RENDERBUFFER,z->rb[0])) ||
+        gls_one(g,GPU_CMD_GL_FRAMEBUFFER_RENDERBUFFER,GLS_A(GL_FRAMEBUFFER,GL_DEPTH_STENCIL_ATTACHMENT,GL_RENDERBUFFER,z->depth)) ||
+        gls_res(g,GPU_CMD_GL_CHECK_FRAMEBUFFER_STATUS,GLS_A(GL_FRAMEBUFFER),NULL,0,8) ||
+        gls_ret32(g)!=GL_FRAMEBUFFER_COMPLETE ||
+        gls_one(g,GPU_CMD_GL_VIEWPORT,GLS_A(0,0,z->w,z->h)) ||
+        gls_check(g,"software framebuffer")) return GLS_ERR;
+    z->n=1;
+    return GLS_OK;
+}
+
 static int gls_zc_bind(struct gls *g, gpu_present *pt, struct gls_zc *z) {
     if (pt->lease_card && gpu_present_zc_acquire(pt, z->slot[z->cur])) {
         gls_fail(g, "scanout acquire");
@@ -488,6 +509,14 @@ static int gls_zc_finish(struct gls *g, gpu_present *pt, struct gls_zc *z) {
 }
 
 static int gls_zc_show(struct gls *g, gpu_present *pt, struct gls_zc *z) {
+    if (pt->software) {
+        if (gls_put(g,GPU_CMD_GL_BIND_FRAMEBUFFER,GLS_A(GL_READ_FRAMEBUFFER,z->fbo[0]),NULL,0) ||
+            gls_put(g,GPU_CMD_GL_READ_BUFFER,GLS_A(GL_COLOR_ATTACHMENT0),NULL,0) ||
+            gls_readback(g,z->w,z->h) || gls_check(g,"software readback") ||
+            !mesa_pix_complete(z->w*z->h*4u) ||
+            gpu_present_software_frame(pt,(const uint32_t *)mesa_pix_data(),true)) return GLS_ERR;
+        return GLS_OK;
+    }
     if (z->copy) {
         if (gls_put(g, GPU_CMD_GL_BIND_FRAMEBUFFER, GLS_A(GL_READ_FRAMEBUFFER, z->rfbo), NULL, 0)) return GLS_ERR;
         if (gls_put(g, GPU_CMD_GL_BIND_FRAMEBUFFER, GLS_A(GL_DRAW_FRAMEBUFFER, z->fbo[z->cur]), NULL, 0))
@@ -513,6 +542,8 @@ static struct {
     int pid;
     bool reset_host;
     bool surface, acquired, scissor, srgb;
+    bool compatibility, in_begin;
+    uint32_t pending_error;
     uint32_t draw_fbo, read_fbo, bound_rb;
     uint32_t app_fbo[64], app_rb[64];
 } lease;
@@ -533,7 +564,7 @@ static bool lease_context(bool create) {
     if (create) {
         uint32_t end = 0x3038; /* EGL_NONE */
         uint32_t off = lease.surface ?
-            mesa_dc_in(d,gpu_gl_surface_context_attrs,sizeof(gpu_gl_surface_context_attrs)) :
+            mesa_dc_in(d,lease.compatibility?gpu_gl_surface_compat_attrs:gpu_gl_surface_context_attrs,sizeof(gpu_gl_surface_context_attrs)) :
             mesa_dc_in(d,&end,sizeof(end));
         a = mesa_dc_call(d, "eglCreateContext", 4, (uint64_t[]){lease.dpy,0,0,off}, 1u<<3, 0);
         b = mesa_dc_call(d, "eglMakeCurrent", 4, (uint64_t[]){lease.dpy,0,0,0}, 0, 1u<<3);
@@ -550,6 +581,7 @@ static bool lease_context(bool create) {
 
 static int lease_destroy(void) {
     struct gls *g = &lease.g;
+    if (lease.in_begin) lease.reset_host=true;
     int status = gpu_present_lease_close(&lease.pt);
     if (g->cl >= 0) {
         gpu_cmd_abort(g->cl); /* harmless if there is no unfinished CPU batch */
@@ -601,12 +633,12 @@ void gpu_scanout_drop(int owner) {
     leave_lease();
 }
 
-static int lease_open(int owner, int dev, int mon, bool surface, int64_t *handle, int *mode, int *w, int *h) {
+static int lease_open(int owner, int dev, int mon, bool surface, bool compatibility,int64_t *handle, int *mode, int *w, int *h) {
     static const char vs[] = "#version 120\nattribute vec2 pos; attribute vec4 col; varying vec4 c;"
         "void main(){c=col;gl_Position=vec4(pos,0.,1.);}";
     static const char fs[] = "#version 120\nvarying vec4 c; void main(){gl_FragColor=c;}";
     struct mesa_card_ctx mc;
-    if (owner <= 0 || !handle || !mode || !w || !h) return GPU_ERR_PARAM;
+    if (owner <= 0 || !handle || !mode || !w || !h || (!surface && dev<0)) return GPU_ERR_PARAM;
     enter_lease();
     if (lease.h || lease_serial == INT64_MAX) { leave_lease(); return GPU_ERR_BUSY; }
     memset(&lease.g, 0, sizeof(lease.g));
@@ -615,6 +647,7 @@ static int lease_open(int owner, int dev, int mon, bool surface, int64_t *handle
     lease.private_ctx = 0;
     lease.prog = lease.vbo = lease.vs = lease.fs = 0;
     lease.surface=surface;lease.acquired=lease.scissor=lease.srgb=false;
+    lease.compatibility=compatibility;lease.in_begin=false;lease.pending_error=0;
     lease.draw_fbo=lease.read_fbo=lease.bound_rb=0;
     memset(lease.app_fbo,0,sizeof(lease.app_fbo));memset(lease.app_rb,0,sizeof(lease.app_rb));
     lease.g.cl = -1;
@@ -622,8 +655,8 @@ static int lease_open(int owner, int dev, int mon, bool surface, int64_t *handle
     int rc = gpu_present_lease_open(&lease.pt, dev, mon);
     if (rc) goto fail;
     if ((rc = mesa_start()) || !mesa_pin_host(&lease.g.epoch)) { rc = GPU_ERR_UNSUPPORTED; goto fail; }
-    if (!mesa_card_context(&mc) || mc.dev_idx != dev) { rc = GPU_ERR_UNSUPPORTED; goto fail; }
-    lease.g.cl = gpu_client_open_exclusive(dev);
+    if (!mesa_surface_context(&mc) || mc.dev_idx != lease.pt.dev_idx) { rc = GPU_ERR_UNSUPPORTED; goto fail; }
+    lease.g.cl = gpu_client_open_exclusive(lease.pt.dev_idx);
     if (lease.g.cl < 0) { rc = lease.g.cl; goto fail; }
     struct gls *g = &lease.g;
     rc = GPU_ERR_UNSUPPORTED;
@@ -633,7 +666,7 @@ static int lease_open(int owner, int dev, int mon, bool surface, int64_t *handle
         /* Pointer offsets for GL vertex arrays/elements are safe only in a
          * real core profile (client-memory arrays are forbidden). */
         if (gls_res(g,GPU_CMD_GL_GET_INTEGERV,GLS_A(GL_CONTEXT_PROFILE_MASK,0),NULL,0,8) ||
-            g->rlen<4 || !(gls_ret32(g)&GL_CONTEXT_CORE_PROFILE_BIT) ||
+            g->rlen<4 || !(gls_ret32(g)&(compatibility?GL_CONTEXT_COMPATIBILITY_PROFILE_BIT:GL_CONTEXT_CORE_PROFILE_BIT)) ||
             gls_res(g,GPU_CMD_GL_GET_INTEGERV,GLS_A(GL_MAJOR_VERSION,0),NULL,0,8) ||
             g->rlen<4 || gls_ret32(g)<3) goto fail;
         bool version3=gls_ret32(g)==3;
@@ -645,7 +678,9 @@ static int lease_open(int owner, int dev, int mon, bool surface, int64_t *handle
             g->rlen<4 || gls_ret32(g)!=GL_LOSE_CONTEXT_ON_RESET ||
             gls_check(g,"GL context")) goto fail;
     }
-    if (gls_zc_setup(g, &lease.pt, &lease.z)) goto fail;
+    if (lease.pt.software) {
+        if (gls_software_setup(g,&lease.pt,&lease.z,lease.dpy)) goto fail;
+    } else if (gls_zc_setup(g, &lease.pt, &lease.z)) goto fail;
     if (surface && (gls_one(g,GPU_CMD_GL_BIND_RENDERBUFFER,GLS_A(GL_RENDERBUFFER,0)) ||
         gls_one(g,GPU_CMD_GL_BIND_FRAMEBUFFER,GLS_A(GL_FRAMEBUFFER,0)) || gls_check(g,"surface namespace"))) goto fail;
     if (!surface && (gls_shader(g, GL_VERTEX_SHADER, vs, &lease.vs) || gls_shader(g, GL_FRAGMENT_SHADER, fs, &lease.fs) ||
@@ -662,7 +697,7 @@ static int lease_open(int owner, int dev, int mon, bool surface, int64_t *handle
     if (!task_create_ex("scanout-watch", lease_watch, (void *)(uintptr_t)lease.h, PRIO_DEFAULT, -1, 64*1024)) {
         rc = GPU_ERR_NOMEM; goto fail;
     }
-    *handle = lease.h; *mode = lease.z.copy ? 2 : 1; *w = lease.z.w; *h = lease.z.h;
+    *handle = lease.h; *mode = lease.pt.software?3:(lease.z.copy ? 2 : 1); *w = lease.z.w; *h = lease.z.h;
     leave_lease();
     return GPU_OK;
 fail:
@@ -673,10 +708,13 @@ fail:
 }
 
 int gpu_scanout_open(int owner,int dev,int mon,int64_t *h,int *mode,int *w,int *height) {
-    return lease_open(owner,dev,mon,false,h,mode,w,height);
+    return lease_open(owner,dev,mon,false,false,h,mode,w,height);
 }
 int gpu_gl_surface_open(int owner,int dev,int mon,int64_t *h,int *mode,int *w,int *height) {
-    return lease_open(owner,dev,mon,true,h,mode,w,height);
+    return lease_open(owner,dev,mon,true,false,h,mode,w,height);
+}
+int gpu_gl_surface_open_profile(int owner,int dev,int mon,bool compatibility,int64_t *h,int *mode,int *w,int *height) {
+    return lease_open(owner,dev,mon,true,compatibility,h,mode,w,height);
 }
 
 static bool surface_owned(int owner,int64_t h) {
@@ -702,6 +740,7 @@ int gpu_gl_dma_session_enter(int owner,int64_t session,bool acquired,struct gpu_
     if (!surface_alive() || lease.reset_host || !lease.private_ctx) {
         int r=surface_broken();leave_lease();return r;
     }
+    if (lease.pt.software) {leave_lease();return GPU_ERR_UNSUPPORTED;}
     struct mesa_card_ctx mc;
     if (!mesa_card_context(&mc) || mc.dev_idx!=lease.pt.dev_idx || mc.dpy!=lease.dpy) {
         int r=surface_broken();leave_lease();return r;
@@ -751,7 +790,7 @@ int gpu_gl_surface_present(int owner,int64_t h) {
     enter_lease();
     int r=GPU_ERR_STATE;
     struct gls *g=&lease.g;
-    if (surface_owned(owner,h) && lease.acquired) {
+    if (surface_owned(owner,h) && lease.acquired && !lease.in_begin) {
         if (!surface_alive() || gpu_cmd_begin(g->cl) ||
             (lease.z.copy && lease.scissor && gls_put(g,GPU_CMD_GL_DISABLE,GLS_A(GL_SCISSOR_TEST),NULL,0)) ||
             (lease.z.copy && lease.srgb && gls_put(g,GPU_CMD_GL_DISABLE,GLS_A(GL_FRAMEBUFFER_SRGB),NULL,0)) ||
@@ -766,6 +805,29 @@ int gpu_gl_surface_present(int owner,int64_t h) {
 /* Guard the kernel-owned framebuffer/renderbuffer names. The RMI layer has
  * already proved the exact typed layout of each command; no public client
  * ID or unrestricted Mesa method is issued for this private session. */
+static uint32_t surface_buffer_binding(uint64_t target) {
+    switch(target) {
+    case GL_ARRAY_BUFFER:return GL_ARRAY_BUFFER_BINDING;
+    case GL_ELEMENT_ARRAY_BUFFER:return GL_ELEMENT_ARRAY_BUFFER_BINDING;
+    case GL_COPY_READ_BUFFER:return GL_COPY_READ_BUFFER_BINDING;
+    case GL_COPY_WRITE_BUFFER:return GL_COPY_WRITE_BUFFER_BINDING;
+    case GL_UNIFORM_BUFFER:return GL_UNIFORM_BUFFER_BINDING;
+    default:return 0;
+    }
+}
+static int surface_buffer_extent(struct gls *g,uint64_t target,uint64_t off,uint64_t bytes) {
+    uint32_t binding=surface_buffer_binding(target);
+    if(!binding) return GPU_ERR_PARAM;
+    if(gls_res(g,GPU_CMD_GL_GET_INTEGERV,GLS_A(binding,0),NULL,0,8)||g->rlen<4)
+        return GPU_ERR_DRM;
+    if(!gls_ret32(g)) return GPU_ERR_PARAM;
+    if(gls_res(g,GPU_CMD_GL_GET_BUFFER_PARAMETERI64V,GLS_A(target,GL_BUFFER_SIZE,0),NULL,0,8)||
+       g->rlen<8) return GPU_ERR_DRM;
+    uint64_t size=g->r64;
+    if(gls_check(g,"surface buffer extent")) return GPU_ERR_DRM;
+    return size<=INT64_MAX && off<=size && bytes<=size-off?GPU_OK:GPU_ERR_PARAM;
+}
+
 int gpu_gl_surface_command(int owner,int64_t h,uint16_t op,uint8_t argc,uint64_t *a,
     const void *payload,uint16_t plen,uint16_t cap,void *out,uint16_t *out_len) {
     if (!a || !out || !out_len || op<GPU_CMD_GL_FIRST || op>=GPU_CMD_GL_FIRST+GPU_CMD_GL_COUNT || cap<GPU_RESULT_HDR || cap>4096) return GPU_ERR_PARAM;
@@ -774,12 +836,71 @@ int gpu_gl_surface_command(int owner,int64_t h,uint16_t op,uint8_t argc,uint64_t
     struct gls *g=&lease.g;
     if (!surface_owned(owner,h) || !lease.acquired) goto done;
     if (!surface_alive()) {r=surface_broken();goto done;}
+    bool immediate = false, legacy = false;
     switch(op) {
+    case GPU_CMD_GL_COLOR3F: case GPU_CMD_GL_COLOR4F: case GPU_CMD_GL_COLOR3UB: case GPU_CMD_GL_COLOR4UB:
+    case GPU_CMD_GL_NORMAL3F: case GPU_CMD_GL_TEX_COORD1F: case GPU_CMD_GL_TEX_COORD2F:
+    case GPU_CMD_GL_TEX_COORD3F: case GPU_CMD_GL_TEX_COORD4F:
+    case GPU_CMD_GL_VERTEX2F: case GPU_CMD_GL_VERTEX3F: case GPU_CMD_GL_VERTEX4F:
+    case GPU_CMD_GL_VERTEX2D: case GPU_CMD_GL_VERTEX3D: case GPU_CMD_GL_VERTEX4D:
+        immediate = true; /* fall through */
+    case GPU_CMD_GL_MATRIX_MODE: case GPU_CMD_GL_LOAD_IDENTITY: case GPU_CMD_GL_PUSH_MATRIX:
+    case GPU_CMD_GL_POP_MATRIX: case GPU_CMD_GL_ROTATEF: case GPU_CMD_GL_ROTATED:
+    case GPU_CMD_GL_TRANSLATEF: case GPU_CMD_GL_TRANSLATED: case GPU_CMD_GL_SCALEF:
+    case GPU_CMD_GL_SCALED: case GPU_CMD_GL_FRUSTUM: case GPU_CMD_GL_ORTHO:
+    case GPU_CMD_GL_BEGIN: case GPU_CMD_GL_END: case GPU_CMD_GL_ALPHA_FUNC:
+    case GPU_CMD_GL_COLOR_MATERIAL: case GPU_CMD_GL_SHADE_MODEL:
+        legacy = true; break;
+    default:break;
+    }
+    if (legacy && !lease.compatibility) goto invalid;
+    if (op==GPU_CMD_GL_GET_ERROR) {
+        uint64_t error=lease.pending_error;
+        if (lease.in_begin && !error) error=GL_INVALID_OPERATION;
+        lease.pending_error=0;
+        if (cap-GPU_RESULT_HDR!=8) goto invalid;
+        memcpy(out,&error,8);*out_len=8;r=GPU_OK;goto done;
+    }
+    if (lease.in_begin && !immediate && op!=GPU_CMD_GL_END) goto invalid;
+    if (op==GPU_CMD_GL_END && !lease.in_begin) goto invalid;
+    if (op==GPU_CMD_GL_BEGIN && (lease.in_begin || a[0]>GL_POLYGON)) goto invalid;
+    switch(op) {
+    case GPU_CMD_GL_COPY_BUFFER_SUB_DATA: {
+        int e=surface_buffer_extent(g,a[0],a[2],a[4]);
+        if(!e)e=surface_buffer_extent(g,a[1],a[3],a[4]);
+        if(e==GPU_ERR_DRM) {r=surface_broken();goto done;}
+        if(e)goto invalid;
+        break;
+    }
+    case GPU_CMD_GL_BIND_BUFFER_BASE:
+    case GPU_CMD_GL_BIND_BUFFER_RANGE: {
+        if(!a[2])break;
+        if(gls_res(g,GPU_CMD_GL_IS_BUFFER,GLS_A(a[2]),NULL,0,8)||g->rlen<1) {
+            r=surface_broken();goto done;
+        }
+        if(!(uint8_t)gls_ret32(g))goto invalid;
+        if(op==GPU_CMD_GL_BIND_BUFFER_BASE)break;
+        if(gls_res(g,GPU_CMD_GL_GET_INTEGERV,GLS_A(GL_COPY_READ_BUFFER_BINDING,0),NULL,0,8)||g->rlen<4) {
+            r=surface_broken();goto done;
+        }
+        uint32_t old=gls_ret32(g);
+        if(gls_one(g,GPU_CMD_GL_BIND_BUFFER,GLS_A(GL_COPY_READ_BUFFER,a[2]))) {
+            r=surface_broken();goto done;
+        }
+        int e=surface_buffer_extent(g,GL_COPY_READ_BUFFER,a[3],a[4]);
+        if(gls_one(g,GPU_CMD_GL_BIND_BUFFER,GLS_A(GL_COPY_READ_BUFFER,old))||
+            e==GPU_ERR_DRM || gls_check(g,"restore read binding")) {
+            r=surface_broken();goto done;
+        }
+        if(e)goto invalid;
+        break;
+    }
+    case GPU_CMD_GL_DRAW_ELEMENTS_INSTANCED:
     case GPU_CMD_GL_VERTEX_ATTRIB_POINTER:
     case GPU_CMD_GL_DRAW_ELEMENTS: {
         /* Do not rely solely on core-profile client-memory prohibition.
          * Verify an actual local VBO/EBO is bound before passing any offset. */
-        bool indexed=op==GPU_CMD_GL_DRAW_ELEMENTS;
+        bool indexed=op!=GPU_CMD_GL_VERTEX_ATTRIB_POINTER;
         uint32_t binding=indexed?GL_ELEMENT_ARRAY_BUFFER_BINDING:GL_ARRAY_BUFFER_BINDING;
         uint32_t target=indexed?GL_ELEMENT_ARRAY_BUFFER:GL_ARRAY_BUFFER;
         uint64_t offset=indexed?a[3]:a[5];
@@ -843,11 +964,28 @@ int gpu_gl_surface_command(int owner,int64_t h,uint16_t op,uint8_t argc,uint64_t
     }
     if (gpu_cmd_begin(g->cl) || gpu_cmd_gl(g->cl,op,argc,a,payload,plen,cap) ||
         gls_flush(g,GLS_FRAME_TIMEOUT_MS) ||
-        gpu_result(g->cl,0,out,cap-GPU_RESULT_HDR,out_len) || *out_len>cap-GPU_RESULT_HDR ||
-        gls_check(g,"surface GL command")) {r=surface_broken();goto done;}
+        gpu_result(g->cl,0,out,cap-GPU_RESULT_HDR,out_len) || *out_len>cap-GPU_RESULT_HDR) {r=surface_broken();goto done;}
     const struct mesa_gl_sig *sig=&mesa_gl_sigs[op-GPU_CMD_GL_FIRST];
     uint16_t expected=sig->out_kind==M_OUT_SRCS?0:cap-GPU_RESULT_HDR;
-    if (*out_len!=expected) {r=surface_broken();goto done;}
+    if (sig->out_kind==M_OUT_CSTR) {
+        /* Translator appends a raw internal return slot. Never export it. */
+        if (*out_len!=263) {r=surface_broken();goto done;}
+        *out_len=255;
+        ((uint8_t*)out)[254]=0;
+    } else if (*out_len!=expected) {r=surface_broken();goto done;}
+    if (op==GPU_CMD_GL_BEGIN) lease.in_begin=true;
+    if (op==GPU_CMD_GL_END) lease.in_begin=false;
+    if (!lease.in_begin) {
+        if (gls_res(g,GPU_CMD_GL_GET_ERROR,GLS_A0,NULL,0,8) || g->rlen<4) {
+            r=surface_broken();goto done;
+        }
+        uint32_t err=gls_ret32(g);
+        if (err==GL_CONTEXT_LOST) {r=surface_broken();goto done;}
+        if (err) {
+            if (!lease.pending_error) lease.pending_error=err;
+            r=GPU_OK;goto done; /* No shadow-state changes on GL error. */
+        }
+    }
     if (add>=0) {
         uint32_t name=0;
         if (*out_len!=4) {r=surface_broken();goto done;}

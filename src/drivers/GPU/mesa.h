@@ -154,7 +154,11 @@ int mesa_host_info(struct mesa_host_info *out);
 uint32_t mesa_pix_seq(void);
 uint8_t *mesa_pix_data(void);
 uint32_t mesa_pix_len(void);
+bool mesa_pix_complete(uint32_t bytes);
 bool mesa_boot_ok(void);
+/* /dev/gpu belongs only to the kernel-spawned Mesa service. */
+bool mesa_host_authorized(void);
+int mesa_host_device(void);
 
 struct mesa_dc;
 struct mesa_dc *mesa_dc_new(void);
@@ -176,6 +180,7 @@ struct mesa_card_ctx {
     uint64_t ctx;
 };
 bool mesa_card_context(struct mesa_card_ctx *out);
+bool mesa_surface_context(struct mesa_card_ctx *out);
 void *mesa_host_drm_file(int fd);
 void *mesa_pinned_file_ref(int fd,uint32_t epoch);
 const char *mesa_renderer(void);

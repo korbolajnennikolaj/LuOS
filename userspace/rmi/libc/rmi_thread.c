@@ -163,7 +163,10 @@ static void reset_once_calls(void) {
     }
 }
 
+extern void rmi_egl_thread_release(void) __attribute__((weak));
+
 void rmi_thread_exit(void *result) {
+    if (rmi_egl_thread_release) rmi_egl_thread_release();
     reset_once_calls();
     long base = request(RMI_OP_THREAD_TLS, 0, 0, 0, 0, 0);
     destroy_values(base > 0 ? &((struct control *)base)->values : &main_values);

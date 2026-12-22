@@ -536,6 +536,21 @@ bool limine_video_fb_info(uint8_t** pixels, uint32_t* width, uint32_t* height, u
     return true;
 }
 
+/* Copy a completed software-rendered frame while the console target is pinned by video_lock. */
+bool limine_video_present_bgra(const uint32_t *src,uint32_t w,uint32_t h,bool bottom_up)
+{
+    if (!src || !w || !h) return false;
+    uint64_t flags=spin_lock_irqsave(&video_lock);
+    bool ok=backbuffer && !video_headless && w<=screen_width && h<=screen_height && phys_pitch>=w*4ull;
+    if (ok) {
+        for (uint32_t y=0;y<h;y++)
+            memcpy(backbuffer+(size_t)y*phys_pitch,src+(size_t)(bottom_up?h-1-y:y)*w,(size_t)w*4);
+        mark_damage(0,0,w,h);
+    }
+    spin_unlock_irqrestore(&video_lock,flags);
+    return ok;
+}
+
 void limine_video_announce_damage(void)
 {
     uint64_t flags = spin_lock_irqsave(&video_lock);

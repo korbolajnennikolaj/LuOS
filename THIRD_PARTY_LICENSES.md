@@ -121,3 +121,24 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 musl 1.2.4, https://musl.libc.org — MIT License, Copyright © 2005-2020 Rich Felker, et al.
 Only used by the userspace test programs; nothing from musl is linked into the kernel.
+
+
+## Khronos SPIRV-Tools
+
+The Mesa service built by `userspace/sysroot/mkinitfs.py` links the unmodified
+SPIRV-Tools static validator distributed in the Ubuntu 24.04 `spirv-tools`
+package. Its Apache-2.0 license is provided in
+`userspace/mesa/LICENSE-SPIRV-Tools`; the image includes that full text and
+the package's attribution notice under `/usr/share/doc/spirv-tools/`.
+The validator operates inside the Linux ABI service, not in application RMI
+code or the freestanding kernel.
+
+## Khronos Vulkan-Headers
+
+The native RMI SDK includes the unmodified C declarations subset of official
+Vulkan-Headers `v1.3.290` (`b379292b2ab6df5771ba9870d53cf8b2c9295daf`), under
+`userspace/rmi/libc/include/vulkan/` and `userspace/rmi/libc/include/vk_video/`.
+The original SPDX identifiers and copyright notices are retained. The copied
+upstream license index and full Apache-2.0 and MIT license texts are in
+`userspace/rmi/libc/include/vulkan/LICENSE.md` and `LICENSES/`. See
+`userspace/rmi/VULKAN_HEADERS.md` for the precise file list and provenance.

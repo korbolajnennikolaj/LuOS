@@ -1187,10 +1187,12 @@ static int gl_surface_open(void *ctx,const rmi_value_t *a,int n,rmi_value_t *ret
     if (!a || n!=4) return RMI_ERR_INVAL;
     if (cap<4) return RMI_ERR_TOOBIG;
     for (int i=0;i<4;i++) if (a[i].type!=RMI_INT) return RMI_ERR_INVAL;
-    if (a[0].u.i!=1 || a[3].u.i!=1 || a[1].u.i<0 || a[1].u.i>=GPU_DEVICE_MAX ||
-        a[2].u.i<0 || a[2].u.i>=GPU_MON_MAX) return RMI_ERR_INVAL;
+    if ((a[0].u.i!=1 && a[0].u.i!=2) || a[3].u.i!=1 ||
+        !((a[1].u.i==-1 && a[2].u.i==-1) ||
+        (a[1].u.i>=0 && a[1].u.i<GPU_DEVICE_MAX && a[2].u.i>=0 && a[2].u.i<GPU_MON_MAX)))
+        return RMI_ERR_INVAL;
     int64_t h;int path,w,height;
-    int r=gpu_gl_surface_open(p->pid,(int)a[1].u.i,(int)a[2].u.i,&h,&path,&w,&height);
+    int r=gpu_gl_surface_open_profile(p->pid,(int)a[1].u.i,(int)a[2].u.i,a[0].u.i==2,&h,&path,&w,&height);
     if (r) return scanout_err(r);
     if (p->exiting || p->done) {gpu_scanout_close(p->pid,h);return RMI_ERR_NOENT;}
     ret_int(ret,cap,h);ret_int(ret+1,cap-1,path);ret_int(ret+2,cap-2,w);ret_int(ret+3,cap-3,height);

@@ -34,7 +34,8 @@ ARCH = "amd64"
 MESA = ["libegl1", "libegl-mesa0", "libgles2", "libopengl0", "libgbm1", "libgl1-mesa-dri", "mesa-libgallium",
         "mesa-vulkan-drivers", "libvulkan1", "libdrm2", "libdrm-amdgpu1", "libdrm-intel1", "libdrm-nouveau2",
         "libdrm-common", "libglvnd0", "libglx0", "libgl1", "libglx-mesa0", "libllvm18"]
-HOST_BUILD = ["libc6-dev", "linux-libc-dev"]
+HOST_BUILD = ["libc6-dev", "linux-libc-dev", "spirv-tools"]
+HOST_RUNTIME = ["libstdc++6", "libgcc-s1"]
 TESTS = ["glmark2-es2-drm", "vulkan-tools", "mesa-utils-bin"]
 
 # packages a program never loads (maintainer scripts, tools, data for other programs)
@@ -336,10 +337,13 @@ def mesa_host_cmd(cc, sysroot, src, out):
     return [cc, "-Os", "-s", "-fno-ident", "-fomit-frame-pointer",
             "--sysroot=" + sysroot,
             "-isystem", inc_multi,
+            "-isystem", os.path.join(sysroot, "usr/include"),
+            "-DLUOS_SPIRV_TOOLS",
             "-L", lib_multi,
             "-o", out, src,
             "-Wl,--dynamic-linker=/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
-            "-Wl,--hash-style=gnu", "-ldl"]
+            "-Wl,--hash-style=gnu", os.path.join(lib_multi, "libSPIRV-Tools.a"),
+            "-Wl,-rpath-link," + lib_multi, "-l:libstdc++.so.6", "-l:libgcc_s.so.1", "-lm", "-ldl"]
 
 
 def build_mesa_host(cache, index, work, tree):
@@ -349,7 +353,7 @@ def build_mesa_host(cache, index, work, tree):
         sys.exit("mesa host source missing: " + src)
     sysroot = os.path.join(work, "hostroot")
     os.makedirs(sysroot, exist_ok=True)
-    for name in HOST_BUILD + ["libc6"]:
+    for name in HOST_BUILD + HOST_RUNTIME + ["libc6"]:
         extract_deb(fetch_deb(name, index, cache), sysroot)
     inc_root = os.path.join(sysroot, "usr/include")
     lib_root = os.path.join(sysroot, "usr/lib")
@@ -372,6 +376,14 @@ def build_mesa_host(cache, index, work, tree):
     if r.returncode:
         sys.exit("mesa host build failed:\n" + r.stderr)
     os.chmod(out, 0o755)
+    # The static validator is bundled inside the service executable. Preserve
+    # the package copyright notice and complete Apache 2.0 license text.
+    license_dir = os.path.join(tree,"usr/share/doc/spirv-tools")
+    os.makedirs(license_dir,exist_ok=True)
+    shutil.copyfile(os.path.join(sysroot,"usr/share/doc/spirv-tools/copyright"),
+                    os.path.join(license_dir,"copyright"))
+    shutil.copyfile(os.path.join(os.path.dirname(src),"LICENSE-SPIRV-Tools"),
+                    os.path.join(license_dir,"LICENSE"))
     print("initfs: built-in Mesa executor %s (%d KiB, linked against the image glibc)"
           % ("usr/bin/luos-mesa-host", os.path.getsize(out) // 1024))
 
@@ -490,7 +502,7 @@ def main():
         shutil.rmtree(work)
         return
     index, provides = load_index(cache)
-    roots = MESA + (TESTS if args.profile == "tests" else []) + HOST_BUILD
+    roots = MESA + (TESTS if args.profile == "tests" else []) + HOST_BUILD + HOST_RUNTIME
     pkgs = closure(roots, index, provides)
     for name in pkgs:
         if name in HOST_BUILD:

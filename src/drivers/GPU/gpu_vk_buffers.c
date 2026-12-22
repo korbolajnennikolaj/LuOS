@@ -228,6 +228,7 @@ static bool destroy(struct owned_buffer *o,bool host_alive){
 int gpu_vk_buffer_acquire(int owner,int64_t session,uint64_t size,uint32_t usage,int64_t *buffer,int64_t *view){
     if(owner<=0||session<=0||!buffer||!view||!size||size>GPU_VK_BUFFER_MAX_BYTES||(size&4095)||!usage||(usage&~ALLOWED_USAGE))return RMI_ERR_INVAL;
     *buffer=*view=0;struct gpu_vk_session_view v;int rr=gpu_vk_session_enter(owner,session,&v);if(rr)return rmi_gpuerr(rr);
+    if (v.software) {gpu_vk_session_leave();return RMI_ERR_NOIMPL;}
     int r=RMI_ERR_BUSY,slot=-1;uint64_t total=0;bool uncertain=false;
     for(int i=0;i<SLOTS;++i){if(!objects[i].token){if(slot<0)slot=i;}else total+=objects[i].size;}
     if(slot<0||serial==INT64_MAX||total>TOTAL_MAX||size>TOTAL_MAX-total)goto done;

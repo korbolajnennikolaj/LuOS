@@ -16,6 +16,8 @@
 #define GPU_DEVICE_FIRST_SLOT 1
 #define MAX_GPU_DEVICES (MAX_DRIVERS_PER_TYPE - GPU_DEVICE_FIRST_SLOT)
 #define GPU_DEVICE_MAX 16
+/* Internal Mesa ring, not an enumerated DRM device. */
+#define GPU_SOFTWARE_DEVICE GPU_DEVICE_MAX
 
 
 #define GPU_MAX_CLIENTS 8
@@ -599,6 +601,7 @@ int gpu_shader_test_vk(uint32_t *crc_out, char *note, int note_cap);
 
 typedef struct gpu_present {
     bool kms;
+    bool software;
     int dev_idx;
     int mon_idx;
     uint32_t width, height, pitch;
@@ -638,6 +641,7 @@ int gpu_scanout_close(int owner, int64_t handle);
 /* Private GL 3.3 core scanout session. The RMI adapter validates argument
  * types, lengths and allowed commands before passing a command here. */
 int gpu_gl_surface_open(int owner,int dev,int mon,int64_t *handle,int *mode,int *w,int *h);
+int gpu_gl_surface_open_profile(int owner,int dev,int mon,bool compatibility,int64_t *handle,int *mode,int *w,int *h);
 int gpu_gl_surface_acquire(int owner,int64_t handle);
 int gpu_gl_surface_present(int owner,int64_t handle);
 int gpu_gl_surface_command(int owner,int64_t handle,uint16_t op,uint8_t argc,uint64_t *args,
@@ -648,6 +652,7 @@ void gpu_scanout_drop(int owner);
 int gpu_present_lease_open(gpu_present *p, int dev, int mon);
 int gpu_present_lease_alive(gpu_present *p);
 int gpu_present_lease_close(gpu_present *p);
+int gpu_present_software_frame(gpu_present *p,const uint32_t *bgra,bool bottom_up);
 int gpu_present_open(gpu_present *p, const gpu_cube_opts *opts, uint32_t want_w, uint32_t want_h);
 int gpu_present_frame(gpu_present *p, const uint32_t *rgba, uint32_t w, uint32_t h);
 void gpu_present_close(gpu_present *p);

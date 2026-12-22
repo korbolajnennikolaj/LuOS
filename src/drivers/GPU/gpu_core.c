@@ -133,6 +133,7 @@ typedef struct gpu_devctx {
 static struct gpu_device gpu_devices[GPU_DEVICE_MAX];
 static int gpu_device_count;
 static gpu_devctx gpu_ctx[GPU_DEVICE_MAX];
+static gpu_devctx gpu_software_ctx;
 static uint32_t gpu_generation;
 static bool gpu_core_ready;
 static bool gpu_stack_on;
@@ -282,6 +283,7 @@ static int gpu_probe_run(int mode, const char *pci_name, int timeout_ms,
 
 
 static gpu_devctx *gpu_dev_ctx(int dev_idx) {
+    if (dev_idx == GPU_SOFTWARE_DEVICE) return &gpu_software_ctx;
     if (dev_idx < 0 || dev_idx >= gpu_device_count || dev_idx >= GPU_DEVICE_MAX) return NULL;
     return &gpu_ctx[dev_idx];
 }
@@ -1565,6 +1567,10 @@ static bool lease_same_mode(const gpu_drm_modeinfo_uapi *a, const gpu_drm_modein
 }
 
 int gpu_present_lease_alive(gpu_present *p) {
+    if (p->software) {
+        uint32_t w=0,h=0;
+        return !limine_video_is_headless() && limine_video_fb_info(NULL,&w,&h,NULL) && w>=p->fb_w && h>=p->fb_h;
+    }
     if (!p->lease_card || !lease_route(p)) return 0;
     gpu_drm_crtc_uapi c = {.crtc_id = p->crtc_id};
     if (lkpi_gpu_ioctl(p->lease_card, GPU_DRM_IOC_GETCRTC, &c) || !c.mode_valid || c.x || c.y ||
@@ -1575,6 +1581,14 @@ int gpu_present_lease_alive(gpu_present *p) {
 int gpu_present_lease_open(gpu_present *p, int dev, int mon) {
     memset(p, 0, sizeof(*p));
     if (__atomic_load_n(&gpu_probe_live, __ATOMIC_ACQUIRE)) return GPU_ERR_BUSY;
+    if (dev == -1 && mon == -1) {
+        uint32_t w=0,h=0;
+        if (limine_video_is_headless() || !limine_video_fb_info(NULL,&w,&h,NULL) || !w || !h) return GPU_ERR_UNSUPPORTED;
+        p->software=true; p->dev_idx=GPU_SOFTWARE_DEVICE; p->mon_idx=-1;
+        p->fb_w=p->width=w>1920?1920:w;
+        p->fb_h=p->height=h>1080?1080:h;
+        return GPU_OK;
+    }
     const gpu_monitor *m = gpu_monitor_get(mon);
     struct gpu_device *d = gpu_get_device(dev);
     if (!d || !m || m->dev_idx != dev || !m->enabled || !m->connected || m->cloned ||
@@ -1626,7 +1640,13 @@ static int lease_flip(gpu_present *p, uint32_t fb) {
     return lease_wait(p);
 }
 
+int gpu_present_software_frame(gpu_present *p,const uint32_t *bgra,bool bottom_up) {
+    if (!p->software || !bgra) return GPU_ERR_PARAM;
+    return limine_video_present_bgra(bgra,p->fb_w,p->fb_h,bottom_up)?GPU_OK:GPU_ERR_STATE;
+}
+
 int gpu_present_lease_close(gpu_present *p) {
+    if (p->software) { memset(p,0,sizeof(*p)); return GPU_OK; }
     if (!p->lease_card) return GPU_OK;
     int r = p->lease_pending ? lease_wait(p) : GPU_OK;
     if (!r && p->lease_orig != p->lease_front) r = lease_flip(p, p->lease_orig);
@@ -2081,7 +2101,8 @@ int gpu_slot_publish(int dev_idx, uint32_t seq, uint32_t status) {
 static int exclusive_client = -1;
 static int client_open_impl(int dev_idx, uint8_t api, bool exclusive) {
     struct gpu_device *d = core_dev(dev_idx);
-    if (!d) return GPU_ERR_NODEV;
+    bool software=dev_idx==GPU_SOFTWARE_DEVICE && exclusive && (api==GPU_API_OPENGL || api==GPU_API_VULKAN);
+    if (!d && !software) return GPU_ERR_NODEV;
     if (api >= GPU_API_COUNT) return GPU_ERR_PARAM;
 
     uint64_t flags = spin_lock_irqsave(&gpu_client_lock);
@@ -2107,7 +2128,7 @@ static int client_open_impl(int dev_idx, uint8_t api, bool exclusive) {
 
     LOG_INFO("gpu core: %s client on %s (%s)",
              api == GPU_API_VULKAN ? "Vulkan" : (api == GPU_API_NONE ? "DRM-direct" : "OpenGL"),
-             d->card[0] ? d->card : d->pci_name, d->driver);
+             software?"CPU":(d->card[0] ? d->card : d->pci_name), software?"Mesa software":d->driver);
     return id;
 busy:
     spin_unlock_irqrestore(&gpu_client_lock, flags);
@@ -2270,7 +2291,7 @@ int gpu_flush(int client_id, uint32_t timeout_ms) {
 
     gpu_devctx *ctx = gpu_dev_ctx(c->dev_idx);
     struct gpu_device *d = core_dev(c->dev_idx);
-    if (!ctx || !d) return GPU_ERR_NODEV;
+    if (!ctx || (!d && c->dev_idx!=GPU_SOFTWARE_DEVICE)) return GPU_ERR_NODEV;
 
     uint64_t flags = spin_lock_irqsave(&gpu_registry_lock);
     struct gpu_ring_slot *slot = NULL;
@@ -2360,10 +2381,11 @@ int gpu_result(int client_id, uint16_t cmd_index, void *out, uint16_t cap, uint1
 
 int gpu_translator_attach(int dev_idx) {
     struct gpu_device *d = core_dev(dev_idx);
-    if (!d) return GPU_ERR_NODEV;
+    if (!d && dev_idx!=GPU_SOFTWARE_DEVICE) return GPU_ERR_NODEV;
     gpu_devctx *ctx = gpu_dev_ctx(dev_idx);
     if (!ctx) return GPU_ERR_NODEV;
     ctx->attached = 1;
+    if (!d) { LOG_INFO("gpu core: Mesa software translator attached"); return GPU_OK; }
     d->flags |= GPU_DEV_FLAG_TRANSLATOR;
     LOG_INFO("gpu core: Mesa translator attached to %s (%s)", d->card[0] ? d->card : d->pci_name, d->driver);
     return GPU_OK;

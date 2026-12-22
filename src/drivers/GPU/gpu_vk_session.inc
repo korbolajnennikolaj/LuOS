@@ -3,6 +3,8 @@
  * DMA-BUF export helpers. The public protocol only deals in owner tokens.
  */
 #include "drivers/GPU/gpu_vk_session.h"
+#include "drivers/GPU/gpu_vk_descriptors.h"
+#include "../../../userspace/rmi/libc/include/rmi/vk_pipeline_state_wire.h"
 
 #define VKS_FOREIGN (~2u) /* VK_QUEUE_FAMILY_FOREIGN_EXT */
 #define VKS_FD_TIMEOUT 5000
@@ -14,6 +16,8 @@
 
 extern int gpu_client_open_exclusive_api(int dev_idx,uint8_t api);
 /* Hook from optional managed-buffer provider, if integrated. */
+extern bool gpu_vk_transfer_drop(int owner,int64_t session,bool host_alive);
+extern bool gpu_vk_resources_drop(int owner,int64_t session,bool host_alive);
 extern bool gpu_vk_buffers_drop(int owner,int64_t session,bool host_alive) __attribute__((weak));
 
 enum vks_phase { VKS_FREE, VKS_ACQUIRED, VKS_RECORDING, VKS_RENDERING, VKS_EXECUTABLE, VKS_GPU_READY };
@@ -22,10 +26,24 @@ struct vks_owned_image {
     int64_t token;
     bool initialized, filled;
 };
+struct vks_pipeline_variant {
+    int64_t token;
+    uint64_t pipeline,layout;
+    uint32_t topology, required_uniforms;
+    int64_t descriptor_layout;
+};
+struct vks_app_shader {uint64_t token,native;uint32_t stage;bool texture;uint32_t ubo_mask;};
+#define VKS_APP_SHADERS 16
 static struct {
+    struct vks_app_shader shaders[VKS_APP_SHADERS];
     int owner;
     int64_t token, image_token, cmd_token, serial, pipeline_token;
-    uint32_t vertices;
+    int64_t bound_pipeline,bound_set;
+    int64_t retained_sets[32];
+    unsigned retained_count;
+    struct vks_pipeline_variant variants[RMI_VK_PIPELINE_MAX_VARIANTS];
+    uint32_t vertices, index_count, index_type;
+    uint32_t indices[GPU_VK_SURFACE_MAX_INDICES];
     uint32_t epoch, family;
     bool poisoned;
     enum vks_phase phase;
@@ -36,6 +54,7 @@ static struct {
     struct vks_owned_image off[VKS_OFFSCREEN];
     bool foreign[VKZ_BUFS], target_filled;
     uint64_t fence;
+    struct {uint64_t buffer, memory, mapped; uint32_t bytes;} readback;
     gpu_present pt;
 } vk_session;
 static int64_t vk_session_serial;
@@ -122,6 +141,18 @@ oom:
     mesa_dc_free(d);return GPU_ERR_NOMEM;
 }
 
+static int vks_cpu_physical(uint64_t device,bool *cpu) {
+    VkPhysicalDeviceProperties props={0};
+    struct mesa_dc *d=mesa_dc_new();if (!d) return GPU_ERR_NOMEM;
+    uint32_t o=mesa_dc_out(d,sizeof(props));
+    if (mesa_dc_call(d,"vkGetPhysicalDeviceProperties",2,(uint64_t[]){device,o},2,0)<0) {
+        mesa_dc_free(d);return GPU_ERR_NOMEM;
+    }
+    int r=vks_dc_done(d,false,&props,sizeof(props));
+    *cpu=!r && props.deviceType==VK_PHYSICAL_DEVICE_TYPE_CPU;
+    return r;
+}
+
 static int vks_pick_physical(uint64_t instance,const struct gpu_device *gpu,uint64_t *physical) {
     struct mesa_dc *d=mesa_dc_new();
     if (!d) return GPU_ERR_NOMEM;
@@ -137,6 +168,13 @@ static int vks_pick_physical(uint64_t instance,const struct gpu_device *gpu,uint
     r=vks_dc_done(d,true,values,n*8);
     if (r) return r;
     for (uint32_t j=0;j<n;++j) if (values[j]) {
+        if (!gpu) {
+            bool cpu=false;
+            r=vks_cpu_physical(values[j],&cpu);
+            if (r) return r;
+            if (cpu) {*physical=values[j];return GPU_OK;}
+            continue;
+        }
         struct VkPhysicalDeviceDrmPropertiesEXT props;
         r=vks_drm_props(values[j],&props);
         if (r) return r;
@@ -167,13 +205,13 @@ static int vks_create_device(uint64_t phys,uint32_t family,uint64_t *device) {
     struct mesa_dc *d=mesa_dc_new();if (!d) return GPU_ERR_NOMEM;
     float prio=1.f;uint64_t strings[4]={0};
     VkDeviceQueueCreateInfo q={.sType=VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,.queueFamilyIndex=family,.queueCount=1};
-    VkDeviceCreateInfo ci={.sType=VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,.queueCreateInfoCount=1,.enabledExtensionCount=4};
+    VkDeviceCreateInfo ci={.sType=VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,.queueCreateInfoCount=1,.enabledExtensionCount=vk_session.pt.software?0:4};
     uint32_t po=mesa_dc_in(d,&prio,sizeof(prio)),qo=mesa_dc_in(d,&q,sizeof(q)),
         co=mesa_dc_in(d,&ci,sizeof(ci)),so=mesa_dc_in(d,strings,sizeof(strings));
     mesa_dc_fix(d,qo+offsetof(VkDeviceQueueCreateInfo,pQueuePriorities),po);
     mesa_dc_fix(d,co+offsetof(VkDeviceCreateInfo,pQueueCreateInfos),qo);
-    mesa_dc_fix(d,co+offsetof(VkDeviceCreateInfo,ppEnabledExtensionNames),so);
-    for (uint32_t i=0;i<4;++i) {
+    if (ci.enabledExtensionCount) mesa_dc_fix(d,co+offsetof(VkDeviceCreateInfo,ppEnabledExtensionNames),so);
+    for (uint32_t i=0;i<ci.enabledExtensionCount;++i) {
         uint32_t name=mesa_dc_in(d,names[i],(uint32_t)strlen(names[i])+1);
         mesa_dc_fix(d,so+8*i,name);
     }
@@ -249,15 +287,50 @@ static int vks_get_memprops(VkPhysicalDeviceMemoryProperties *p) {
     return r?r:p->memoryTypeCount && p->memoryTypeCount<=32?GPU_OK:GPU_ERR_DRM;
 }
 
+#include "gpu_vk_software.inc"
+#include "gpu_vk_shader_objects.inc"
+
+static struct gpu_vk_session_view vks_locked_view(void) {
+    return (struct gpu_vk_session_view){.client=vk_session.v.cl,.owner=vk_session.owner,.session=vk_session.token,
+        .epoch=vk_session.epoch,.family=vk_session.family,.physical=vk_session.r.pdev,.software=vk_session.pt.software,
+        .device=vk_session.r.dev,.queue=vk_session.r.queue};
+}
+#include "gpu_vk_public_layout.inc"
+
+/* Graphics submissions are one-shot and always wait a driver fence. Sets
+ * retained during recording remain immutable until completion or teardown. */
+static void vks_sets_release_locked(void) {
+    struct gpu_vk_session_view view=vks_locked_view();
+    while(vk_session.retained_count) {
+        int64_t id=vk_session.retained_sets[--vk_session.retained_count];
+        gpu_vk_descriptor_set_unref_locked(&view,id);
+    }
+    vk_session.bound_set=0;
+}
+
 static int vk_session_destroy_locked(void) {
     int r=gpu_present_lease_close(&vk_session.pt);
     bool host=vk_session.epoch && mesa_ready() && vk_session.epoch==mesa_epoch_get() && !vk_session.poisoned;
+    if (vk_session.token && !gpu_vk_transfer_drop(vk_session.owner,vk_session.token,host)) host=false;
+    vks_sets_release_locked();
+    struct gpu_vk_session_view view=vks_locked_view();
+    for(unsigned i=0;i<RMI_VK_PIPELINE_MAX_VARIANTS;++i) {
+        struct vks_pipeline_variant *p=&vk_session.variants[i];
+        if(host && p->pipeline && vks_dc_simple("vkDestroyPipeline",3,(uint64_t[]){view.device,p->pipeline,0},false)) host=false;
+        if(host && p->layout && vks_dc_simple("vkDestroyPipelineLayout",3,(uint64_t[]){view.device,p->layout,0},false)) host=false;
+        if(p->descriptor_layout)gpu_vk_descriptor_layout_unref_locked(&view,p->descriptor_layout);
+    }
+    if(vk_session.token && !vks_public_layout_drop_locked(&view,host))host=false;
+    if(vk_session.token && !gpu_vk_descriptors_drop(vk_session.owner,vk_session.token,host))host=false;
+    if (vk_session.token && !gpu_vk_resources_drop(vk_session.owner,vk_session.token,host)) host=false;
+    if (vk_session.token && host && !vks_shader_drop_locked()) host=false;
     if (gpu_vk_buffers_drop && vk_session.token && !gpu_vk_buffers_drop(vk_session.owner,vk_session.token,host))
         host=false;
     if (vk_session.poisoned) host=false;
     if (host) {
         struct vkres *v=&vk_session.r;
-        if (vk_session.fence && vks_dc_simple("vkDestroyFence",3,(uint64_t[]){v->dev,vk_session.fence,0},false)) host=false;
+        if (vk_session.readback.buffer && vks_sw_drop(v->dev)) host=false;
+        if (host && vk_session.fence && vks_dc_simple("vkDestroyFence",3,(uint64_t[]){v->dev,vk_session.fence,0},false)) host=false;
         for (int i=0;i<VKS_OFFSCREEN && host;++i) {
             struct vks_owned_image *o=&vk_session.off[i];
             if (o->view && vks_dc_simple("vkDestroyImageView",3,(uint64_t[]){v->dev,o->view,0},false)) host=false;
@@ -308,7 +381,7 @@ int gpu_vk_session_enter(int owner,int64_t token,struct gpu_vk_session_view *out
     if (owner!=vk_session.owner || token!=vk_session.token || !token) {vk_session_unlock();return GPU_ERR_STATE;}
     if (!vk_session_live()) {vk_session_fail(GPU_ERR_STATE);vk_session_unlock();return GPU_ERR_STATE;}
     *out=(struct gpu_vk_session_view){.client=vk_session.v.cl,.owner=owner,.session=token,
-        .epoch=vk_session.epoch,.family=vk_session.family,.physical=vk_session.r.pdev,
+        .epoch=vk_session.epoch,.family=vk_session.family,.physical=vk_session.r.pdev,.software=vk_session.pt.software,
         .device=vk_session.r.dev,.queue=vk_session.r.queue};
     return GPU_OK;
 }
@@ -323,31 +396,34 @@ static int vks_enter(int owner,int64_t token) {
 }
 
 int gpu_vk_surface_open(int owner,int dev,int mon,int64_t *session,int *w,int *h) {
-    if (owner<=0 || dev<0 || mon<0 || !session || !w || !h) return GPU_ERR_PARAM;
+    bool sw=dev==-1 && mon==-1;
+    if (owner<=0 || (!sw && (dev<0 || mon<0)) || !session || !w || !h) return GPU_ERR_PARAM;
     vk_session_lock();
     if (vk_session.token) {vk_session_unlock();return GPU_ERR_BUSY;}
     memset(&vk_session,0,sizeof(vk_session));vk_session.v.cl=-1;vk_session.owner=owner;vk_session.v.timeout_ms=VKS_FD_TIMEOUT;
     int rc=gpu_present_lease_open(&vk_session.pt,dev,mon);
     if (rc) goto fail;
     if ((rc=mesa_start()) || !mesa_pin_host(&vk_session.epoch)) {rc=GPU_ERR_UNSUPPORTED;goto fail;}
-    struct mesa_card_ctx mc;
-    if (!mesa_card_context(&mc) || mc.dev_idx!=dev) {rc=GPU_ERR_UNSUPPORTED;goto fail;}
-    vk_session.v.cl=gpu_client_open_exclusive_api(dev,GPU_API_VULKAN);
+    struct mesa_card_ctx mc={0};
+    if (!sw && (!mesa_card_context(&mc) || mc.dev_idx!=dev)) {rc=GPU_ERR_UNSUPPORTED;goto fail;}
+    vk_session.v.cl=gpu_client_open_exclusive_api(vk_session.pt.dev_idx,GPU_API_VULKAN);
     if (vk_session.v.cl<0) {rc=vk_session.v.cl;goto fail;}
-    struct gpu_device *gpu=gpu_get_device(dev);
-    if (!gpu) {rc=GPU_ERR_NODEV;goto fail;}
+    struct gpu_device *gpu=sw?NULL:gpu_get_device(dev);
+    if (!sw && !gpu) {rc=GPU_ERR_NODEV;goto fail;}
     struct vkres *v=&vk_session.r;
     if ((rc=vks_dc_instance(&v->instance)) ||
         (rc=vks_pick_physical(v->instance,gpu,&v->pdev)) ||
         (rc=vks_pick_family(v->pdev,&vk_session.family)) ||
-        (rc=vks_check_export(v->pdev,vk_session.pt.fb_w,vk_session.pt.fb_h)) ||
+        (!sw && (rc=vks_check_export(v->pdev,vk_session.pt.fb_w,vk_session.pt.fb_h))) ||
         (rc=vks_create_device(v->pdev,vk_session.family,&v->dev)) ||
         (rc=vks_get_queue()) || (rc=vks_create_pool())) goto fail;
     VkPhysicalDeviceMemoryProperties mem;
     if ((rc=vks_get_memprops(&mem))) goto fail;
     uint8_t pack[GPU_BATCH_PAYLOAD];
     vk_session.images.copy=true; /* request TRANSFER_DST usage; a clear writes directly into the scanout BO */
-    if (vkz_images(&vk_session.v,pack,sizeof(pack),&mc,v->dev,&mem,&vk_session.pt,&vk_session.images)) {
+    if (sw) {
+        if ((rc=vks_sw_images(pack,sizeof(pack),&mem))) goto fail;
+    } else if (vkz_images(&vk_session.v,pack,sizeof(pack),&mc,v->dev,&mem,&vk_session.pt,&vk_session.images)) {
         rc=GPU_ERR_UNSUPPORTED;goto fail;
     }
     vk_session.images.n=VKZ_BUFS;
@@ -390,13 +466,13 @@ int gpu_vk_surface_acquire(int owner,int64_t token,int64_t *image,int *index) {
         int i=-1;
         for (int j=1;j<=vk_session.images.n;++j) {
             int k=(vk_session.current+j)%vk_session.images.n;
-            if (vk_session.pt.lease_front!=vk_session.pt.zc_fb[vk_session.images.slot[k]]) {i=k;break;}
+            if (vk_session.pt.software || vk_session.pt.lease_front!=vk_session.pt.zc_fb[vk_session.images.slot[k]]) {i=k;break;}
         }
         if (i>=0) {
             int64_t next=vk_token();
             if (!next) rc=GPU_ERR_OVERFLOW;
-            else if (!(rc=gpu_present_zc_acquire(&vk_session.pt,vk_session.images.slot[i]))) {
-                vk_session.image_token=next;vk_session.current=i;vk_session.target_filled=false;
+            else if (vk_session.pt.software || !(rc=gpu_present_zc_acquire(&vk_session.pt,vk_session.images.slot[i]))) {
+                rc=GPU_OK;vk_session.image_token=next;vk_session.current=i;vk_session.target_filled=false;
                 vk_session.phase=VKS_ACQUIRED;*image=next;*index=i;
             } else vk_session_fail(rc);
         }
@@ -406,6 +482,7 @@ int gpu_vk_surface_acquire(int owner,int64_t token,int64_t *image,int *index) {
 
 int gpu_vk_upload_target_locked(int owner,int64_t session,int64_t image_token,struct gpu_vk_upload_target *out) {
     if (!out || owner<=0 || session<=0 || image_token<=0) return GPU_ERR_PARAM;
+    if (vk_session.pt.software) return GPU_ERR_UNSUPPORTED;
     if (owner!=vk_session.owner || session!=vk_session.token || image_token!=vk_session.image_token ||
         vk_session.phase!=VKS_ACQUIRED || !vk_session_live()) return GPU_ERR_STATE;
     int i=vk_session.current;
@@ -454,8 +531,8 @@ int gpu_vk_cmd_begin(int owner,int64_t token,int64_t *cmd) {
     if (mesa_dc_call(d,"vkBeginCommandBuffer",2,(uint64_t[]){vk_session.r.cmdbuf,o},2,0)<0) {mesa_dc_free(d);rc=GPU_ERR_NOMEM;goto fail;}
     if ((rc=vks_dc_done(d,true,NULL,0))) goto fail;
     int i=vk_session.current;
-    if ((rc=vks_barrier_in(vk_session.images.image[i],vk_session.foreign[i],vk_session.foreign[i]))) goto fail;
-    vk_session.phase=VKS_RECORDING;vk_session.vertices=0;vk_session.cmd_token=t;*cmd=t;
+    if ((rc=vks_barrier_in(vk_session.images.image[i],!vk_session.pt.software && vk_session.foreign[i],vk_session.foreign[i]))) goto fail;
+    vk_session.phase=VKS_RECORDING;vk_session.vertices=0;vk_session.index_count=0;vk_session.cmd_token=t;*cmd=t;
     gpu_vk_session_leave();return GPU_OK;
 fail:
     vk_session_fail(rc);gpu_vk_session_leave();return rc;
@@ -522,7 +599,12 @@ fail:
 int gpu_vk_cmd_end(int owner,int64_t token,int64_t cmd) {
     int rc=vks_enter(owner,token);if (rc) return rc;
     if (!vks_recording(cmd) || !vk_session.target_filled) {gpu_vk_session_leave();return GPU_ERR_STATE;}
-    rc=vks_record_barrier(vk_session.images.image[vk_session.current],VK_IMAGE_LAYOUT_GENERAL,
+    if (vk_session.pt.software) {
+        rc=vks_record_barrier(vk_session.images.image[vk_session.current],VK_IMAGE_LAYOUT_GENERAL,
+            VK_QUEUE_FAMILY_IGNORED,VK_QUEUE_FAMILY_IGNORED,VK_ACCESS_MEMORY_WRITE_BIT,VK_ACCESS_TRANSFER_READ_BIT,
+            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT);
+        if (!rc) rc=vks_sw_record_copy();
+    } else rc=vks_record_barrier(vk_session.images.image[vk_session.current],VK_IMAGE_LAYOUT_GENERAL,
         vk_session.family,VKS_FOREIGN,VK_ACCESS_MEMORY_WRITE_BIT,0,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
     if (!rc) rc=vks_dc_simple("vkEndCommandBuffer",1,&vk_session.r.cmdbuf,true);
     if (rc) vk_session_fail(rc);else vk_session.phase=VKS_EXECUTABLE;
@@ -542,10 +624,17 @@ int gpu_vk_queue_submit(int owner,int64_t token,int64_t cmd) {
     mesa_dc_fix(d,io+offsetof(VkSubmitInfo,pCommandBuffers),co);
     if (mesa_dc_call(d,"vkQueueSubmit",4,(uint64_t[]){vk_session.r.queue,1,io,vk_session.fence},4,0)<0) {mesa_dc_free(d);rc=GPU_ERR_NOMEM;goto fail;}
     if ((rc=vks_dc_done(d,true,NULL,0))) goto fail;
-    d=mesa_dc_new();if (!d) {rc=GPU_ERR_NOMEM;goto fail;}
-    f=mesa_dc_in(d,&vk_session.fence,8);
-    if (mesa_dc_call(d,"vkWaitForFences",5,(uint64_t[]){vk_session.r.dev,1,f,1,VKS_MAX_WAIT_NS},4,0)<0) {mesa_dc_free(d);rc=GPU_ERR_NOMEM;goto fail;}
-    if ((rc=vks_dc_done(d,true,NULL,0))) goto fail;
+    if (vk_session.pt.software) {
+        if ((rc=vks_sw_wait_fence(vk_session.r.dev,vk_session.fence))) goto fail;
+    } else {
+        d=mesa_dc_new();if (!d) {rc=GPU_ERR_NOMEM;goto fail;}
+        f=mesa_dc_in(d,&vk_session.fence,8);
+        if (mesa_dc_call(d,"vkWaitForFences",5,(uint64_t[]){vk_session.r.dev,1,f,1,VKS_MAX_WAIT_NS},4,0)<0) {
+            mesa_dc_free(d);rc=GPU_ERR_NOMEM;goto fail;
+        }
+        if ((rc=vks_dc_done(d,true,NULL,0))) goto fail;
+    }
+    vks_sets_release_locked();
     vk_session.phase=VKS_GPU_READY;vk_session.foreign[vk_session.current]=true;vk_session.cmd_token=0;
     gpu_vk_session_leave();return GPU_OK;
 fail:
@@ -556,7 +645,7 @@ int gpu_vk_surface_present(int owner,int64_t token,int64_t image,int64_t *serial
     if (!serial) return GPU_ERR_PARAM;
     int rc=vks_enter(owner,token);if (rc) return rc;
     if (vk_session.phase!=VKS_GPU_READY || image!=vk_session.image_token || vk_session.serial==INT64_MAX) {gpu_vk_session_leave();return GPU_ERR_STATE;}
-    rc=gpu_present_zc_show(&vk_session.pt,vk_session.images.slot[vk_session.current]);
+    rc=vk_session.pt.software?vks_sw_show():gpu_present_zc_show(&vk_session.pt,vk_session.images.slot[vk_session.current]);
     if (rc) vk_session_fail(rc);
     else {vk_session.phase=VKS_FREE;vk_session.image_token=0;*serial=++vk_session.serial;}
     gpu_vk_session_leave();return rc;

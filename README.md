@@ -246,6 +246,15 @@ read-only by default; functions that change state carry `public_rw`, and raw ker
 `private`. File descriptors, process handles and audio routes are owned by the calling process and checked
 on every call.
 
+For native applications, use the protected [OpenGL SDK](userspace/rmi/GL_STANDARD.md),
+[EGL window and context bindings](userspace/rmi/EGL_STANDARD.md), or
+[managed Vulkan surfaces](userspace/rmi/VK_SURFACE.md) and their
+[typed Vulkan adapters](userspace/rmi/VK_STANDARD.md). Software presentation
+targets the boot framebuffer without probing a graphics card. Applications
+remain ring-3 RMI programs. Khronos command names in the transport catalogue
+are not a list of supported public functions. See also the
+[registry inventory and test commands](userspace/rmi/GPU_PORTING.md).
+
 The `gpu` space exposes the Mesa command layer: `client_open`, `call_gl` (`call_opengl_func`), `call_gl_int`, `call_vk` (`call_vulkan_func`),
 `call_vk_raw` (`call_vulkan_func_raw`), `batch_begin`/`batch_gl`/`batch_vk`/`batch_flush`/`batch_result`, plus `gl_commands`,
 `vk_commands`, `gl_sig`, `vk_sig` and `api_info`. GL and Vulkan arguments travel as typed records in

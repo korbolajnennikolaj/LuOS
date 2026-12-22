@@ -610,11 +610,12 @@ void vfs_poll_wake(void) { scheduler_wake_all((void *)&vfs_poll_chan); }
 int gpu_dev_default(void);
 
 static int gpu_node_ioctl(struct ufile *f, uint64_t cmd, uint64_t arg) {
+    if (!mesa_host_authorized()) return -LX_EACCES;
     switch (cmd) {
         case GPU_IOC_ATTACH: {
             int dev;
             if (copy_from_user(&dev, arg, sizeof(dev))) return -LX_EFAULT;
-            gpu_core_refresh();
+            dev=mesa_host_device();
             int r = gpu_translator_attach(dev);
             if (r == GPU_OK) mesa_host_attached();
             return r;
@@ -670,6 +671,7 @@ static int gpu_node_ioctl(struct ufile *f, uint64_t cmd, uint64_t arg) {
 
 static int64_t gpu_node_read(struct ufile *f, void *buf, uint64_t n) {
     (void)f;
+    if (!mesa_host_authorized()) return -LX_EACCES;
     if (n < 4096) return -LX_EINVAL;
     int dev = gpu_dev_default();
     uint32_t len = 0;
@@ -679,6 +681,7 @@ static int64_t gpu_node_read(struct ufile *f, void *buf, uint64_t n) {
 
 static int64_t gpu_node_write(struct ufile *f, const void *buf, uint64_t n) {
     (void)f;
+    if (!mesa_host_authorized()) return -LX_EACCES;
     if (n < 24 || n > 24 + 8 + 56 * 1024 + 192 * 8) return -LX_EINVAL;
     uint32_t head[6];
     memcpy(head, buf, 24);
@@ -688,6 +691,7 @@ static int64_t gpu_node_write(struct ufile *f, const void *buf, uint64_t n) {
 
 static int gpu_node_poll(struct ufile *f) {
     (void)f;
+    if (!mesa_host_authorized()) return LX_POLLERR;
     int m = 0;
     int dev = gpu_dev_default();
     if (mesa_frame_pending(dev)) m |= LX_POLLIN | LX_POLLRDNORM;
@@ -726,7 +730,10 @@ static int dev_open(const char *abs, uint32_t flags, struct ufile **out) {
     if (strcmp(n, "null") == 0) ops = &null_ops;
     else if (strcmp(n, "zero") == 0) ops = &zero_ops;
     else if (strcmp(n, "random") == 0 || strcmp(n, "urandom") == 0) ops = &rand_ops;
-    else if (strcmp(n, "gpu") == 0) ops = &gpu_node_ops;
+    else if (strcmp(n, "gpu") == 0) {
+        if (!mesa_host_authorized()) return -LX_EACCES;
+        ops = &gpu_node_ops;
+    }
     else if (strcmp(n, "tty") == 0 || strcmp(n, "console") == 0) {
         *out = vfs_console_open();
         return *out ? 0 : -LX_ENOMEM;

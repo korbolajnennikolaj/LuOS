@@ -5,7 +5,7 @@
 #include <string.h>
 
 /* This header uses the ordinary LuOS ring-3 RMI ABI, not Linux libGL/EGL.
- * It carries supported standard GL calls to an exclusive private 3.3 core
+ * It carries supported standard GL calls to an exclusive private robust OpenGL
  * context. No raw client, host pointer, GBM object or DRM handle is issued.
  */
 typedef struct rmi_gl_surface {
@@ -51,20 +51,23 @@ static inline rmi_value_t rmi_gl_surface_int(int64_t v) {
     rmi_value_t r={0};r.type=RMI_INT;r.u.i=v;return r;
 }
 /* Calling open is explicit fullscreen consent. */
-static inline int rmi_gl_surface_open(rmi_gl_surface_t *s,rmi_space_t gpu,int dev,int mon) {
-    if (!s || !gpu || dev<0 || mon<0) return RMI_ERR_INVAL;
+static inline int rmi_gl_surface_open_profile(rmi_gl_surface_t *s,rmi_space_t gpu,int dev,int mon,int compatibility) {
+    if (!s || !gpu || !((dev==-1&&mon==-1)||(dev>=0&&mon>=0))) return RMI_ERR_INVAL;
     memset(s,0,sizeof(*s));s->gpu=gpu;
-    rmi_value_t a[]={rmi_gl_surface_int(1),rmi_gl_surface_int(dev),rmi_gl_surface_int(mon),rmi_gl_surface_int(1)};
+    rmi_value_t a[]={rmi_gl_surface_int(compatibility?2:1),rmi_gl_surface_int(dev),rmi_gl_surface_int(mon),rmi_gl_surface_int(1)};
     rmi_value_t out[4]={0};int n=0,r=rmi_call(gpu,"gl_surface_open",a,4,out,4,&n);
     if(r)return r;
     if(n!=4)return RMI_ERR_PROTO;
     for(int i=0;i<4;i++)if(out[i].type!=RMI_INT)return RMI_ERR_PROTO;
     if(out[0].u.i<=0)return RMI_ERR_PROTO;
     s->handle=out[0].u.i; /* preserve handle for cleanup even on bad metadata */
-    if((out[1].u.i!=1&&out[1].u.i!=2)||out[2].u.i<=0||out[2].u.i>4096||
+    if((out[1].u.i!=1&&out[1].u.i!=2&&out[1].u.i!=3)||out[2].u.i<=0||out[2].u.i>4096||
        out[3].u.i<=0||out[3].u.i>2160)return RMI_ERR_PROTO;
     s->path=(uint32_t)out[1].u.i;s->width=(uint32_t)out[2].u.i;s->height=(uint32_t)out[3].u.i;
     return RMI_OK;
+}
+static inline int rmi_gl_surface_open(rmi_gl_surface_t *s,rmi_space_t gpu,int dev,int mon) {
+    return rmi_gl_surface_open_profile(s,gpu,dev,mon,0);
 }
 static inline int rmi_gl_surface_step(rmi_gl_surface_t *s,const char *name) {
     if(!s||!s->gpu||s->handle<=0)return RMI_ERR_INVAL;

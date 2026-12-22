@@ -14,4 +14,8 @@ static const uint32_t gpu_gl_surface_context_attrs[] = {
     0x31bd,0x31bf,  /* EGL_CONTEXT_OPENGL_RESET_NOTIFICATION_STRATEGY_KHR: lose context */
     0x3038,         /* EGL_NONE */
 };
+static const uint32_t gpu_gl_surface_compat_attrs[] = {
+    0x3098,3, 0x30fb,3, 0x30fd,2, 0x30fc,4,
+    0x31bd,0x31bf, 0x3038,
+};
 #endif

@@ -10,6 +10,7 @@ struct gpu_vk_session_view {
     int client, owner;
     int64_t session;
     uint32_t epoch, family;
+    bool software;
     uint64_t physical, device, queue;
 };
 int gpu_vk_session_enter(int owner,int64_t session,struct gpu_vk_session_view *out);
@@ -38,8 +39,24 @@ int gpu_vk_cmd_copy(int owner,int64_t session,int64_t cmd,int64_t src,int64_t ds
 /* Known bounded graphics pipeline: vertex position+RGB, push matrix, depth.
  * Arbitrary SPIR-V is NOT admitted by this API. */
 #define GPU_VK_SURFACE_MAX_VERTICES 512u
+#define GPU_VK_SURFACE_MAX_INDICES 3072u
+#define GPU_VK_SURFACE_MAX_INSTANCES 1024u
+int gpu_vk_cmd_upload_indices(int owner,int64_t session,int64_t cmd,uint32_t index_type,const void *data,uint32_t len);
+int gpu_vk_cmd_draw_instanced(int owner,int64_t session,int64_t cmd,int64_t pipeline,uint32_t first,uint32_t count,uint32_t instances,uint32_t first_instance,const void *matrix,uint32_t len);
+int gpu_vk_cmd_draw_indexed(int owner,int64_t session,int64_t cmd,int64_t pipeline,uint32_t first,uint32_t count,int32_t offset,uint32_t instances,uint32_t first_instance,const void *matrix,uint32_t len);
+int gpu_vk_pipeline_create_state(int owner,int64_t token,const void *vs,uint32_t vn,const void *fs,uint32_t fn,uint32_t w,uint32_t h,const void *state,uint32_t state_len,int64_t *pipeline);
+int gpu_vk_variant_from_modules(int owner,int64_t token,int64_t vs,int64_t fs,uint32_t w,uint32_t h,const void *state,uint32_t state_len,int64_t *pipeline);
+int gpu_vk_variant_uniform(int owner,int64_t token,int64_t vs,int64_t fs,int64_t descriptor_layout,const void *state,uint32_t len,int64_t *pipeline);
+int gpu_vk_cmd_bind_set(int owner,int64_t session,int64_t cmd,int64_t pipeline,int64_t set,int64_t public_layout);
+int gpu_vk_pipeline_destroy(int owner,int64_t session,int64_t pipeline);
+int gpu_vk_cmd_bind_pipeline(int owner,int64_t session,int64_t cmd,int64_t pipeline);
+int gpu_vk_shader_create(int owner,int64_t session,const void *bytes,uint32_t len,int32_t *vkresult,int64_t *token);
+int gpu_vk_shader_destroy(int owner,int64_t session,int64_t token);
+int gpu_vk_pipeline_create_spirv(int owner,int64_t token,const void *vs,uint32_t vn,const void *fs,uint32_t fn,uint32_t w,uint32_t h,int64_t *pipeline);
 int gpu_vk_pipeline_create(int owner,int64_t session,int program,int64_t *pipeline);
 /* Typed straight-line VFR1 fragment expression, never raw SPIR-V. */
+int gpu_vk_pipeline_create_texture(int owner,int64_t session,uint32_t width,uint32_t height,int64_t *pipeline);
+int gpu_vk_cmd_upload_texture(int owner,int64_t session,int64_t cmd,const void *data,uint32_t len);
 int gpu_vk_pipeline_create_ir(int owner,int64_t session,const void *ir,uint32_t len,int64_t *pipeline);
 int gpu_vk_cmd_upload_vertices(int owner,int64_t session,int64_t cmd,const void *data,uint32_t len);
 int gpu_vk_cmd_render_begin(int owner,int64_t session,int64_t cmd,int64_t pipeline,uint32_t clear_rgba);

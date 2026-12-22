@@ -207,7 +207,11 @@ struct rmi_api {
     int (*set)(rmi_space_t sp, const char *name, const rmi_value_t *v);
     int (*call)(rmi_space_t sp, const char *fn, const rmi_value_t *args, int nargs, rmi_value_t *ret, int nret_cap,
                 int *nret);
+#ifdef __cplusplus
+    int (*export_fn)(rmi_space_t sp, const char *fn, rmi_fn_t impl, void *ctx, const char *sig);
+#else
     int (*export)(rmi_space_t sp, const char *fn, rmi_fn_t impl, void *ctx, const char *sig);
+#endif
     int (*subscribe)(rmi_space_t sp, const char *event, rmi_event_fn_t cb, void *ctx);
     int (*publish)(rmi_space_t sp, const char *event, const rmi_value_t *args, int nargs);
     int (*describe)(rmi_space_t sp, char *buf, size_t cap);
