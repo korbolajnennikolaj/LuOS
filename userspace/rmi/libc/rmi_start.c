@@ -13,10 +13,12 @@
 
 extern int main(int argc, char **argv);
 extern char **environ __attribute__((weak));
+extern void rmi_run_atexit(void) __attribute__((weak));
 
 __attribute__((noreturn)) void rmi_start_main(int argc, char **argv) {
     if (&environ) environ = argv + argc + 1;
     int code = main(argc, argv);
+    if(rmi_run_atexit)rmi_run_atexit();
     rmi_exit(code);
 }
 

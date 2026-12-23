@@ -19,6 +19,7 @@ struct gpu_ring_slot *gpu_slot_by_seq(int dev_idx, uint32_t seq);
 #include "kernel/proc/syscall.h"
 #include "kernel/proc/vfs.h"
 #include "kernel/scheduler/scheduler.h"
+#include "drivers/GPU/gpu_completion.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -89,6 +90,11 @@ static volatile uint32_t mesa_epoch;
 static char mesa_env[MESA_HOST_ENV_MAX];
 static struct mesa_host_info mesa_info_v;
 static uint32_t mesa_frame_seq;
+static uint32_t mesa_next_frame_seq(void) {
+    uint32_t seq;
+    do seq = __atomic_add_fetch(&mesa_frame_seq, 1, __ATOMIC_RELAXED); while (!seq);
+    return seq;
+}
 static volatile int mesa_host_card;
 static int host_pinned;
 static uint64_t mesa_boot_rets[MESA_MAX_CALLS];
@@ -97,13 +103,71 @@ static volatile uint32_t mesa_boot_nrets;
 static struct {
     volatile int busy;
     volatile int done;
-    volatile uint32_t seq;
+    uint32_t seq, epoch;
     uint32_t status;
     uint32_t nrets;
     uint64_t rets[MESA_MAX_CALLS];
     uint32_t outs_len;
     uint8_t outs[MESA_DC_OUTS_MAX];
 } mesa_dcr;
+
+/* A reply may still arrive after a timed-out caller gives up its slot. Protect
+ * checking its identity and publishing the entire payload as one operation. */
+static spinlock_t mesa_dcr_lock = SPINLOCK_INIT;
+
+static void mesa_dcr_begin(uint32_t seq, uint32_t epoch) {
+    uint64_t flags = spin_lock_irqsave(&mesa_dcr_lock);
+    mesa_dcr.seq = seq;
+    mesa_dcr.epoch = epoch;
+    mesa_dcr.status = mesa_dcr.nrets = mesa_dcr.outs_len = 0;
+    __atomic_store_n(&mesa_dcr.done, 0, __ATOMIC_RELEASE);
+    spin_unlock_irqrestore(&mesa_dcr_lock, flags);
+}
+
+static bool mesa_dcr_publish(uint32_t seq, uint32_t epoch, uint32_t status,
+                             const void *rets, uint32_t n, const void *outs, uint32_t len) {
+    uint64_t flags = spin_lock_irqsave(&mesa_dcr_lock);
+    /* seq == 0 is reserved for the dead host's epoch-wide failure. */
+    bool active = mesa_dcr.seq && (!seq || seq == mesa_dcr.seq) &&
+                  epoch == mesa_dcr.epoch && !mesa_dcr.done;
+    if (active) {
+        if (n > MESA_MAX_CALLS) n = MESA_MAX_CALLS;
+        if (len > MESA_DC_OUTS_MAX) len = MESA_DC_OUTS_MAX;
+        if (n) memcpy(mesa_dcr.rets, rets, (size_t)n * 8);
+        if (len) memcpy(mesa_dcr.outs, outs, len);
+        mesa_dcr.nrets = n;
+        mesa_dcr.outs_len = len;
+        mesa_dcr.status = status;
+        __atomic_store_n(&mesa_dcr.done, 1, __ATOMIC_RELEASE);
+    }
+    spin_unlock_irqrestore(&mesa_dcr_lock, flags);
+    if (active) scheduler_wake_all((void *)&mesa_dcr.done);
+    return active;
+}
+
+static int mesa_dcr_finish(uint32_t seq, int wait_result, uint64_t *rets, int max_rets,
+                           void *outs, uint32_t outs_cap) {
+    int r = GPU_ERR_TIMEOUT;
+    uint64_t flags = spin_lock_irqsave(&mesa_dcr_lock);
+    if (seq == mesa_dcr.seq) {
+        if (!wait_result && mesa_dcr.done) {
+            if (rets && max_rets > 0) {
+                int n = (int)mesa_dcr.nrets < max_rets ? (int)mesa_dcr.nrets : max_rets;
+                memcpy(rets, mesa_dcr.rets, (size_t)n * 8);
+                if (n < max_rets) memset(rets + n, 0, (size_t)(max_rets - n) * 8);
+            }
+            if (outs && outs_cap) {
+                uint32_t n = mesa_dcr.outs_len < outs_cap ? mesa_dcr.outs_len : outs_cap;
+                memcpy(outs, mesa_dcr.outs, n);
+            }
+            r = mesa_dcr.status ? GPU_ERR_STATE : GPU_OK;
+        }
+        mesa_dcr.seq = 0;
+    }
+    spin_unlock_irqrestore(&mesa_dcr_lock, flags);
+    return r;
+}
+
 
 struct mesa_build {
     struct mesa_call calls[MESA_MAX_CALLS];
@@ -280,6 +344,40 @@ static bool mesa_compile_gl(struct mesa_build *b, uint16_t cmd_index, gpu_cmd_re
     os->result_off = rec->result_off;
     os->has_ret = sig->has_ret;
     os->nout = 0;
+
+    /* Program reflection has four separate OUT pointers in GL. Allocate
+     * those fields together in host-frame storage; no process pointer or
+     * client-chosen offset is ever forwarded to the driver. */
+    if (sig->out_kind == M_OUT_ATTACHED_SHADERS) {
+        uint64_t count=rec->args[1];
+        if(sig->argc!=4 || count>1019 || result_cap!=GPU_RESULT_HDR+4+4*count)return false;
+        uint32_t bytes=4+4*(uint32_t)count;
+        mb_align(b,4);
+        uint32_t base=mb_put(b,NULL,bytes);if(b->overflow)return false;
+        c->args[0]=rec->args[0];c->args[1]=count;c->args[2]=base;
+        c->args[3]=count?base+4:0xFFFE;
+        c->fmask|=(uint32_t)MESA_ACLS_PTR<<4|(uint32_t)MESA_ACLS_PTR<<6;
+        os->out_len[0]=(uint16_t)bytes;os->out_at[0]=mb_out(b,base,bytes,0);os->nout=1;
+        return !b->overflow;
+    }
+    if (sig->out_kind == M_OUT_ACTIVE_DECL) {
+        uint64_t capacity = rec->args[2];
+        if (sig->argc != 7 || capacity > 4064 ||
+            result_cap != GPU_RESULT_HDR + 12 + capacity) return false;
+        uint32_t total = 12 + (uint32_t)capacity;
+        mb_align(b, 4);
+        uint32_t base = mb_put(b, NULL, total);
+        if (b->overflow) return false;
+        for (int i = 0; i < 3; ++i) c->args[i] = rec->args[i];
+        for (int i = 3; i < 7; ++i) {
+            c->args[i] = (i == 6 && !capacity) ? 0xFFFE : base + 4*(i - 3);
+            c->fmask |= (uint32_t)MESA_ACLS_PTR << (2*i);
+        }
+        os->out_len[0] = (uint16_t)total;
+        os->out_at[0] = mb_out(b, base, total, 0);
+        os->nout = 1;
+        return !b->overflow;
+    }
 
     for (int i = 0; i < sig->argc; i++) {
         uint64_t val = i < 6 ? rec->args[i] : 0;
@@ -769,7 +867,7 @@ static bool mesa_compile_slot(struct gpu_ring_slot *slot, int dev_idx) {
         bool alloc = mesa_frame_alloc(&f);
         spin_unlock_irqrestore(&mesa_lock, flags);
         if (alloc) {
-            uint32_t seq = ++mesa_frame_seq;
+            uint32_t seq = mesa_next_frame_seq();
             bool wants_pix = false;
             uint32_t pix_len = 0;
             for (uint16_t i = 0; i < hdr->cmd_count && i < GPU_BATCH_MAX_CMDS; i++) {
@@ -930,7 +1028,7 @@ static void mesa_bootstrap_push(void) {
         kfree(ctx);
         return;
     }
-    uint32_t seq = ++mesa_frame_seq;
+    uint32_t seq = mesa_next_frame_seq();
     if (!mesa_finalize(&ctx->b, seq, f, 0xFFFFFFFEu, -1, 0, 0, ctx->b.calls_n)) {
         mesa_frame_free(f);
         kfree(ctx);
@@ -1035,7 +1133,7 @@ static void mesa_host_task(void *arg) {
     mesa_attached = false;
     mesa_boot_done = false;
     mesa_info_v.gl_ok=mesa_info_v.vk_ok=0;
-    mesa_epoch++;
+    uint32_t dead_epoch = __atomic_fetch_add(&mesa_epoch, 1, __ATOMIC_ACQ_REL);
 
     for (int i = 0; i < MESA_MAX_FRAMES; i++) {
         struct mesa_frame *f = &mesa_frames[i];
@@ -1053,13 +1151,7 @@ static void mesa_host_task(void *arg) {
             gpu_slot_publish(fdev, fslot, GPU_ERR_NO_TRANSLATOR);
     }
     mesa_boot_nrets = 0;
-    if (mesa_dcr.seq) {
-        mesa_dcr.status = 1;
-        mesa_dcr.nrets = 0;
-        mesa_dcr.outs_len = 0;
-        __atomic_store_n(&mesa_dcr.done, 1, __ATOMIC_RELEASE);
-        scheduler_wake_all((void *)&mesa_dcr.done);
-    }
+    (void)mesa_dcr_publish(0, dead_epoch, 1, NULL, 0, NULL, 0);
 
     if (!booted) {
         if (mesa_host_card>0 && mesa_host_card==mesa_prime_resolved) {
@@ -1265,6 +1357,17 @@ int mesa_prime_set(int sel) {
 }
 
 int mesa_prime_get(void) { return mesa_prime_sel; }
+int mesa_prime_route(uint32_t *generation) {
+    uint32_t first, last;
+    int resolved;
+    do {
+        first = __atomic_load_n(&mesa_prime_gen, __ATOMIC_ACQUIRE);
+        resolved = __atomic_load_n(&mesa_prime_resolved, __ATOMIC_ACQUIRE);
+        last = __atomic_load_n(&mesa_prime_gen, __ATOMIC_ACQUIRE);
+    } while (first != last);
+    if (generation) *generation = last;
+    return resolved - 1;
+}
 const char *mesa_prime_name(int sel) {
     if (sel == MESA_PRIME_AUTO) return "auto";
     if (sel == MESA_PRIME_LLVM) return "llvm";
@@ -1408,28 +1511,24 @@ int mesa_frame_complete(int dev_idx, uint32_t slot_seq, uint32_t seq, const uint
         }
         return GPU_ERR_PARAM;
     }
+    if (slot_seq == MESA_DIRECT_SEQ) {
+        if (!seq || h.seq != seq) {
+            spin_unlock_irqrestore(&mesa_lock, flags);
+            return GPU_ERR_PARAM;
+        }
+        uint32_t epoch = f->direct_epoch;
+        mesa_frame_free(f);
+        spin_unlock_irqrestore(&mesa_lock, flags);
+        const uint8_t *rp = data + sizeof(h);
+        uint32_t rb = h.rets * 8;
+        /* A valid but late response is consumed, not delivered to a new call. */
+        (void)mesa_dcr_publish(seq, epoch, h.status, rp, h.rets, rp + rb, len - sizeof(h) - rb);
+        return GPU_OK;
+    }
     spin_unlock_irqrestore(&mesa_lock, flags);
 
     if (slot_seq == 0xFFFFFFFEu) {
         mesa_boot_complete(&h, data, len);
-        mesa_frame_free(f);
-        return GPU_OK;
-    }
-
-    if (slot_seq == MESA_DIRECT_SEQ) {
-        if (h.seq == mesa_dcr.seq && sizeof(struct mesa_done_hdr) + (size_t)h.rets * 8 <= len) {
-            uint32_t n = h.rets < MESA_MAX_CALLS ? h.rets : MESA_MAX_CALLS;
-            const uint8_t *rp = data + sizeof(struct mesa_done_hdr);
-            memcpy(mesa_dcr.rets, rp, (size_t)n * 8);
-            mesa_dcr.nrets = n;
-            uint32_t olen = len - (uint32_t)sizeof(struct mesa_done_hdr) - h.rets * 8;
-            if (olen > MESA_DC_OUTS_MAX) olen = MESA_DC_OUTS_MAX;
-            memcpy(mesa_dcr.outs, rp + (size_t)h.rets * 8, olen);
-            mesa_dcr.outs_len = olen;
-            mesa_dcr.status = h.status;
-            __atomic_store_n(&mesa_dcr.done, 1, __ATOMIC_RELEASE);
-            scheduler_wake_all((void *)&mesa_dcr.done);
-        }
         mesa_frame_free(f);
         return GPU_OK;
     }
@@ -1509,12 +1608,12 @@ int mesa_host_device(void) {
 
 void mesa_host_attached(void) {
     mesa_attached = true;
-    mesa_epoch++;
+    __atomic_add_fetch(&mesa_epoch, 1, __ATOMIC_ACQ_REL);
     mesa_failed_v = false;
     mesa_bootstrap_push();
 }
 
-uint32_t mesa_epoch_get(void) { return mesa_epoch; }
+uint32_t mesa_epoch_get(void) { return __atomic_load_n(&mesa_epoch, __ATOMIC_ACQUIRE); }
 
 void mesa_on_flush(int dev_idx, struct gpu_ring_slot *slot) {
     gpu_batch_hdr *hdr = (gpu_batch_hdr *)slot->data;
@@ -1616,45 +1715,30 @@ int mesa_dc_run(struct mesa_dc *d, uint64_t *rets, int max_rets, void *outs, uin
     uint32_t epoch = mesa_epoch_get();
     if (!mesa_ready()) return GPU_ERR_NO_TRANSLATOR;
     while (__atomic_exchange_n(&mesa_dcr.busy, 1, __ATOMIC_ACQ_REL)) scheduler_sleep_ms(1);
+    uint32_t seq = mesa_next_frame_seq();
+    mesa_dcr_begin(seq, epoch);
     struct mesa_frame *f = NULL;
     uint64_t flags = spin_lock_irqsave(&mesa_lock);
-    bool alloc = mesa_frame_alloc(&f);
-    spin_unlock_irqrestore(&mesa_lock, flags);
-    if (!alloc) {
-        __atomic_store_n(&mesa_dcr.busy, 0, __ATOMIC_RELEASE);
-        return GPU_ERR_BUSY;
-    }
-    uint32_t seq = ++mesa_frame_seq;
-    mesa_dcr.status = 0;
-    mesa_dcr.nrets = 0;
-    mesa_dcr.outs_len = 0;
-    __atomic_store_n(&mesa_dcr.done, 0, __ATOMIC_RELEASE);
-    mesa_dcr.seq = seq;
-    if (!mesa_finalize(&d->b, seq, f, MESA_DIRECT_SEQ, -1, 0, 0, d->b.calls_n)) {
+    int setup = GPU_OK;
+    if (!mesa_ready() || mesa_epoch_get() != epoch) setup = GPU_ERR_NO_TRANSLATOR;
+    else if (!mesa_frame_alloc(&f)) setup = GPU_ERR_BUSY;
+    else if (!mesa_finalize(&d->b, seq, f, MESA_DIRECT_SEQ, -1, 0, 0, d->b.calls_n)) {
         mesa_frame_free(f);
-        mesa_dcr.seq = 0;
-        __atomic_store_n(&mesa_dcr.busy, 0, __ATOMIC_RELEASE);
-        return GPU_ERR_OVERFLOW;
-    }
-    f->direct_epoch = epoch;
-    mesa_frame_publish(f);
-    int w = scheduler_wait((void *)&mesa_dcr.done, &mesa_dcr.done, timeout_ms);
-    int r = GPU_OK;
-    if (w) {
-        r = GPU_ERR_TIMEOUT;
+        setup = GPU_ERR_OVERFLOW;
     } else {
-        if (rets && max_rets > 0) {
-            int n = (int)mesa_dcr.nrets < max_rets ? (int)mesa_dcr.nrets : max_rets;
-            memcpy(rets, mesa_dcr.rets, (size_t)n * 8);
-            if (n < max_rets) memset(rets + n, 0, (size_t)(max_rets - n) * 8);
-        }
-        if (outs && outs_cap) {
-            uint32_t n = mesa_dcr.outs_len < outs_cap ? mesa_dcr.outs_len : outs_cap;
-            memcpy(outs, mesa_dcr.outs, n);
-        }
-        if (mesa_dcr.status) r = GPU_ERR_STATE;
+        /* A disappearing host cannot retire and recycle a half-built frame. */
+        f->direct_epoch = epoch;
+        f->ready = true;
     }
-    mesa_dcr.seq = 0;
+    spin_unlock_irqrestore(&mesa_lock, flags);
+    if (setup != GPU_OK) {
+        (void)mesa_dcr_finish(seq, -1, NULL, 0, NULL, 0);
+        __atomic_store_n(&mesa_dcr.busy, 0, __ATOMIC_RELEASE);
+        return setup;
+    }
+    vfs_poll_wake();
+    int w = gpu_wait_completion(&mesa_dcr.done, timeout_ms);
+    int r = mesa_dcr_finish(seq, w, rets, max_rets, outs, outs_cap);
     __atomic_store_n(&mesa_dcr.busy, 0, __ATOMIC_RELEASE);
     return r;
 }
@@ -1679,6 +1763,13 @@ bool mesa_card_context(struct mesa_card_ctx *out) {
     out->ctx = mesa_boot_rets[5];
     if (strstr(mesa_info_v.renderer, "llvmpipe") || strstr(mesa_info_v.renderer, "softpipe")) return false;
     return out->drm_fd >= 0 && out->gbm && out->dpy && out->ctx;
+}
+
+struct process *mesa_pinned_process_ref(uint32_t epoch) {
+    uint64_t flags=spin_lock_irqsave(&mesa_host_proc_lock);
+    struct process *p=epoch&&host_pinned&&epoch==mesa_epoch&&mesa_ready()?mesa_host_proc:NULL;
+    if(p&&(!p->exiting&&!p->done))__atomic_add_fetch(&p->refs,1,__ATOMIC_ACQ_REL);else p=NULL;
+    spin_unlock_irqrestore(&mesa_host_proc_lock,flags);return p;
 }
 
 static void *mesa_file_ref(int fd,uint32_t epoch) {

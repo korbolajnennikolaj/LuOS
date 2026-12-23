@@ -136,16 +136,12 @@ static int dfn_blit(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, in
     if ((uint64_t)dy + (uint64_t)h * (uint64_t)scale > fh) return RMI_ERR_INVAL;
 
     for (int64_t y = 0; y < h; y++) {
-        const uint32_t *src = (const uint32_t *)(px + (uint64_t)y * (uint64_t)w * 4u);
-        for (int64_t s = 0; s < scale; s++) {
-            uint32_t *dst = (uint32_t *)(fb + (uint64_t)(dy + y * scale + s) * pitch + (uint64_t)dx * 4u);
-            for (int64_t x = 0; x < w; x++) {
-                uint32_t p = src[x] | 0xFF000000u;
-                for (int64_t k = 0; k < scale; k++) dst[x * scale + k] = p;
-            }
+        const uint8_t *src=px+(size_t)y*w*4;
+        for(int64_t row=0;row<scale;row++) {
+            int r=limine_video_blit_row(dx,dy+y*scale+row,src,w,scale);
+            if(r)return r>0?RMI_ERR_BUSY:RMI_ERR_INVAL;
         }
     }
-    if (via_console) limine_video_damage_rect((uint32_t)dx, (uint32_t)dy, (uint32_t)(w * scale), (uint32_t)(h * scale));
     return ret_int(ret, cap, 0);
 }
 

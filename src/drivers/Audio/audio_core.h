@@ -290,6 +290,7 @@ struct audio_core_driver *return_audio_core_driver(void);
 struct driver *return_meta_audio_core_driver(void);
 
 int audio_get_device_count(void);
+uint32_t audio_device_generation(int idx);
 struct audio_device *audio_get_device(int idx);
 int audio_get_default_capture(void);
 

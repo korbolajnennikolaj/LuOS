@@ -40,6 +40,8 @@ extern bool gpu_gl_dmabufs_drop(int owner,int64_t session,bool host_alive) __att
 struct gls {
     int cl;
     uint32_t epoch; /* nonzero for epoch-pinned native lease */
+    uint16_t last_op;
+    bool software, reported_slow;
     char err[128];
     uint64_t r64;
     uint16_t rlen;
@@ -69,20 +71,33 @@ static void gls_fail(struct gls *g, const char *what) {
 }
 
 static int gls_flush(struct gls *g, uint32_t timeout_ms) {
+    const uint32_t requested=timeout_ms;
     if (g->epoch) {
         if (!mesa_ready() || mesa_epoch_get() != g->epoch) return GLS_ERR;
-        if (timeout_ms > 3000) timeout_ms = 3000;
+        /* A software renderer may JIT a new pipeline during a draw. Keep the
+         * hardware KMS deadline and a separate finite CPU-renderer deadline. */
+        uint32_t cap=g->software ? 30000u : 3000u;
+        if (timeout_ms > cap) timeout_ms = cap;
     }
+    uint64_t start=msnow();
     int r = gpu_flush(g->cl, timeout_ms);
     if (r != GPU_OK) {
+        LOG_WARNING("GL flush failed: code=%d op=%u elapsed=%llu ms limit=%u requested=%u",
+                    r,(unsigned)g->last_op,(unsigned long long)(msnow()-start),timeout_ms,requested);
         if (!g->err[0]) snprintf(g->err, sizeof(g->err), "gpu_flush: %d", r);
         return GLS_ERR;
+    }
+    if(g->software && !g->reported_slow && msnow()-start>=3000) {
+        g->reported_slow=true;
+        LOG_INFO("Mesa software GL op=%u completed after %llu ms",
+                 (unsigned)g->last_op,(unsigned long long)(msnow()-start));
     }
     return GLS_OK;
 }
 
 static int gls_put(struct gls *g, uint16_t op, uint8_t argc, const uint64_t *args,
                    const void *payload, uint32_t payload_len) {
+    g->last_op=op;
     if (payload_len > 0xFFFF) {
         gls_fail(g, "payload too large");
         return GLS_ERR;
@@ -518,8 +533,10 @@ static int gls_zc_show(struct gls *g, gpu_present *pt, struct gls_zc *z) {
         return GLS_OK;
     }
     if (z->copy) {
-        if (gls_put(g, GPU_CMD_GL_BIND_FRAMEBUFFER, GLS_A(GL_READ_FRAMEBUFFER, z->rfbo), NULL, 0)) return GLS_ERR;
-        if (gls_put(g, GPU_CMD_GL_BIND_FRAMEBUFFER, GLS_A(GL_DRAW_FRAMEBUFFER, z->fbo[z->cur]), NULL, 0))
+        if (gls_put(g, GPU_CMD_GL_BIND_FRAMEBUFFER, GLS_A(GL_READ_FRAMEBUFFER, z->rfbo), NULL, 0) ||
+            gls_put(g, GPU_CMD_GL_READ_BUFFER, GLS_A(GL_COLOR_ATTACHMENT0), NULL, 0)) return GLS_ERR;
+        if (gls_put(g, GPU_CMD_GL_BIND_FRAMEBUFFER, GLS_A(GL_DRAW_FRAMEBUFFER, z->fbo[z->cur]), NULL, 0) ||
+            gls_put(g, GPU_CMD_GL_DRAW_BUFFER, GLS_A(GL_COLOR_ATTACHMENT0), NULL, 0))
             return GLS_ERR;
         uint64_t blit_tail[4] = {z->w, z->h, GL_COLOR_BUFFER_BIT, GL_NEAREST};
         if (gls_put(g, GPU_CMD_GL_BLIT_FRAMEBUFFER, GLS_A(0, 0, z->w, z->h, 0, 0), blit_tail, sizeof(blit_tail)))
@@ -544,7 +561,7 @@ static struct {
     bool surface, acquired, scissor, srgb;
     bool compatibility, in_begin;
     uint32_t pending_error;
-    uint32_t draw_fbo, read_fbo, bound_rb;
+    uint32_t draw_fbo, read_fbo, bound_rb, default_draw, default_read;
     uint32_t app_fbo[64], app_rb[64];
 } lease;
 static int lease_gate;
@@ -649,11 +666,13 @@ static int lease_open(int owner, int dev, int mon, bool surface, bool compatibil
     lease.surface=surface;lease.acquired=lease.scissor=lease.srgb=false;
     lease.compatibility=compatibility;lease.in_begin=false;lease.pending_error=0;
     lease.draw_fbo=lease.read_fbo=lease.bound_rb=0;
+    lease.default_draw=lease.default_read=GL_COLOR_ATTACHMENT0;
     memset(lease.app_fbo,0,sizeof(lease.app_fbo));memset(lease.app_rb,0,sizeof(lease.app_rb));
     lease.g.cl = -1;
     __atomic_store_n(&lease.pid, owner, __ATOMIC_RELEASE);
     int rc = gpu_present_lease_open(&lease.pt, dev, mon);
     if (rc) goto fail;
+    lease.g.software=lease.pt.software;
     if ((rc = mesa_start()) || !mesa_pin_host(&lease.g.epoch)) { rc = GPU_ERR_UNSUPPORTED; goto fail; }
     if (!mesa_surface_context(&mc) || mc.dev_idx != lease.pt.dev_idx) { rc = GPU_ERR_UNSUPPORTED; goto fail; }
     lease.g.cl = gpu_client_open_exclusive(lease.pt.dev_idx);
@@ -723,9 +742,13 @@ static bool surface_owned(int owner,int64_t h) {
 static bool surface_alive(void) {
     return gpu_present_lease_alive(&lease.pt) && mesa_ready() && lease.g.epoch==mesa_epoch_get();
 }
-static int surface_broken(void) {
+static int surface_lost(const char *operation,int line) {
+    LOG_WARNING("OpenGL surface lost during %s:%d op=%u: %s (epoch %u/%u ready=%d)",
+                operation,line,(unsigned)lease.g.last_op,lease.g.err[0]?lease.g.err:"transport or display failure",
+                lease.g.epoch,mesa_epoch_get(),mesa_ready());
     lease.reset_host=true;lease_destroy();return GPU_ERR_DRM;
 }
+#define surface_broken() surface_lost(__func__,__LINE__)
 static uint32_t surface_default(void) {
     return lease.z.copy ? lease.z.rfbo : lease.z.fbo[lease.z.cur];
 }
@@ -779,9 +802,15 @@ int gpu_gl_surface_acquire(int owner,int64_t h) {
     int r=GPU_ERR_STATE;
     struct gls *g=&lease.g;
     if (surface_owned(owner,h) && !lease.acquired) {
+        /* A swap changes the backing of logical framebuffer zero, not
+         * the application's draw/read bindings or buffer selection. */
         if (!surface_alive() || gpu_cmd_begin(g->cl) || gls_zc_bind(g,&lease.pt,&lease.z) ||
+            gls_put(g,GPU_CMD_GL_DRAW_BUFFER,GLS_A(lease.default_draw),NULL,0) ||
+            gls_put(g,GPU_CMD_GL_READ_BUFFER,GLS_A(lease.default_read),NULL,0) ||
+            (lease.draw_fbo && gls_put(g,GPU_CMD_GL_BIND_FRAMEBUFFER,GLS_A(GL_DRAW_FRAMEBUFFER,lease.draw_fbo),NULL,0)) ||
+            (lease.read_fbo && gls_put(g,GPU_CMD_GL_BIND_FRAMEBUFFER,GLS_A(GL_READ_FRAMEBUFFER,lease.read_fbo),NULL,0)) ||
             gls_flush(g,GLS_FRAME_TIMEOUT_MS) || gls_check(g,"surface acquire")) r=surface_broken();
-        else {lease.draw_fbo=lease.read_fbo=0;lease.acquired=true;r=GPU_OK;}
+        else {lease.acquired=true;r=GPU_OK;}
     }
     leave_lease();return r;
 }
@@ -832,7 +861,7 @@ int gpu_gl_surface_command(int owner,int64_t h,uint16_t op,uint8_t argc,uint64_t
     const void *payload,uint16_t plen,uint16_t cap,void *out,uint16_t *out_len) {
     if (!a || !out || !out_len || op<GPU_CMD_GL_FIRST || op>=GPU_CMD_GL_FIRST+GPU_CMD_GL_COUNT || cap<GPU_RESULT_HDR || cap>4096) return GPU_ERR_PARAM;
     enter_lease();
-    int r=GPU_ERR_STATE, add=-1;uint32_t *names=NULL,logical=0,deleted=0;
+    int r=GPU_ERR_STATE, add=-1;uint32_t *names=NULL,logical=0,deleted=0,draw_modes[16];
     struct gls *g=&lease.g;
     if (!surface_owned(owner,h) || !lease.acquired) goto done;
     if (!surface_alive()) {r=surface_broken();goto done;}
@@ -865,6 +894,19 @@ int gpu_gl_surface_command(int owner,int64_t h,uint16_t op,uint8_t argc,uint64_t
     if (op==GPU_CMD_GL_END && !lease.in_begin) goto invalid;
     if (op==GPU_CMD_GL_BEGIN && (lease.in_begin || a[0]>GL_POLYGON)) goto invalid;
     switch(op) {
+    case GPU_CMD_GL_GET_INTEGERV:
+        if(a[0]==GL_DRAW_FRAMEBUFFER_BINDING || a[0]==GL_READ_FRAMEBUFFER_BINDING ||
+            ((!lease.draw_fbo)&&(a[0]==GL_DRAW_BUFFER||a[0]==GL_DRAW_BUFFER0)) ||
+            ((!lease.read_fbo)&&a[0]==GL_READ_BUFFER)){
+            if(cap-GPU_RESULT_HDR!=4)goto invalid;
+            uint32_t val;
+            if(a[0]==GL_DRAW_FRAMEBUFFER_BINDING)val=lease.draw_fbo;
+            else if(a[0]==GL_READ_FRAMEBUFFER_BINDING)val=lease.read_fbo;
+            else if(a[0]==GL_READ_BUFFER)val=lease.default_read==GL_NONE?GL_NONE:GL_BACK;
+            else val=lease.default_draw==GL_NONE?GL_NONE:GL_BACK;
+            memcpy(out,&val,4);*out_len=4;r=GPU_OK;goto done;
+        }
+        break;
     case GPU_CMD_GL_COPY_BUFFER_SUB_DATA: {
         int e=surface_buffer_extent(g,a[0],a[2],a[4]);
         if(!e)e=surface_buffer_extent(g,a[1],a[3],a[4]);
@@ -895,15 +937,18 @@ int gpu_gl_surface_command(int owner,int64_t h,uint16_t op,uint8_t argc,uint64_t
         if(e)goto invalid;
         break;
     }
+    case GPU_CMD_GL_DRAW_RANGE_ELEMENTS:
     case GPU_CMD_GL_DRAW_ELEMENTS_INSTANCED:
     case GPU_CMD_GL_VERTEX_ATTRIB_POINTER:
+    case GPU_CMD_GL_VERTEX_ATTRIB_I_POINTER:
     case GPU_CMD_GL_DRAW_ELEMENTS: {
         /* Do not rely solely on core-profile client-memory prohibition.
          * Verify an actual local VBO/EBO is bound before passing any offset. */
-        bool indexed=op!=GPU_CMD_GL_VERTEX_ATTRIB_POINTER;
+        bool range=op==GPU_CMD_GL_DRAW_RANGE_ELEMENTS;
+        bool indexed=range || op==GPU_CMD_GL_DRAW_ELEMENTS || op==GPU_CMD_GL_DRAW_ELEMENTS_INSTANCED;
         uint32_t binding=indexed?GL_ELEMENT_ARRAY_BUFFER_BINDING:GL_ARRAY_BUFFER_BINDING;
         uint32_t target=indexed?GL_ELEMENT_ARRAY_BUFFER:GL_ARRAY_BUFFER;
-        uint64_t offset=indexed?a[3]:a[5];
+        uint64_t offset=indexed?a[range?5:3]:(op==GPU_CMD_GL_VERTEX_ATTRIB_I_POINTER?a[4]:a[5]);
         if (gls_res(g,GPU_CMD_GL_GET_INTEGERV,GLS_A(binding,0),NULL,0,8) || g->rlen<4) {
             r=surface_broken();goto done;
         }
@@ -913,7 +958,10 @@ int gpu_gl_surface_command(int owner,int64_t h,uint16_t op,uint8_t argc,uint64_t
         if (gls_res(g,GPU_CMD_GL_GET_BUFFER_PARAMETERI64V,GLS_A(target,GL_BUFFER_SIZE,0),NULL,0,8) ||
             g->rlen<8) {r=surface_broken();goto done;}
         uint64_t size=g->r64,need=0;
-        if (indexed) need=a[1]*(a[2]==GL_UNSIGNED_INT?4u:(a[2]==GL_UNSIGNED_SHORT?2u:1u));
+        if (indexed) {
+            uint64_t type=a[range?4:2];
+            need=a[range?3:1]*(type==GL_UNSIGNED_INT?4u:(type==GL_UNSIGNED_SHORT?2u:1u));
+        }
         if (gls_check(g,"surface buffer extent")) {r=surface_broken();goto done;}
         if (size>INT64_MAX || offset>size || need>size-offset) goto invalid;
         break;
@@ -951,17 +999,31 @@ int gpu_gl_surface_command(int owner,int64_t h,uint16_t op,uint8_t argc,uint64_t
         if (op==GPU_CMD_GL_DELETE_FRAMEBUFFERS &&
             (deleted==lease.read_fbo || deleted==lease.draw_fbo)) goto invalid;
         break;
+    case GPU_CMD_GL_DRAW_BUFFERS:
+        if(a[0]>16 || plen!=a[0]*4 || (a[0]&&!payload))goto invalid;
+        if(!lease.draw_fbo && a[0]>1)goto invalid;
+        for(uint32_t i=0;i<a[0];i++) {
+            memcpy(draw_modes+i,(const uint8_t *)payload+4*i,4);
+            if(!lease.draw_fbo) {
+                if(draw_modes[i]==GL_BACK)draw_modes[i]=GL_COLOR_ATTACHMENT0;
+                if(draw_modes[i]!=GL_NONE && draw_modes[i]!=GL_COLOR_ATTACHMENT0)goto invalid;
+            } else if(draw_modes[i]!=GL_NONE &&
+                      (draw_modes[i]<GL_COLOR_ATTACHMENT0 || draw_modes[i]>=GL_COLOR_ATTACHMENT0+16))goto invalid;
+        }
+        if(a[0])payload=draw_modes;
+        break;
     case GPU_CMD_GL_DRAW_BUFFER:
     case GPU_CMD_GL_READ_BUFFER:
         /* COLOR_ATTACHMENT0 is the only supported default-buffer selector.
          * Translate GL_BACK for ordinary GL applications. */
         if (!(op==GPU_CMD_GL_DRAW_BUFFER?lease.draw_fbo:lease.read_fbo)) {
             if (a[0]==GL_BACK) a[0]=GL_COLOR_ATTACHMENT0;
-            if (a[0]!=GL_COLOR_ATTACHMENT0) goto invalid;
+            if (a[0]!=GL_COLOR_ATTACHMENT0 && a[0]!=GL_NONE) goto invalid;
         }
         break;
     default:break;
     }
+    g->last_op=op;
     if (gpu_cmd_begin(g->cl) || gpu_cmd_gl(g->cl,op,argc,a,payload,plen,cap) ||
         gls_flush(g,GLS_FRAME_TIMEOUT_MS) ||
         gpu_result(g->cl,0,out,cap-GPU_RESULT_HDR,out_len) || *out_len>cap-GPU_RESULT_HDR) {r=surface_broken();goto done;}
@@ -1002,6 +1064,9 @@ int gpu_gl_surface_command(int owner,int64_t h,uint16_t op,uint8_t argc,uint64_t
         if (a[0]!=GL_DRAW_FRAMEBUFFER) lease.read_fbo=logical;
         if (a[0]!=GL_READ_FRAMEBUFFER) lease.draw_fbo=logical;
     }
+    if(op==GPU_CMD_GL_DRAW_BUFFER && !lease.draw_fbo)lease.default_draw=(uint32_t)a[0];
+    if(op==GPU_CMD_GL_READ_BUFFER && !lease.read_fbo)lease.default_read=(uint32_t)a[0];
+    if(op==GPU_CMD_GL_DRAW_BUFFERS && !lease.draw_fbo)lease.default_draw=a[0]?draw_modes[0]:GL_NONE;
     if (op==GPU_CMD_GL_ENABLE || op==GPU_CMD_GL_DISABLE) {
         if (a[0]==GL_SCISSOR_TEST) lease.scissor=op==GPU_CMD_GL_ENABLE;
         if (a[0]==GL_FRAMEBUFFER_SRGB) lease.srgb=op==GPU_CMD_GL_ENABLE;

@@ -59,7 +59,12 @@ bool limine_video_take_damage(uint32_t rect[4]);
 bool limine_video_fb_info(uint8_t** pixels, uint32_t* width, uint32_t* height, uint32_t* pitch);
 bool limine_video_fw_info(uint8_t** pixels, uint32_t* width, uint32_t* height, uint32_t* pitch);
 void limine_video_announce_damage(void);
-bool limine_video_present_bgra(const uint32_t *src,uint32_t w,uint32_t h,bool bottom_up);
+uint64_t limine_video_claim_scanout(uint32_t *width,uint32_t *height);
+bool limine_video_scanout_alive(uint64_t claim);
+void limine_video_release_scanout(uint64_t claim);
+/* Returns 0 on success, 1 on a conflicting claim, -1 for invalid geometry. */
+int limine_video_blit_row(uint32_t x,uint32_t y,const uint8_t *src,uint32_t w,unsigned scale);
+bool limine_video_present_bgra(uint64_t claim,const uint32_t *src,uint32_t w,uint32_t h,bool bottom_up);
 bool limine_video_driver_owns_scanout(void);
 void limine_video_damage_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h);
 struct driver* return_meta_limine_video_driver();

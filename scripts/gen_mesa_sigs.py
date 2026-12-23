@@ -860,6 +860,10 @@ def emit_sigs_c(gl_table, vk_table, structs, sizes, order, ids, hdr):
                 out_len_arg, out_mul = out[1], out[2]
             elif out[0] == "srcs":
                 out_kind, out_arg = "M_OUT_SRCS", out[1]
+        if fn == "glGetAttachedShaders":
+            out_kind, out_arg = "M_OUT_ATTACHED_SHADERS", 255
+        if fn in ("glGetActiveUniform", "glGetActiveAttrib"):
+            out_kind, out_arg = "M_OUT_ACTIVE_DECL", 255
         if fn == "glGetShaderPrecisionFormat":
             out_kind, out_arg, out_mul = "M_OUT_EXACT", 2, 8
             out_len_arg, out2_arg, out2_mul = 255, 3, 4

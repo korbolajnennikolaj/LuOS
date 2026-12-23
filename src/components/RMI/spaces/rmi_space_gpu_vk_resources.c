@@ -21,11 +21,41 @@ static int allocate(void *ctx,const rmi_value_t *a,int n,rmi_value_t *ret,int ca
     int pid=owner();if(pid<=0)return RMI_ERR_ACCESS;int64_t token;
     r=gpu_vk_resource_allocate(pid,a[0].u.i,a[1].u.i,(uint32_t)a[2].u.i,&token);return r?r:out(ret,token);
 }
+static int allocate_shared(void *ctx,const rmi_value_t *a,int n,rmi_value_t *ret,int cap){
+    (void)ctx;int r=args(a,n,3,ret,cap,1);if(r)return r;if(a[2].u.i>=32)return RMI_ERR_INVAL;
+    int pid=owner();if(pid<=0)return RMI_ERR_ACCESS;int64_t token;
+    r=gpu_vk_resource_allocate_shared(pid,a[0].u.i,a[1].u.i,(uint32_t)a[2].u.i,&token);return r?r:out(ret,token);
+}
+static int map_shared(void *ctx,const rmi_value_t *a,int n,rmi_value_t *ret,int cap){
+    (void)ctx;if(!a||n!=4||a[3].type!=RMI_INT||a[3].u.i< -1)return RMI_ERR_INVAL;
+    int r=args(a,3,3,ret,cap,1);if(r)return r;int pid=owner();if(pid<=0)return RMI_ERR_ACCESS;
+    uint64_t address=0;
+    r=gpu_vk_resource_map_shared(pid,a[0].u.i,a[1].u.i,a[2].u.i,(uint64_t)a[3].u.i,&address);
+    return r?r:out(ret,(int64_t)address);
+}
+static int mapped_range(void *ctx,const rmi_value_t *a,int n,rmi_value_t *ret,int cap){
+    (void)ctx;if(!a||n!=5||a[3].type!=RMI_INT||a[3].u.i< -1||a[4].type!=RMI_INT||
+                 a[4].u.i<0||a[4].u.i>1)return RMI_ERR_INVAL;
+    int r=args(a,3,3,ret,cap,1);if(r)return r;int pid=owner();if(pid<=0)return RMI_ERR_ACCESS;
+    r=gpu_vk_resource_mapped_range(pid,a[0].u.i,a[1].u.i,a[2].u.i,(uint64_t)a[3].u.i,a[4].u.i!=0);return r?r:out(ret,0);
+}
+static int dedicated_requirements(void *ctx,const rmi_value_t *a,int n,rmi_value_t *ret,int cap){
+    (void)ctx;int r=args(a,n,3,ret,cap,2);if(r||a[2].u.i>1)return r?r:RMI_ERR_INVAL;int pid=owner();if(pid<=0)return RMI_ERR_ACCESS;
+    struct gpu_vk_resource_requirements q;
+    r=a[2].u.i?gpu_vk_resource_image_requirements(pid,a[0].u.i,a[1].u.i,&q):gpu_vk_resource_requirements(pid,a[0].u.i,a[1].u.i,&q);
+    if(r)return r;out(ret,q.prefers_dedicated);out(ret+1,q.requires_dedicated);return 2;
+}
+static int allocate_dedicated(void *ctx,const rmi_value_t *a,int n,rmi_value_t *ret,int cap){
+    (void)ctx;int r=args(a,n,5,ret,cap,1);if(r||a[2].u.i>=32||!a[3].u.i||a[4].u.i>1)return r?r:RMI_ERR_INVAL;
+    int pid=owner();if(pid<=0)return RMI_ERR_ACCESS;int64_t id=0;
+    r=gpu_vk_resource_allocate_dedicated(pid,a[0].u.i,a[1].u.i,(uint32_t)a[2].u.i,a[3].u.i,a[4].u.i!=0,&id);return r?r:out(ret,id);
+}
 #define SIMPLE(name,fn) static int name(void *ctx,const rmi_value_t *a,int n,rmi_value_t *ret,int cap){ \
     (void)ctx;int r=args(a,n,2,ret,cap,1);if(r)return r;int pid=owner();if(pid<=0)return RMI_ERR_ACCESS; \
     r=fn(pid,a[0].u.i,a[1].u.i);return r?r:out(ret,0);}
 SIMPLE(destroy_buffer,gpu_vk_resource_destroy_buffer)
 SIMPLE(free_memory,gpu_vk_resource_free)
+SIMPLE(unmap_shared,gpu_vk_resource_unmap_shared)
 #undef SIMPLE
 static int requirements(void *ctx,const rmi_value_t *a,int n,rmi_value_t *ret,int cap){
     (void)ctx;int r=args(a,n,2,ret,cap,3);if(r)return r;int pid=owner();if(pid<=0)return RMI_ERR_ACCESS;
@@ -51,6 +81,12 @@ static const struct rmi_sym_def symbols[]={
     RMI_FUNC_DEF("destroy_buffer",RMI_ACCESS_PUBLIC_RW,destroy_buffer,NULL,"(session:int,buffer:int)->int"),
     RMI_FUNC_DEF("requirements",RMI_ACCESS_PUBLIC_RW,requirements,NULL,"(session:int,buffer:int)->(int,int,int)"),
     RMI_FUNC_DEF("allocate",RMI_ACCESS_PUBLIC_RW,allocate,NULL,"(session:int,size:int,type:int)->int"),
+    RMI_FUNC_DEF("allocate_shared",RMI_ACCESS_PUBLIC_RW,allocate_shared,NULL,"(session:int,size:int,type:int)->int"),
+    RMI_FUNC_DEF("mapped_range",RMI_ACCESS_PUBLIC_RW,mapped_range,NULL,"(session:int,memory:int,offset:int,size:int,invalidate:int)->int"),
+    RMI_FUNC_DEF("dedicated_requirements",RMI_ACCESS_PUBLIC_RW,dedicated_requirements,NULL,"(session:int,object:int,image:int)->(int,int)"),
+    RMI_FUNC_DEF("allocate_dedicated",RMI_ACCESS_PUBLIC_RW,allocate_dedicated,NULL,"(session:int,size:int,type:int,object:int,image:int)->int"),
+    RMI_FUNC_DEF("map_shared",RMI_ACCESS_PUBLIC_RW,map_shared,NULL,"(session:int,memory:int,offset:int,size:int)->int"),
+    RMI_FUNC_DEF("unmap_shared",RMI_ACCESS_PUBLIC_RW,unmap_shared,NULL,"(session:int,memory:int)->int"),
     RMI_FUNC_DEF("free",RMI_ACCESS_PUBLIC_RW,free_memory,NULL,"(session:int,memory:int)->int"),
     RMI_FUNC_DEF("bind",RMI_ACCESS_PUBLIC_RW,bind,NULL,"(session:int,buffer:int,memory:int,offset:int)->int"),
     RMI_FUNC_DEF("write",RMI_ACCESS_PUBLIC_RW,write_memory,NULL,"(session:int,memory:int,offset:int,data:bytes)->int"),

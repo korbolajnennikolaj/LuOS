@@ -63,6 +63,10 @@ typedef struct fs_file {
     void *priv;
     uint64_t size;
     uint64_t pos;
+    /* A stable, volume-local file identity, valid for the entire open
+     * lifetime. Zero means this filesystem cannot provide one. */
+    uint64_t object_key;
+    struct fs_file *advisory_next;
     bool writable;
     uint32_t gen;
 } fs_file_t;
@@ -91,6 +95,9 @@ typedef struct fs_ops {
     int (*stat)(struct fs *fs, const char *path, fs_dirent_t *out);
 
     int (*unmount)(struct fs *fs);
+    /* Commit this file's cached metadata before flushing the block device. */
+    int (*sync)(fs_file_t *f);
+    int (*rename)(struct fs *fs, const char *from, const char *to);
 } fs_ops_t;
 
 typedef struct fs_lock {
@@ -203,6 +210,8 @@ static inline int fs_open(fs_t *fs, const char *path, bool create, bool truncate
     out->size = 0;
     out->pos = 0;
     out->writable = false;
+    out->object_key = 0;
+    out->advisory_next = NULL;
     out->gen = 0;
     fs_volume_lock(fs);
     if (!fs_live(fs)) {
@@ -319,6 +328,15 @@ static inline int fs_unlink(fs_t *fs, const char *path) {
     if (!fs || !fs->ops || !fs->ops->unlink) return FS_ERR_NOSUPP;
     fs_volume_lock(fs);
     int r = fs_live(fs) ? fs->ops->unlink(fs, path) : FS_ERR_NOTMOUNTED;
+    fs_volume_unlock(fs);
+    return r;
+}
+
+static inline int fs_rename(fs_t *fs, const char *from, const char *to) {
+    if (!fs) return FS_ERR_NOTMOUNTED;
+    fs_volume_lock(fs);
+    int r=!fs_live(fs) ? FS_ERR_NOTMOUNTED : !fs->ops->rename ? FS_ERR_NOSUPP :
+        fs->ops->rename(fs,from,to);
     fs_volume_unlock(fs);
     return r;
 }

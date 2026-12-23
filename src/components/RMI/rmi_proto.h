@@ -71,6 +71,7 @@ enum rmi_op {
     RMI_OP_THREAD_SELF = 56,
     RMI_OP_THREAD_CANCEL = 57, /* cooperative request */
     RMI_OP_THREAD_CANCELLED = 58,
+    RMI_OP_THREAD_INIT_TLS = 59, /* initial thread only: install private static TLS once */
     RMI_OP__MAX
 };
 

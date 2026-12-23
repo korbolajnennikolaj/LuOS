@@ -159,6 +159,7 @@ typedef struct ps2_keyboard_driver {
     bool (*has_extended_key)(void);
 
     bool (*is_ext_key_pressed)(uint16_t ext_code);
+    void (*snapshot_keys)(uint8_t base[16], uint8_t extended[16]);
 } ps2_keyboard_driver;
 
 void ps2_keyboard_handler(void);

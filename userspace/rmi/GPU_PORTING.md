@@ -9,7 +9,7 @@ gpu.call_vk_graph remains private to the kernel principal.
 
 | Application interface | Header and capability boundary |
 |---|---|
-| OpenGL | rmi/gl_standard.h: 189 local standard-signature entry points. Context-specific resolution, core/compatibility, no extension claims. Buffer/texture formats, shader size and query pnames are bounded; see GL_STANDARD.md. |
+| OpenGL | rmi/gl_standard.h: 194 local standard-signature entry points. Context-specific resolution, core/compatibility, no extension claims. Buffer/texture formats, shader size and query pnames are bounded; see GL_STANDARD.md. |
 | EGL | rmi/egl_standard.h: 26 standard-signature functions for display/config/context/window, per-thread state, errors and swap. See EGL_STANDARD.md. |
 | Vulkan | Include `<rmi/vk_dispatch.h>` with the vendored official Vulkan-Headers. Resolve the managed physical/device profiles separately. Real physical queries, shader modules, graphics pipeline variants, buffer/memory, primary transfer command recording, descriptor bindings and draw have bounded PFN adapters. Additional surface/WSI operations are native RMI methods, not Khronos entrypoints. |
 
@@ -34,7 +34,7 @@ There is no CTS certification or physical-hardware validation in this patch.
 ## Reproduce the inventory
 
 Two measures answer different questions. Against the registry files used for
-this release, the managed SDK resolves 189 of 2,985 desktop GL names, 26 of
+this release, the managed SDK resolves 194 of 2,985 desktop GL names, 26 of
 158 EGL names, and 47 of 851 Vulkan names (including extension aliases).
 These are signature adapters with documented argument limits, not the
 percentage of real applications that will run. To list the separate checked

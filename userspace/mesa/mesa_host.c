@@ -292,7 +292,19 @@ static void open_libs(void) {
     if (h_egl) p_eglGetProcAddress = dlsym(h_egl, "eglGetProcAddress");
 }
 
+#ifdef LUOS_SPIRV_TOOLS
+#include "../rmi/libc/include/vulkan/vulkan_core.h"
+#include "../rmi/libc/include/rmi/vk_bounded_wire.h"
+extern int32_t luos_bounded_create(PFN_vkGetDeviceProcAddr,uint64_t,const uint32_t *,uint32_t,struct luos_shader_result *,uint32_t);
+static unsigned long luosCreateBoundedShader2(uint64_t device,const uint32_t *words,uint32_t count,struct luos_shader_result *out,uint32_t features){
+    PFN_vkGetDeviceProcAddr get=h_vk?(PFN_vkGetDeviceProcAddr)dlsym(h_vk,"vkGetDeviceProcAddr"):NULL;
+    return (uint32_t)luos_bounded_create(get,device,words,count,out,features);
+}
+#endif
 static void *resolve(const char *name) {
+#ifdef LUOS_SPIRV_TOOLS
+    if(!strcmp(name,"luosCreateBoundedShader2"))return (void*)luosCreateBoundedShader2;
+#endif
     if (!strcmp(name,"luosValidateShaderSpirv")) return (void *)luosValidateShaderSpirv;
     void *fn = NULL;
     if (p_eglGetProcAddress && (name[0] == 'g' && name[1] == 'l')) {

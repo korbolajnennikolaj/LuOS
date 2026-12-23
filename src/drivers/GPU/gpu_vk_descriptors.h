@@ -3,6 +3,25 @@
 #define LUOS_GPU_VK_DESCRIPTORS_H
 #include "drivers/GPU/gpu_vk_session.h"
 #include "../../../userspace/rmi/libc/include/rmi/vk_descriptor_wire.h"
+#include "../../../userspace/rmi/libc/include/rmi/vk_mixed_wire.h"
+int gpu_vk_mixed_pipeline_ref_locked(const struct gpu_vk_session_view *,int64_t,uint32_t,uint32_t,uint32_t,bool,uint64_t *);
+int gpu_vk_mixed_set_ref_locked(const struct gpu_vk_session_view *,int64_t,uint32_t,int64_t,bool,uint64_t *);
+void gpu_vk_mixed_pipeline_unref_locked(const struct gpu_vk_session_view *,int64_t);
+void gpu_vk_mixed_set_unref_locked(const struct gpu_vk_session_view *,int64_t);
+#include "../../../userspace/rmi/libc/include/rmi/vk_profile_pipeline_wire.h"
+int gpu_vk_profile_pipeline_create(int owner,int64_t session,const struct rmi_vk_profile_pipeline *,int64_t *);
+struct gpu_vk_draw_interface {
+    uint64_t native;int64_t layout;uint32_t colors,color[4],depth;
+    uint32_t stride[4],footprint[4],rate[4],push[2],samples;
+    struct {int64_t image;uint32_t layout;} sample[32];
+};
+int gpu_vk_profile_pipeline_ref_locked(const struct gpu_vk_session_view *,int64_t,bool,uint64_t *,uint32_t *);
+void gpu_vk_profile_pipeline_unref_locked(const struct gpu_vk_session_view *,int64_t);
+int gpu_vk_profile_draw_interface_locked(const struct gpu_vk_session_view *,int64_t,int64_t,const int64_t *,struct gpu_vk_draw_interface *,bool *);
+int gpu_vk_profile_pipeline_destroy(int owner,int64_t session,int64_t);
+int gpu_vk_profile_module_create(int owner,int64_t session,const void *,uint32_t,int64_t *);
+int gpu_vk_profile_module_destroy(int owner,int64_t session,int64_t);
+int gpu_vk_mixed_dispatch(int owner,int64_t session,const struct rmi_vk_mixed_request *q,int64_t out[8],unsigned *count);
 int gpu_vk_descriptor_layout_create(int owner,int64_t session,uint32_t vertex,uint32_t fragment,int64_t *token);
 int gpu_vk_descriptor_layout_destroy(int owner,int64_t session,int64_t token);
 int gpu_vk_descriptor_pool_create(int owner,int64_t session,uint32_t max_sets,uint32_t descriptors,uint32_t flags,int64_t *token);

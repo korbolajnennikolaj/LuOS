@@ -61,6 +61,12 @@ static uint32_t damage_x2 = 0;
 static uint32_t damage_y2 = 0;
 
 static spinlock_t video_lock = SPINLOCK_INIT;
+static uint64_t scanout_claim, scanout_serial;
+
+/* During native fullscreen scanout the console continues to draw into the
+ * reserved scroll buffer. No per-frame allocation or hidden terminal writes
+ * to the framebuffer; releasing the claim restores the entire console. */
+static void release_scanout_locked(bool restore);
 
 static inline void sse2_memcpy(void* dst, const void* src, size_t bytes)
 {
@@ -361,6 +367,7 @@ static bool limine_video_set_resolution(uint64_t width, uint64_t height) {
 
     uint64_t flags = spin_lock_irqsave(&video_lock);
 
+    if(scanout_claim) { spin_unlock_irqrestore(&video_lock,flags); return false; }
     screen_width = width;
     screen_height = height;
     max_chars_x = (uint32_t)(width / FONT_WIDTH);
@@ -410,6 +417,7 @@ static void reflow_scroll_cache(uint64_t width, uint64_t height, uint64_t pitch,
 
 static void video_retarget(uint8_t* pixels, uint64_t width, uint64_t height, uint64_t pitch)
 {
+    release_scanout_locked(false);
     uint32_t new_rows = (uint32_t)(height / FONT_HEIGHT);
     uint32_t skip = cursor_y >= new_rows ? cursor_y + 1 - new_rows : 0;
 
@@ -488,6 +496,7 @@ void limine_video_restore_firmware(void)
 void limine_video_panic_takeover(void)
 {
     spin_lock_init(&video_lock);
+    release_scanout_locked(true);
     if (firmware_released && !video_headless && framebuffer_base) return;
     if (firmware_base && framebuffer_base != firmware_base)
         video_retarget(firmware_base, firmware_width, firmware_height, firmware_pitch);
@@ -536,15 +545,89 @@ bool limine_video_fb_info(uint8_t** pixels, uint32_t* width, uint32_t* height, u
     return true;
 }
 
-/* Copy a completed software-rendered frame while the console target is pinned by video_lock. */
-bool limine_video_present_bgra(const uint32_t *src,uint32_t w,uint32_t h,bool bottom_up)
+uint64_t limine_video_claim_scanout(uint32_t *width,uint32_t *height)
+{
+    if(!width || !height)return 0;
+    uint64_t flags=spin_lock_irqsave(&video_lock),cookie=0;
+    if(!scanout_claim && scanout_serial!=UINT64_MAX && !video_headless &&
+       framebuffer_base && backbuffer==framebuffer_base && screen_width && screen_height &&
+       screen_width<=UINT32_MAX && screen_height<=UINT32_MAX && phys_pitch &&
+       phys_pitch>=screen_width*4 && screen_height<=sizeof(scroll_cache_storage)/phys_pitch) {
+        sse2_memcpy(scroll_cache_storage,framebuffer_base,screen_height*phys_pitch);
+        scroll_cache=NULL;
+        backbuffer=scroll_cache_storage;
+        *width=screen_width; *height=screen_height;
+        scanout_claim=cookie=++scanout_serial;
+    }
+    spin_unlock_irqrestore(&video_lock,flags);
+    return cookie;
+}
+bool limine_video_scanout_alive(uint64_t claim)
+{
+    uint64_t flags=spin_lock_irqsave(&video_lock);
+    bool alive=claim && claim==scanout_claim && !video_headless;
+    spin_unlock_irqrestore(&video_lock,flags);
+    return alive;
+}
+static void release_scanout_locked(bool restore)
+{
+    if(!scanout_claim)return;
+    scanout_claim=0;
+    backbuffer=framebuffer_base;
+    scroll_cache=scroll_cache_storage;
+    if(restore && framebuffer_base) {
+        sse2_memcpy(framebuffer_base,scroll_cache_storage,screen_height*phys_pitch);
+        scroll_cache_init();
+        mark_damage(0,0,screen_width,screen_height);
+    }
+}
+void limine_video_release_scanout(uint64_t claim)
+{
+    uint64_t flags=spin_lock_irqsave(&video_lock);
+    if(claim && claim==scanout_claim)release_scanout_locked(true);
+    spin_unlock_irqrestore(&video_lock,flags);
+}
+
+/* Legacy display.blit and fullscreen frames serialize at row granularity.
+ * Recheck the target while locked: a console modeset or a new fullscreen
+ * owner between two rows must never redirect an old cached pointer. */
+int limine_video_blit_row(uint32_t x,uint32_t y,const uint8_t *src,uint32_t w,unsigned scale)
+{
+    if(!src || !w || !scale || scale>8)return -1;
+    uint64_t flags=spin_lock_irqsave(&video_lock);
+    int result=-1;
+    if(scanout_claim)result=1;
+    else {
+        bool console=firmware_released && !video_headless && framebuffer_base &&
+                     framebuffer_base!=firmware_base;
+        uint8_t *base=console?backbuffer:firmware_base;
+        uint64_t width=console?screen_width:firmware_width,height=console?screen_height:firmware_height;
+        uint64_t pitch=console?phys_pitch:firmware_pitch;
+        if(base && x<=width && (uint64_t)w*scale<=width-x && y<height) {
+            uint32_t *dst=(uint32_t *)(base+(uint64_t)y*pitch+(uint64_t)x*4);
+            for(uint32_t i=0;i<w;i++) {
+                uint32_t pixel;
+                memcpy(&pixel,src+(size_t)i*4,4);
+                pixel|=0xff000000;
+                for(unsigned j=0;j<scale;j++)*dst++=pixel;
+            }
+            if(console)mark_damage(x,y,w*scale,1);
+            result=0;
+        }
+    }
+    spin_unlock_irqrestore(&video_lock,flags);
+    return result;
+}
+
+/* Copy a completed frame only to the target of the live fullscreen claim. */
+bool limine_video_present_bgra(uint64_t claim,const uint32_t *src,uint32_t w,uint32_t h,bool bottom_up)
 {
     if (!src || !w || !h) return false;
     uint64_t flags=spin_lock_irqsave(&video_lock);
-    bool ok=backbuffer && !video_headless && w<=screen_width && h<=screen_height && phys_pitch>=w*4ull;
+    bool ok=claim && claim==scanout_claim && framebuffer_base && !video_headless && w<=screen_width && h<=screen_height && phys_pitch>=w*4ull;
     if (ok) {
         for (uint32_t y=0;y<h;y++)
-            memcpy(backbuffer+(size_t)y*phys_pitch,src+(size_t)(bottom_up?h-1-y:y)*w,(size_t)w*4);
+            memcpy(framebuffer_base+(size_t)y*phys_pitch,src+(size_t)(bottom_up?h-1-y:y)*w,(size_t)w*4);
         mark_damage(0,0,w,h);
     }
     spin_unlock_irqrestore(&video_lock,flags);

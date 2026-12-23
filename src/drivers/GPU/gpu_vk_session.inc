@@ -3,6 +3,7 @@
  * DMA-BUF export helpers. The public protocol only deals in owner tokens.
  */
 #include "drivers/GPU/gpu_vk_session.h"
+#include "drivers/GPU/gpu_vk_resources.h"
 #include "drivers/GPU/gpu_vk_descriptors.h"
 #include "../../../userspace/rmi/libc/include/rmi/vk_pipeline_state_wire.h"
 
@@ -13,6 +14,7 @@
 #define VKS_OFFSCREEN 2
 #define VKS_ACCESS_TRANSFER (VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT)
 #define VKS_MAX_WAIT_NS 1000000000ULL
+#define VKS_API_1_3 0x00403000u
 
 extern int gpu_client_open_exclusive_api(int dev_idx,uint8_t api);
 /* Hook from optional managed-buffer provider, if integrated. */
@@ -38,14 +40,18 @@ static struct {
     struct vks_app_shader shaders[VKS_APP_SHADERS];
     int owner;
     int64_t token, image_token, cmd_token, serial, pipeline_token;
+    int64_t wsi_swapchain,wsi_images[VKZ_BUFS],wsi_views[VKZ_BUFS];
+    uint32_t wsi_image_refs[VKZ_BUFS],wsi_view_refs[VKZ_BUFS];
     int64_t bound_pipeline,bound_set;
     int64_t retained_sets[32];
     unsigned retained_count;
     struct vks_pipeline_variant variants[RMI_VK_PIPELINE_MAX_VARIANTS];
     uint32_t vertices, index_count, index_type;
     uint32_t indices[GPU_VK_SURFACE_MAX_INDICES];
-    uint32_t epoch, family;
-    bool poisoned;
+    uint32_t epoch, family, api_version;
+    uint32_t host_import_alignment;
+    uint64_t buffer_image_granularity;
+    bool poisoned, robust_buffer_access, dynamic_rendering, robust_image_access, indirect_first_instance;
     enum vks_phase phase;
     int current;
     struct vks v;
@@ -104,8 +110,14 @@ static int vks_dc_create(const char *name,uint64_t parent,const void *info,uint3
 }
 static int vks_dc_instance(uint64_t *instance) {
     struct mesa_dc *d=mesa_dc_new();
-    if (!d) return GPU_ERR_NOMEM;
-    VkApplicationInfo ai={.sType=VK_STRUCTURE_TYPE_APPLICATION_INFO,.apiVersion=VK_API_VERSION_1_1};
+    if(!d)return GPU_ERR_NOMEM;
+    uint32_t version=0,o_version=mesa_dc_out(d,sizeof(version));
+    if(mesa_dc_call(d,"vkEnumerateInstanceVersion",1,(uint64_t[]){o_version},1,0)<0){mesa_dc_free(d);return GPU_ERR_NOMEM;}
+    int rc=vks_dc_done(d,true,&version,sizeof(version));if(rc)return rc;
+    if(version<VK_API_VERSION_1_1)return GPU_ERR_UNSUPPORTED;
+    vk_session.api_version=version<VKS_API_1_3?version:VKS_API_1_3;
+    d=mesa_dc_new();if(!d)return GPU_ERR_NOMEM;
+    VkApplicationInfo ai={.sType=VK_STRUCTURE_TYPE_APPLICATION_INFO,.apiVersion=vk_session.api_version};
     VkInstanceCreateInfo ci={.sType=VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     uint32_t a=mesa_dc_in(d,&ai,sizeof(ai)),i=mesa_dc_in(d,&ci,sizeof(ci)),o=mesa_dc_out(d,8);
     mesa_dc_fix(d,i+offsetof(VkInstanceCreateInfo,pApplicationInfo),a);
@@ -199,20 +211,124 @@ static int vks_pick_family(uint64_t physical,uint32_t *family) {
     return GPU_ERR_UNSUPPORTED;
 }
 
+/* Query the physical device from the same pinned host and negotiate only
+ * actual enables. Dynamic rendering is enabled on core Vulkan 1.3 devices;
+ * no KHR extension or unsupported command is advertised by this feature bit.
+ * Robust access does not relax the managed shader/resource admission policy. */
+static int vks_query_device_features(uint64_t phys){
+    VkPhysicalDeviceProperties props={0};struct mesa_dc *d=mesa_dc_new();if(!d)return GPU_ERR_NOMEM;
+    uint32_t o=mesa_dc_out(d,sizeof(props));
+    if(mesa_dc_call(d,"vkGetPhysicalDeviceProperties",2,(uint64_t[]){phys,o},2,0)<0){mesa_dc_free(d);return GPU_ERR_NOMEM;}
+    int rc=vks_dc_done(d,false,&props,sizeof(props));if(rc)return rc;
+    if(props.limits.bufferImageGranularity && !(props.limits.bufferImageGranularity&(props.limits.bufferImageGranularity-1)))
+        vk_session.buffer_image_granularity=props.limits.bufferImageGranularity;
+    if(props.apiVersion<vk_session.api_version)vk_session.api_version=props.apiVersion;
+    if(vk_session.api_version<VK_API_VERSION_1_1)return GPU_ERR_UNSUPPORTED;
+    struct VkPhysicalDeviceFeatures2 f={.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+    struct VkPhysicalDeviceDynamicRenderingFeatures dyn={.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES};
+    struct VkPhysicalDeviceImageRobustnessFeatures image={.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_ROBUSTNESS_FEATURES};
+    bool query_dynamic=vk_session.api_version>=VKS_API_1_3;
+    d=mesa_dc_new();if(!d)return GPU_ERR_NOMEM;
+    uint32_t fi=mesa_dc_in(d,&f,sizeof(f)),di=0,ii=0;
+    if(query_dynamic){di=mesa_dc_in(d,&dyn,sizeof(dyn));ii=mesa_dc_in(d,&image,sizeof(image));
+        mesa_dc_fix(d,fi+offsetof(struct VkPhysicalDeviceFeatures2,pNext),di);mesa_dc_fix(d,di+offsetof(struct VkPhysicalDeviceDynamicRenderingFeatures,pNext),ii);}
+    if(mesa_dc_call(d,"vkGetPhysicalDeviceFeatures2",2,(uint64_t[]){phys,fi},2,0)<0)goto oom;
+    uint32_t fo=mesa_dc_out(d,sizeof(f));
+    if(mesa_dc_call(d,"memcpy",3,(uint64_t[]){fo,fi,sizeof(f)},3,0)<0)goto oom;
+    if(query_dynamic){uint32_t doff=mesa_dc_out(d,sizeof(dyn));if(mesa_dc_call(d,"memcpy",3,(uint64_t[]){doff,di,sizeof(dyn)},3,0)<0)goto oom;
+        uint32_t io=mesa_dc_out(d,sizeof(image));if(mesa_dc_call(d,"memcpy",3,(uint64_t[]){io,ii,sizeof(image)},3,0)<0)goto oom;}
+    uint8_t bytes[sizeof(f)+sizeof(dyn)+sizeof(image)]={0};
+    rc=vks_dc_done(d,false,bytes,sizeof(f)+(query_dynamic?sizeof(dyn)+sizeof(image):0));if(rc)return rc;
+    memcpy(&f,bytes,sizeof(f));if(query_dynamic){memcpy(&dyn,bytes+sizeof(f),sizeof(dyn));memcpy(&image,bytes+sizeof(f)+sizeof(dyn),sizeof(image));}
+    vk_session.robust_buffer_access=f.features.robustBufferAccess==1;
+    vk_session.indirect_first_instance=f.features.drawIndirectFirstInstance==1;
+    vk_session.robust_image_access=query_dynamic&&image.robustImageAccess==1;
+    vk_session.dynamic_rendering=query_dynamic&&dyn.dynamicRendering==1;return GPU_OK;
+oom:mesa_dc_free(d);return GPU_ERR_NOMEM;
+}
+/* Native extension negotiation. The extension list stays in the trusted
+ * host's call blob; copy just the fixed, bounded name prefixes into the
+ * kernel. No host address or unsupported capability is exposed to ring 3. */
+static uint32_t vks_external_host_alignment(uint64_t phys){
+    const char extension[]="VK_EXT_external_memory_host";
+    enum { MAX_EXT=190, CHUNK=32, NAME_BYTES=sizeof(extension) };
+    struct mesa_dc *d=mesa_dc_new();if(!d)return 0;
+    uint32_t n=0,out=mesa_dc_out(d,4);
+    if(mesa_dc_call(d,"vkEnumerateDeviceExtensionProperties",4,(uint64_t[]){phys,0,out,0},4,0)<0){mesa_dc_free(d);return 0;}
+    if(vks_dc_done(d,true,&n,4)||!n||n>MAX_EXT)return 0;
+    bool found=false;
+    for(uint32_t base=0;base<n&&!found;base+=CHUNK){
+        uint32_t k=n-base<CHUNK?n-base:CHUNK;
+        d=mesa_dc_new();if(!d)return 0;
+        uint32_t co=mesa_dc_in(d,&n,4),list=mesa_dc_in(d,NULL,n*sizeof(VkExtensionProperties));
+        if(mesa_dc_call(d,"vkEnumerateDeviceExtensionProperties",4,(uint64_t[]){phys,0,co,list},12,0)<0)goto probe_fail;
+        uint32_t count=mesa_dc_out(d,4);
+        if(mesa_dc_call(d,"memcpy",3,(uint64_t[]){count,co,4},3,0)<0)goto probe_fail;
+        for(uint32_t i=0;i<k;i++){
+            uint32_t name=mesa_dc_out(d,NAME_BYTES);
+            if(mesa_dc_call(d,"memcpy",3,(uint64_t[]){name,list+(base+i)*sizeof(VkExtensionProperties),NAME_BYTES},3,0)<0)goto probe_fail;
+        }
+        uint8_t raw[4+CHUNK*NAME_BYTES]={0};
+        if(vks_dc_done(d,true,raw,4+k*NAME_BYTES))return 0;
+        uint32_t returned=0;memcpy(&returned,raw,4);
+        if(returned!=n)return 0;
+        for(uint32_t i=0;i<k;i++)if(!memcmp(raw+4+i*NAME_BYTES,extension,NAME_BYTES)){found=true;break;}
+    }
+    if(!found)return 0;
+    struct VkPhysicalDeviceExternalBufferInfo bi={.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO,
+        .usage=VK_BUFFER_USAGE_TRANSFER_SRC_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        .handleType=VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT};
+    struct VkExternalBufferProperties bp={.sType=VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES};
+    d=mesa_dc_new();if(!d)return 0;
+    uint32_t b=mesa_dc_in(d,&bi,sizeof(bi)),p=mesa_dc_in(d,&bp,sizeof(bp));
+    if(mesa_dc_call(d,"vkGetPhysicalDeviceExternalBufferProperties",3,(uint64_t[]){phys,b,p},6,0)<0)goto probe_fail;
+    uint32_t bo=mesa_dc_out(d,sizeof(bp));
+    if(mesa_dc_call(d,"memcpy",3,(uint64_t[]){bo,p,sizeof(bp)},3,0)<0)goto probe_fail;
+    if(vks_dc_done(d,false,&bp,sizeof(bp)))return 0;
+    if(!(bp.externalMemoryProperties.externalMemoryFeatures&VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT)||
+       (bp.externalMemoryProperties.externalMemoryFeatures&VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT)||
+       !(bp.externalMemoryProperties.compatibleHandleTypes&VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT))return 0;
+    struct VkPhysicalDeviceProperties2 props={.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+    struct VkPhysicalDeviceExternalMemoryHostPropertiesEXT hp={.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};
+    d=mesa_dc_new();if(!d)return 0;
+    uint32_t po=mesa_dc_in(d,&props,sizeof(props)),ho=mesa_dc_in(d,&hp,sizeof(hp));
+    mesa_dc_fix(d,po+offsetof(struct VkPhysicalDeviceProperties2,pNext),ho);
+    if(mesa_dc_call(d,"vkGetPhysicalDeviceProperties2",2,(uint64_t[]){phys,po},2,0)<0)goto probe_fail;
+    uint32_t a=mesa_dc_out(d,8);
+    if(mesa_dc_call(d,"memcpy",3,(uint64_t[]){a,ho+offsetof(struct VkPhysicalDeviceExternalMemoryHostPropertiesEXT,minImportedHostPointerAlignment),8},3,0)<0)goto probe_fail;
+    uint64_t alignment=0;if(vks_dc_done(d,false,&alignment,8))return 0;
+    /* The private shared-memory allocator maps page-aligned ranges. More
+     * restrictive drivers require an aligned-VMA allocator; fail closed. */
+    if(!alignment||alignment>4096||(alignment&(alignment-1)))return 0;
+    return (uint32_t)alignment;
+probe_fail:
+    mesa_dc_free(d);return 0;
+}
 static int vks_create_device(uint64_t phys,uint32_t family,uint64_t *device) {
     static const char *names[]={"VK_KHR_external_memory_fd","VK_EXT_external_memory_dma_buf",
-        "VK_EXT_queue_family_foreign","VK_EXT_physical_device_drm"};
+        "VK_EXT_queue_family_foreign","VK_EXT_physical_device_drm","VK_EXT_external_memory_host"};
+    int features=vks_query_device_features(phys);if(features)return features;
+    vk_session.host_import_alignment=vk_session.pt.software?vks_external_host_alignment(phys):0;
+    if(vk_session.host_import_alignment)LOG_INFO("Vulkan host-coherent staging imports: alignment %u",vk_session.host_import_alignment);
     struct mesa_dc *d=mesa_dc_new();if (!d) return GPU_ERR_NOMEM;
     float prio=1.f;uint64_t strings[4]={0};
+    VkPhysicalDeviceFeatures enabled={.robustBufferAccess=vk_session.robust_buffer_access,.drawIndirectFirstInstance=vk_session.indirect_first_instance};
+    struct VkPhysicalDeviceDynamicRenderingFeatures dyn={.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES,.dynamicRendering=vk_session.dynamic_rendering};
     VkDeviceQueueCreateInfo q={.sType=VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,.queueFamilyIndex=family,.queueCount=1};
-    VkDeviceCreateInfo ci={.sType=VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,.queueCreateInfoCount=1,.enabledExtensionCount=vk_session.pt.software?0:4};
+    VkDeviceCreateInfo ci={.sType=VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,.queueCreateInfoCount=1,.enabledExtensionCount=vk_session.pt.software?(vk_session.host_import_alignment?1:0):4};
     uint32_t po=mesa_dc_in(d,&prio,sizeof(prio)),qo=mesa_dc_in(d,&q,sizeof(q)),
         co=mesa_dc_in(d,&ci,sizeof(ci)),so=mesa_dc_in(d,strings,sizeof(strings));
     mesa_dc_fix(d,qo+offsetof(VkDeviceQueueCreateInfo,pQueuePriorities),po);
     mesa_dc_fix(d,co+offsetof(VkDeviceCreateInfo,pQueueCreateInfos),qo);
+    uint32_t fo=mesa_dc_in(d,&enabled,sizeof(enabled));mesa_dc_fix(d,co+offsetof(VkDeviceCreateInfo,pEnabledFeatures),fo);
+    uint32_t chain=co+offsetof(VkDeviceCreateInfo,pNext);
+    if(vk_session.dynamic_rendering){uint32_t off=mesa_dc_in(d,&dyn,sizeof(dyn));mesa_dc_fix(d,chain,off);chain=off+offsetof(struct VkPhysicalDeviceDynamicRenderingFeatures,pNext);}
+    if(vk_session.robust_image_access){struct VkPhysicalDeviceImageRobustnessFeatures image={.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_ROBUSTNESS_FEATURES,.robustImageAccess=1};
+        uint32_t off=mesa_dc_in(d,&image,sizeof(image));mesa_dc_fix(d,chain,off);}
     if (ci.enabledExtensionCount) mesa_dc_fix(d,co+offsetof(VkDeviceCreateInfo,ppEnabledExtensionNames),so);
     for (uint32_t i=0;i<ci.enabledExtensionCount;++i) {
-        uint32_t name=mesa_dc_in(d,names[i],(uint32_t)strlen(names[i])+1);
+        const char *extension_name=names[vk_session.pt.software?4:i];
+        uint32_t name=mesa_dc_in(d,extension_name,(uint32_t)strlen(extension_name)+1);
         mesa_dc_fix(d,so+8*i,name);
     }
     uint32_t o=mesa_dc_out(d,8);*device=0;
@@ -293,7 +409,9 @@ static int vks_get_memprops(VkPhysicalDeviceMemoryProperties *p) {
 static struct gpu_vk_session_view vks_locked_view(void) {
     return (struct gpu_vk_session_view){.client=vk_session.v.cl,.owner=vk_session.owner,.session=vk_session.token,
         .epoch=vk_session.epoch,.family=vk_session.family,.physical=vk_session.r.pdev,.software=vk_session.pt.software,
-        .device=vk_session.r.dev,.queue=vk_session.r.queue};
+        .device=vk_session.r.dev,.queue=vk_session.r.queue,.api_version=vk_session.api_version,
+        .robust_buffer_access=vk_session.robust_buffer_access,.dynamic_rendering=vk_session.dynamic_rendering,.robust_image_access=vk_session.robust_image_access,.indirect_first_instance=vk_session.indirect_first_instance,
+        .host_import_alignment=vk_session.host_import_alignment,.buffer_image_granularity=vk_session.buffer_image_granularity};
 }
 #include "gpu_vk_public_layout.inc"
 
@@ -380,9 +498,7 @@ int gpu_vk_session_enter(int owner,int64_t token,struct gpu_vk_session_view *out
     vk_session_lock();
     if (owner!=vk_session.owner || token!=vk_session.token || !token) {vk_session_unlock();return GPU_ERR_STATE;}
     if (!vk_session_live()) {vk_session_fail(GPU_ERR_STATE);vk_session_unlock();return GPU_ERR_STATE;}
-    *out=(struct gpu_vk_session_view){.client=vk_session.v.cl,.owner=owner,.session=token,
-        .epoch=vk_session.epoch,.family=vk_session.family,.physical=vk_session.r.pdev,.software=vk_session.pt.software,
-        .device=vk_session.r.dev,.queue=vk_session.r.queue};
+    *out=vks_locked_view();
     return GPU_OK;
 }
 void gpu_vk_session_poison(void) { vk_session.poisoned=true; } /* trusted, locked */
@@ -458,10 +574,8 @@ static int vks_barrier_in(uint64_t image,bool foreign,bool init) {
         init&&!foreign?VK_PIPELINE_STAGE_ALL_COMMANDS_BIT:VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
 }
 
-int gpu_vk_surface_acquire(int owner,int64_t token,int64_t *image,int *index) {
-    if (!image || !index) return GPU_ERR_PARAM;
-    int rc=vks_enter(owner,token);if (rc) return rc;
-    rc=GPU_ERR_STATE;
+static int vks_acquire_locked(int64_t *image,int *index) {
+    int rc=GPU_ERR_STATE;
     if (vk_session.phase==VKS_FREE) {
         int i=-1;
         for (int j=1;j<=vk_session.images.n;++j) {
@@ -477,7 +591,12 @@ int gpu_vk_surface_acquire(int owner,int64_t token,int64_t *image,int *index) {
             } else vk_session_fail(rc);
         }
     }
-    gpu_vk_session_leave();return rc;
+    return rc;
+}
+int gpu_vk_surface_acquire(int owner,int64_t token,int64_t *image,int *index) {
+    if(!image||!index)return GPU_ERR_PARAM;
+    int rc=vks_enter(owner,token);if(rc)return rc;
+    rc=vks_acquire_locked(image,index);gpu_vk_session_leave();return rc;
 }
 
 int gpu_vk_upload_target_locked(int owner,int64_t session,int64_t image_token,struct gpu_vk_upload_target *out) {
@@ -543,7 +662,7 @@ fail:
 static uint64_t vks_find_image(int64_t token,struct vks_owned_image **off) {
     *off=NULL;
     if (token<=0) return 0;
-    if (token==vk_session.image_token) return vk_session.images.image[vk_session.current];
+    if (token==vk_session.image_token || (vk_session.wsi_swapchain&&vk_session.image_token&&token==vk_session.wsi_images[vk_session.current])) return vk_session.images.image[vk_session.current];
     for (int i=0;i<VKS_OFFSCREEN;++i)
         if (vk_session.off[i].token==token) {*off=&vk_session.off[i];return (*off)->image;}
     return 0;
@@ -641,14 +760,17 @@ fail:
     vk_session_fail(rc);gpu_vk_session_leave();return rc;
 }
 
-int gpu_vk_surface_present(int owner,int64_t token,int64_t image,int64_t *serial) {
-    if (!serial) return GPU_ERR_PARAM;
-    int rc=vks_enter(owner,token);if (rc) return rc;
-    if (vk_session.phase!=VKS_GPU_READY || image!=vk_session.image_token || vk_session.serial==INT64_MAX) {gpu_vk_session_leave();return GPU_ERR_STATE;}
-    rc=vk_session.pt.software?vks_sw_show():gpu_present_zc_show(&vk_session.pt,vk_session.images.slot[vk_session.current]);
+static int vks_present_locked(int64_t image,int64_t *serial) {
+    if(vk_session.phase!=VKS_GPU_READY||image!=vk_session.image_token||vk_session.serial==INT64_MAX)return GPU_ERR_STATE;
+    int rc=vk_session.pt.software?vks_sw_show():gpu_present_zc_show(&vk_session.pt,vk_session.images.slot[vk_session.current]);
     if (rc) vk_session_fail(rc);
     else {vk_session.phase=VKS_FREE;vk_session.image_token=0;*serial=++vk_session.serial;}
-    gpu_vk_session_leave();return rc;
+    return rc;
+}
+int gpu_vk_surface_present(int owner,int64_t token,int64_t image,int64_t *serial) {
+    if(!serial)return GPU_ERR_PARAM;
+    int rc=vks_enter(owner,token);if(rc)return rc;
+    rc=vks_present_locked(image,serial);gpu_vk_session_leave();return rc;
 }
 int gpu_vk_surface_wait(int owner,int64_t token,int64_t serial) {
     if (serial<=0) return GPU_ERR_PARAM;
@@ -660,3 +782,5 @@ int gpu_vk_surface_close(int owner,int64_t token) {
     int rc=vks_enter(owner,token);if (rc) return rc;
     rc=vk_session_destroy_locked();vk_session_unlock();return rc;
 }
+
+#include "gpu_vk_wsi.inc"

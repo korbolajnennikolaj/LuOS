@@ -12,6 +12,10 @@ struct gpu_vk_session_view {
     uint32_t epoch, family;
     bool software;
     uint64_t physical, device, queue;
+    uint32_t api_version;
+    bool robust_buffer_access,dynamic_rendering,robust_image_access,indirect_first_instance;
+    uint32_t host_import_alignment;
+    uint64_t buffer_image_granularity;
 };
 int gpu_vk_session_enter(int owner,int64_t session,struct gpu_vk_session_view *out);
 void gpu_vk_session_leave(void);
@@ -67,4 +71,26 @@ int gpu_vk_queue_submit(int owner,int64_t session,int64_t cmd);
 int gpu_vk_surface_present(int owner,int64_t session,int64_t image,int64_t *serial);
 int gpu_vk_surface_wait(int owner,int64_t session,int64_t serial);
 int gpu_vk_surface_close(int owner,int64_t session);
+/* Native compatibility WSI on the existing exclusive presentation session.
+ * Persistent object tokens and native handles are distinct. Resolvers are
+ * trusted kernel only, valid while the session guard is held. */
+struct gpu_vk_wsi_info {uint32_t width,height,format,count,usage,family,mode;};
+int gpu_vk_wsi_info(int owner,int64_t session,struct gpu_vk_wsi_info *out);
+int gpu_vk_session_enabled_features(int owner,int64_t session,uint32_t out[3]);
+int gpu_vk_wsi_create(int owner,int64_t session,uint32_t width,uint32_t height,uint32_t format,uint32_t count,uint32_t usage,uint32_t mode,int64_t *swap);
+int gpu_vk_wsi_destroy(int owner,int64_t session,int64_t swap);
+int gpu_vk_wsi_images(int owner,int64_t session,int64_t swap,int64_t tokens[3]);
+int gpu_vk_wsi_view_create(int owner,int64_t session,int64_t image,uint32_t format,int64_t *view);
+int gpu_vk_wsi_view_destroy(int owner,int64_t session,int64_t view);
+int gpu_vk_wsi_acquire(int owner,int64_t session,int64_t swap,uint64_t semaphore,uint64_t fence,int *index);
+int gpu_vk_wsi_present(int owner,int64_t session,int64_t swap,int index,const uint64_t *wait,unsigned count,int64_t *serial);
+int gpu_vk_wsi_resolve_image_locked(const struct gpu_vk_session_view *v,int64_t token,bool require_acquired,uint64_t *image);
+int gpu_vk_wsi_resolve_view_locked(const struct gpu_vk_session_view *v,int64_t token,bool require_acquired,uint64_t *view);
+
+struct gpu_vk_image_state;
+int gpu_vk_wsi_image_state_locked(const struct gpu_vk_session_view *,int64_t,struct gpu_vk_image_state *,bool);
+int gpu_vk_wsi_view_state_locked(const struct gpu_vk_session_view *,int64_t,uint64_t *,uint32_t *,uint32_t *,uint32_t *,uint32_t *);
+int gpu_vk_wsi_view_ref_locked(const struct gpu_vk_session_view *,int64_t,int64_t *);
+void gpu_vk_wsi_ref_drop_locked(const struct gpu_vk_session_view *,int64_t,bool view);
+int gpu_vk_wsi_finalize_standard_locked(const struct gpu_vk_session_view *,int64_t,int64_t);
 #endif

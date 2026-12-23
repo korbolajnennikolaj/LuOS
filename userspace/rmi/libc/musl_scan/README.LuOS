@@ -1,0 +1,6 @@
+The integer and floating parsers, formatted-input core and long-double
+math helpers are derived from musl libc 1.2.5. See COPYRIGHT. The input
+cursor uses native RMI FILE pushback or a length-limited string; no host
+stdio, syscalls, or Linux ABI are involved. The format parser supports
+narrow C-locale byte input, not multibyte/wide-character conversions.
+The numerical scanner uses the native x86-64 ABI's 80-bit long double.

@@ -32,6 +32,7 @@ typedef struct usb_keyboard_driver {
     int (*keyboard_count)(void);
 
     uint8_t (*last_key_modifiers)(void);
+    void (*snapshot_usages)(uint8_t mask[32]);
 } usb_keyboard_driver;
 
 struct usb_keyboard_driver *return_usb_keyboard_driver(void);

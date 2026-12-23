@@ -87,10 +87,22 @@ static VKAPI_ATTR inline void VKAPI_CALL rmi_vk_device_GetBufferMemoryRequiremen
     if(values[0]<=0||values[1]<=0||values[2]<=0||values[2]>UINT32_MAX){p->status=RMI_ERR_PROTO;return;}
     pMemoryRequirements->size=(VkDeviceSize)values[0];pMemoryRequirements->alignment=(VkDeviceSize)values[1];pMemoryRequirements->memoryTypeBits=(uint32_t)values[2];
 }
+static inline int rmi_vk_device_dedicated_query(rmi_vk_device_resources_t *d,void *next,uintptr_t token,int image){
+    if(!next)return RMI_OK;
+    VkMemoryDedicatedRequirements *q=(VkMemoryDedicatedRequirements*)next;
+    if(q->sType!=VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS||q->pNext)return d->status=RMI_ERR_NOIMPL;
+    q->prefersDedicatedAllocation=q->requiresDedicatedAllocation=VK_FALSE;
+    rmi_value_t a[]={rmi_vk_device_resource_int(d->session),rmi_vk_device_resource_int(token),rmi_vk_device_resource_int(image)};
+    int64_t v[2]={0};int rc=rmi_vk_device_resource_call(d,"dedicated_requirements",a,3,v,2);
+    if(!rc){if((uint64_t)v[0]>1||(uint64_t)v[1]>1)return d->status=RMI_ERR_PROTO;
+        q->prefersDedicatedAllocation=v[0];q->requiresDedicatedAllocation=v[1];}return rc;
+}
 static VKAPI_ATTR inline void VKAPI_CALL rmi_vk_device_GetBufferMemoryRequirements2(VkDevice device,const VkBufferMemoryRequirementsInfo2 *pInfo,VkMemoryRequirements2 *pMemoryRequirements){
     rmi_vk_device_resources_t *p=rmi_vk_device_resources_from(device);if(!p)return;
     if(!pInfo||!pMemoryRequirements||pInfo->sType!=VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2||pMemoryRequirements->sType!=VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2){p->status=RMI_ERR_INVAL;return;}
-    if(pInfo->pNext||pMemoryRequirements->pNext){p->status=RMI_ERR_NOIMPL;return;}
+    memset(&pMemoryRequirements->memoryRequirements,0,sizeof(pMemoryRequirements->memoryRequirements));
+    if(pInfo->pNext){p->status=RMI_ERR_NOIMPL;return;}
+    if(rmi_vk_device_dedicated_query(p,pMemoryRequirements->pNext,(uintptr_t)pInfo->buffer,0))return;
     rmi_vk_device_GetBufferMemoryRequirements(device,pInfo->buffer,&pMemoryRequirements->memoryRequirements);
 }
 static VKAPI_ATTR inline VkResult VKAPI_CALL rmi_vk_device_AllocateMemory(VkDevice device,const VkMemoryAllocateInfo *pAllocateInfo,const VkAllocationCallbacks *pAllocator,VkDeviceMemory *pMemory){
@@ -98,11 +110,47 @@ static VKAPI_ATTR inline VkResult VKAPI_CALL rmi_vk_device_AllocateMemory(VkDevi
     if(pMemory)*pMemory=VK_NULL_HANDLE;
     const VkMemoryAllocateInfo *i=pAllocateInfo;
     if(!i||!pMemory||i->sType!=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO||!i->allocationSize||i->allocationSize>RMI_VK_RESOURCE_MAX||i->memoryTypeIndex>=32)return rmi_vk_device_resources_result(p->status=RMI_ERR_INVAL);
-    if(i->pNext||pAllocator)return rmi_vk_device_resources_result(p->status=RMI_ERR_NOIMPL);
-    rmi_value_t a[]={rmi_vk_device_resource_int(p->session),rmi_vk_device_resource_int((int64_t)i->allocationSize),rmi_vk_device_resource_int(i->memoryTypeIndex)};
-    int64_t token=0;int rc=rmi_vk_device_resource_call(p,"allocate",a,3,&token,1);if(!rc&&token<=0)rc=p->status=RMI_ERR_PROTO;
+    if(pAllocator)return rmi_vk_device_resources_result(p->status=RMI_ERR_NOIMPL);
+    const VkMemoryDedicatedAllocateInfo *ded=(const VkMemoryDedicatedAllocateInfo*)i->pNext;
+    if(ded&&(ded->sType!=VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO||ded->pNext||(!ded->image==!ded->buffer)))
+        return rmi_vk_device_resources_result(p->status=RMI_ERR_NOIMPL);
+    rmi_value_t a[]={rmi_vk_device_resource_int(p->session),rmi_vk_device_resource_int((int64_t)i->allocationSize),rmi_vk_device_resource_int(i->memoryTypeIndex),
+                     rmi_vk_device_resource_int(ded?(int64_t)(ded->image?(uintptr_t)ded->image:(uintptr_t)ded->buffer):0),rmi_vk_device_resource_int(ded&&ded->image)};
+    int64_t token=0;int rc=rmi_vk_device_resource_call(p,ded?"allocate_dedicated":"allocate",a,ded?5:3,&token,1);if(!rc&&token<=0)rc=p->status=RMI_ERR_PROTO;
     if(!rc)*pMemory=(VkDeviceMemory)(uintptr_t)token;
     return rmi_vk_device_resources_result(rc);
+}
+/* Explicit coherent staging allocation. A standard allocation may back an
+ * ordinary image; it cannot silently become an imported linear allocation.
+ * The returned pointer is this process's mapping of the shared pages. */
+static inline VkResult rmi_vk_device_AllocateSharedMemory(VkDevice device,const VkMemoryAllocateInfo *i,VkDeviceMemory *memory){
+    rmi_vk_device_resources_t *p=rmi_vk_device_resources_from(device);if(!p)return VK_ERROR_UNKNOWN;
+    if(memory)*memory=VK_NULL_HANDLE;
+    if(!i||!memory||i->sType!=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO||!i->allocationSize||i->allocationSize>(16u<<20)||i->memoryTypeIndex>=32)
+        return rmi_vk_device_resources_result(p->status=RMI_ERR_INVAL);
+    if(i->pNext)return rmi_vk_device_resources_result(p->status=RMI_ERR_NOIMPL);
+    rmi_value_t a[]={rmi_vk_device_resource_int(p->session),rmi_vk_device_resource_int((int64_t)i->allocationSize),rmi_vk_device_resource_int(i->memoryTypeIndex)};
+    int64_t token=0;int rc=rmi_vk_device_resource_call(p,"allocate_shared",a,3,&token,1);
+    if(!rc&&token<=0)rc=p->status=RMI_ERR_PROTO;
+    if(!rc)*memory=(VkDeviceMemory)(uintptr_t)token;
+    return rmi_vk_device_resources_result(rc);
+}
+static VKAPI_ATTR inline VkResult VKAPI_CALL rmi_vk_device_MapMemory(VkDevice device,VkDeviceMemory memory,VkDeviceSize offset,VkDeviceSize size,VkMemoryMapFlags flags,void **data){
+    rmi_vk_device_resources_t *p=rmi_vk_device_resources_from(device);if(!p)return VK_ERROR_UNKNOWN;
+    if(data)*data=NULL;int64_t handle;
+    if(!data||flags||offset>INT64_MAX||(size!=VK_WHOLE_SIZE&&(size>INT64_MAX||!size))||rmi_vk_device_resource_token((uintptr_t)memory,&handle))
+        return rmi_vk_device_resources_result(p->status=RMI_ERR_INVAL);
+    rmi_value_t a[]={rmi_vk_device_resource_int(p->session),rmi_vk_device_resource_int(handle),rmi_vk_device_resource_int((int64_t)offset),rmi_vk_device_resource_int(size==VK_WHOLE_SIZE?-1:(int64_t)size)};
+    int64_t address=0;int rc=rmi_vk_device_resource_call(p,"map_shared",a,4,&address,1);
+    if(!rc&&address<=0)rc=p->status=RMI_ERR_PROTO;
+    if(!rc)*data=(void *)(uintptr_t)address;
+    return rmi_vk_device_resources_result(rc);
+}
+static VKAPI_ATTR inline void VKAPI_CALL rmi_vk_device_UnmapMemory(VkDevice device,VkDeviceMemory memory){
+    rmi_vk_device_resources_t *p=rmi_vk_device_resources_from(device);if(!p)return;
+    int64_t handle;if(rmi_vk_device_resource_token((uintptr_t)memory,&handle)){p->status=RMI_ERR_INVAL;return;}
+    rmi_value_t a[]={rmi_vk_device_resource_int(p->session),rmi_vk_device_resource_int(handle)};
+    (void)rmi_vk_device_resource_zero(p,"unmap_shared",a,2);
 }
 static VKAPI_ATTR inline void VKAPI_CALL rmi_vk_device_FreeMemory(VkDevice device,VkDeviceMemory memory,const VkAllocationCallbacks *pAllocator){
     rmi_vk_device_resources_t *p=rmi_vk_device_resources_from(device);if(!p)return;
@@ -141,7 +189,7 @@ static inline PFN_vkVoidFunction rmi_vk_device_resources_get_proc(const char *na
     if(!name)return NULL;
 #define RMI_VKR_PROC(n) if(!strcmp(name,"vk" #n)){PFN_vk##n f=rmi_vk_device_##n;return (PFN_vkVoidFunction)f;}
     RMI_VKR_PROC(CreateBuffer) RMI_VKR_PROC(DestroyBuffer) RMI_VKR_PROC(GetBufferMemoryRequirements)
-    RMI_VKR_PROC(GetBufferMemoryRequirements2) RMI_VKR_PROC(AllocateMemory) RMI_VKR_PROC(FreeMemory) RMI_VKR_PROC(BindBufferMemory)
+    RMI_VKR_PROC(GetBufferMemoryRequirements2) RMI_VKR_PROC(AllocateMemory) RMI_VKR_PROC(FreeMemory) RMI_VKR_PROC(BindBufferMemory) RMI_VKR_PROC(MapMemory) RMI_VKR_PROC(UnmapMemory)
 #undef RMI_VKR_PROC
     return NULL;
 }

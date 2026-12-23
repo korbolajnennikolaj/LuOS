@@ -84,7 +84,7 @@ struct rmi_thread_state *rmi_thread_state_current(void) {
 }
 
 int rmi_initial_thread_state(const struct rmi_thread_state *state) {
-    return state == &initial_state;
+    return state == &initial_state || state->is_initial;
 }
 
 void *rmi_cxx_eh_globals(void) {
@@ -210,6 +210,7 @@ const char *rmi_strerror(int err) {
     case RMI_ERR_INTR: return "interrupted";
     case RMI_ERR_NOSYS: return "not supported here";
     case RMI_ERR_AGAIN: return "stream would block";
+    case RMI_ERR_BADFD: return "bad file descriptor";
     case RMI_ERR_CLOSED: return "stream peer closed";
     case RMI_ERR_LOOP: return "@import cycle (or nested too deep)";
     default: return "unknown error";

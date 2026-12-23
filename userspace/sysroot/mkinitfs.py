@@ -338,11 +338,13 @@ def mesa_host_cmd(cc, sysroot, src, out):
             "--sysroot=" + sysroot,
             "-isystem", inc_multi,
             "-isystem", os.path.join(sysroot, "usr/include"),
+            "-idirafter", os.path.join(os.path.dirname(src), "../rmi/libc/include"),
             "-DLUOS_SPIRV_TOOLS",
             "-L", lib_multi,
-            "-o", out, src,
+            "-o", out, src, os.path.join(os.path.dirname(src), "mesa_bounded_shader.c"),
             "-Wl,--dynamic-linker=/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
-            "-Wl,--hash-style=gnu", os.path.join(lib_multi, "libSPIRV-Tools.a"),
+            "-Wl,--hash-style=gnu", os.path.join(lib_multi, "libSPIRV-Tools-opt.a"),
+            os.path.join(lib_multi, "libSPIRV-Tools.a"),
             "-Wl,-rpath-link," + lib_multi, "-l:libstdc++.so.6", "-l:libgcc_s.so.1", "-lm", "-ldl"]
 
 

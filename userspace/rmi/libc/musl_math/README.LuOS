@@ -1,0 +1,9 @@
+Pure C float math routines from musl v1.2.5 (commit 0784374d561435f7c787a555aeab8ede699ed298).
+Original source: https://musl.libc.org/ ; mirror used: https://github.com/ifduyue/musl/tree/v1.2.5.
+Upstream COPYRIGHT and per-source copyright notices are retained. The selected
+sources have no system calls; LuOS builds them as part of static native librmi.a.
+The x86-64 build uses native math declarations and an endian compatibility
+header based on compiler constants, not any host C library or loader.
+
+Double precision used by the Lua/graphics runtime also uses upstream musl for
+fmod, remainder/remquo, frexp, ldexp/scalbn, pow, exp, log and sqrt.

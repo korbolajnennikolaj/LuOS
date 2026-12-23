@@ -111,6 +111,8 @@ static int fs_err(int e) {
         case FS_ERR_EXIST: return -LX_EEXIST;
         case FS_ERR_NOTDIR: return -LX_ENOTDIR;
         case FS_ERR_ISDIR: return -LX_EISDIR;
+        case FS_ERR_NOTEMPTY: return -LX_ENOTEMPTY;
+        case FS_ERR_BUSY: return -LX_EBUSY;
         case FS_ERR_NOSPACE: return -LX_ENOSPC;
         case FS_ERR_PARAM: return -LX_EINVAL;
         case FS_ERR_NOSUPP: return -LX_EROFS;
@@ -234,9 +236,47 @@ static int rf_poll(struct ufile *f) {
     return LX_POLLIN | LX_POLLOUT | LX_POLLRDNORM | LX_POLLWRNORM;
 }
 
+/* Each intrusive owner is an open file description. fd_get pins it during
+ * an operation; rf_release removes it before the backend can recycle the
+ * inode. There is no path lookup, secondary reference or lock allocation. */
+#define FILE_LOCK_BUCKETS 64
+static struct {
+    spinlock_t lock;
+    fs_file_t *owner;
+} file_locks[FILE_LOCK_BUCKETS];
+
+static int advisory_op(fs_file_t *ff, enum file_lock_action op) {
+    if (!ff || !ff->object_key) return -LX_EOPNOTSUPP;
+    uint64_t key = ff->object_key;
+    unsigned b = (key ^ (key >> 6) ^ ff->gen) % FILE_LOCK_BUCKETS;
+    uint64_t irq = spin_lock_irqsave(&file_locks[b].lock);
+    fs_file_t **link = &file_locks[b].owner;
+    while (*link && ((*link)->fs != ff->fs || (*link)->gen != ff->gen ||
+                     (*link)->object_key != key))
+        link = &(*link)->advisory_next;
+    int r = 0;
+    if (op == FILE_LOCK_QUERY) {
+        r = *link != NULL;
+    } else if (op == FILE_LOCK_TRY) {
+        if (*link && *link != ff) r = -LX_EAGAIN;
+        else if (!*link) {
+            ff->advisory_next = file_locks[b].owner;
+            file_locks[b].owner = ff;
+        }
+    } else if (op == FILE_LOCK_DROP) {
+        if (*link == ff) {
+            *link = ff->advisory_next;
+            ff->advisory_next = NULL;
+        } else if (*link) r = -LX_EACCES;
+    } else r = -LX_EINVAL;
+    spin_unlock_irqrestore(&file_locks[b].lock, irq);
+    return r;
+}
+
 static void rf_release(struct ufile *f) {
     fs_file_t *ff = f->priv;
     if (ff) {
+        advisory_op(ff, FILE_LOCK_DROP);
         fs_close(ff);
         kfree(ff);
     }
@@ -253,6 +293,12 @@ static const struct ufile_ops regular_ops = {
     .truncate = rf_truncate,
     .release = rf_release,
 };
+
+int vfs_file_lock(struct ufile *f, enum file_lock_action op) {
+    if (!f) return -LX_EBADF;
+    if (f->ops != &regular_ops) return -LX_EOPNOTSUPP;
+    return advisory_op(f->priv, op);
+}
 
 
 struct dir_state {
@@ -427,6 +473,32 @@ static const struct ufile_ops dir_ops = {
     .release = dir_release,
 };
 
+/* Sync only the filesystem behind this live handle; never re-resolve its path
+ * during sync (it may have been renamed). RAM files have no device cache. */
+int vfs_sync_file(struct ufile *f) {
+    if (!f) return -LX_EBADF;
+    kmutex_lock(&f->lock);
+    fs_file_t *ff=f->ops==&regular_ops ? f->priv : NULL;
+    struct dir_state *dir=f->ops==&dir_ops ? f->priv : NULL;
+    fs_t *fs=ff?ff->fs:(dir?dir->fs:NULL);
+    int r=FS_ERR_NOSUPP;
+    if (fs) {
+        fs_volume_lock(fs);
+        if (!fs_live(fs) || (ff && !fs_file_live(ff)) ||
+            (dir && dir->dir.fs && !fs_dir_live(&dir->dir))) r=FS_ERR_NOTMOUNTED;
+        else {
+            r=FS_OK;
+            if (ff && ff->writable && fs->type!=FS_TYPE_RAMFS)
+                r=fs->ops->sync ? fs->ops->sync(ff) : FS_ERR_NOSUPP;
+            if (r==FS_OK && fs->dev && fs->type!=FS_TYPE_RAMFS)
+                r=fs->dev->flush ? (fs->dev->flush(fs->dev)?FS_ERR_IO:FS_OK) : FS_ERR_NOSUPP;
+        }
+        fs_volume_unlock(fs);
+    }
+    kmutex_unlock(&f->lock);
+    return fs_err(r);
+}
+
 static int dir_open_ifs(const char *abs, fs_t *fs, const char *rel, const char *const *synth, int ifs_dir,
                         struct ufile **out) {
     struct dir_state *ds = kmalloc(sizeof(*ds));
@@ -446,6 +518,7 @@ static int dir_open_ifs(const char *abs, fs_t *fs, const char *rel, const char *
         dir_release(&(struct ufile){ .priv = ds });
         return -LX_ENOMEM;
     }
+    if (ifs_dir >= 0) f->ino = initfs_ino((uint32_t)ifs_dir);
     f->priv = ds;
     *out = f;
     return 0;
@@ -545,7 +618,9 @@ static int con_stat(struct ufile *f, struct lx_stat *st) {
     return 0;
 }
 
+static int64_t console_available(struct ufile *f){(void)f;return luos_console_has_key()?1:0;}
 static const struct ufile_ops console_ops = {
+    .available = console_available,
     .read = con_read,
     .write = con_write,
     .ioctl = con_ioctl,
@@ -862,7 +937,9 @@ static void pipe_release(struct ufile *f) {
     pipe_unref(p);
 }
 
+static int64_t pipe_available(struct ufile *f){struct pipe *p=f->priv;kmutex_lock(&p->lock);int64_t n=p->count;kmutex_unlock(&p->lock);return n;}
 static const struct ufile_ops pipe_ops = {
+    .available = pipe_available,
     .read = pipe_read,
     .write = pipe_write,
     .poll = pipe_poll,
@@ -1944,8 +2021,44 @@ int vfs_unlink(const char *abs, bool dir) {
     return fs_err(dir ? fs_rmdir(fs, rel) : fs_unlink(fs, rel));
 }
 
+static bool contains_mount(const char *path) {
+    size_t n=strlen(path);
+    for (int i=0; i<rootfs_mount_count(); i++) {
+        const rootfs_mount_t *m=rootfs_mount_at(i);
+        if (m && !strncmp(m->path,path,n) && (!m->path[n] || m->path[n]=='/')) return true;
+    }
+    return false;
+}
+
 int vfs_rename(const char *from, const char *to) {
-    (void)from;
-    (void)to;
-    return -LX_EXDEV;
+    if (!from || !to || from[0]!='/' || to[0]!='/') return -LX_EINVAL;
+    if (!from[1] || !to[1]) return -LX_EBUSY;
+    if (is_dev_path(from) || is_dev_path(to) || is_proc_path(from) || is_proc_path(to) ||
+        is_sys_path(from) || is_sys_path(to)) return -LX_EXDEV;
+    uint32_t entry;
+    if (!initfs_lookup(from,false,&entry) || !initfs_lookup(to,false,&entry)) return -LX_EROFS;
+    fs_lock();
+    char a[FS_MAX_PATH],b[FS_MAX_PATH];
+    fs_t *old=rootfs_resolve(from,a,sizeof(a)), *dest=rootfs_resolve(to,b,sizeof(b));
+    int r;
+    if (contains_mount(from) || contains_mount(to)) r=-LX_EBUSY;
+    else if (!old || !dest) r=-LX_ENOENT;
+    else if (old!=dest) r=-LX_EXDEV;
+    else r=fs_err(fs_rename(old,a,b));
+    fs_unlock();
+    return r;
+}
+
+/* Typed FIONREAD-style query: advisory snapshot, no arbitrary device ioctl
+ * or user pointer is passed through the native RMI operation. */
+int64_t vfs_read_available(struct ufile *f){
+    if(!f||!f->ops)return -LX_EBADF;
+    if(f->ops->available)return f->ops->available(f);
+    if(f->ops->stat&&f->ops->lseek){
+        struct lx_stat st;memset(&st,0,sizeof(st));int r=f->ops->stat(f,&st);if(r)return r;
+        if((st.st_mode&LX_S_IFMT)!=LX_S_IFREG)return -LX_ENOTTY;
+        kmutex_lock(&f->lock);uint64_t pos=f->pos;kmutex_unlock(&f->lock);
+        return st.st_size>0&&(uint64_t)st.st_size>pos?(int64_t)((uint64_t)st.st_size-pos):0;
+    }
+    return -LX_ENOTTY;
 }

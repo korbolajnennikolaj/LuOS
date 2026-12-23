@@ -139,6 +139,7 @@ typedef struct keyboard_driver {
     bool (*get_key_event)(struct key_event *out);
 
     bool (*is_key_held_from)(enum KEYBOARD_TYPE source, uint8_t scancode);
+    void (*snapshot_usages)(uint8_t mask[32]);
 } keyboard_driver;
 
 struct keyboard_driver *return_keyboard_driver(void);

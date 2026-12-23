@@ -33,6 +33,7 @@ typedef struct rmi_gl_context {
     int transport_error;
     int compatibility;
     GLubyte strings[4][256];
+    uint32_t queued_errors;
 } rmi_gl_context_t;
 typedef void (*rmi_gl_proc)(void);
 
@@ -43,6 +44,10 @@ int rmi_gl_swap_buffers(rmi_gl_context_t *ctx);
 int rmi_gl_context_close(rmi_gl_context_t *ctx);
 int rmi_gl_transport_error(void);
 void rmi_gl_local_error(uint32_t error);
+GLenum rmi_gl_take_local_error(rmi_gl_context_t *ctx);
+uint32_t rmi_gl_split_begin(void);
+void rmi_gl_split_finish(uint32_t saved, GLenum error);
+void rmi_gl_shader_source(GLuint shader,GLsizei count,const GLchar *const *strings,const GLint *lengths);
 int rmi_gl_wire_call(const char *name,const rmi_gl_args_t *args,void *out,uint32_t cap,uint32_t *actual);
 
 #include <rmi/gl_standard_generated.h>

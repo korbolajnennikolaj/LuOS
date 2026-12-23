@@ -40,6 +40,7 @@ struct rq {
     struct task *tail[PRIO_LEVELS];
     uint32_t bitmap;
     volatile int nr_queued;
+    int busy; /* Remote load estimation must not dereference an unpinned current task. */
 
     struct task *volatile current;
     struct task *idle;
@@ -69,7 +70,9 @@ static int g_task_count = 0;
 static spinlock_t g_tasks_lock = SPINLOCK_INIT;
 
 static struct task *g_sleep_head = NULL;
-static spinlock_t g_sleep_lock = SPINLOCK_INIT;
+/* Wait publication, timeout ownership and wakeup selection share g_tasks_lock.
+ * The only nesting is registry -> run queue; context switches never acquire
+ * the registry lock while holding a run queue. */
 
 static uint32_t g_next_tid = 1;
 static volatile uint64_t g_ticks = 0;
@@ -109,18 +112,21 @@ static inline int sched_slice_for(int prio) {
 }
 
 static inline int rq_nr_running(const struct rq *rq) {
-    const struct task *c = rq->current;
-    return rq->nr_queued + ((c && !c->is_idle && c->state == TASK_RUNNING) ? 1 : 0);
+    return rq->nr_queued + __atomic_load_n(&rq->busy, __ATOMIC_RELAXED);
 }
 
 void scheduler_register_core(uint8_t lapic_id, int logical_id) {
-    g_lapic_to_core[lapic_id] = (uint8_t)logical_id;
-    if (logical_id >= 0 && logical_id < MAX_CORES) g_core_to_lapic[logical_id] = lapic_id;
-    if (logical_id + 1 > g_core_count) g_core_count = logical_id + 1;
+    if(logical_id<0||logical_id>=MAX_CORES)return;
+    g_lapic_to_core[lapic_id]=(uint8_t)logical_id;
+    g_core_to_lapic[logical_id]=lapic_id;
+    /* APs register concurrently; check-then-store can replace a larger
+     * logical ID with a smaller one and exclude an online run queue. */
+    int count=__atomic_load_n(&g_core_count,__ATOMIC_ACQUIRE);
+    while(logical_id+1>count&&!__atomic_compare_exchange_n(&g_core_count,&count,logical_id+1,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) { }
 }
 
 int scheduler_core_count(void) {
-    return g_core_count;
+    return __atomic_load_n(&g_core_count,__ATOMIC_ACQUIRE);
 }
 
 int current_core(void) {
@@ -227,7 +233,7 @@ static void finish_prev(struct rq *rq) {
 
 static int least_loaded_online(int prefer) {
     int best = -1, best_load = 0x7FFFFFFF;
-    for (int c = 0; c < g_core_count; c++) {
+    for (int c = 0; c < scheduler_core_count(); c++) {
         if (!g_rq[c].online) continue;
         int load = rq_nr_running(&g_rq[c]);
         if (load < best_load || (load == best_load && c == prefer)) {
@@ -243,30 +249,44 @@ static int select_core(struct task *t) {
     if (__atomic_load_n(&t->on_cpu, __ATOMIC_ACQUIRE)) return t->core;
 
     int prev = t->core;
-    if (prev < 0 || prev >= g_core_count || !g_rq[prev].online) prev = 0;
+    if (prev < 0 || prev >= scheduler_core_count() || !g_rq[prev].online) prev = 0;
     int prev_load = rq_nr_running(&g_rq[prev]);
     if (prev_load == 0) return prev;
     int best = least_loaded_online(prev);
     return rq_nr_running(&g_rq[best]) < prev_load ? best : prev;
 }
 
-static void wake_task(struct task *t) {
+/* Called with interrupts disabled and g_tasks_lock held. The task has a
+ * single claimant and remains registered until its enqueue completes. It
+ * cannot migrate while asleep, and select_core keeps an on-CPU sleeper on
+ * the same run queue until the old context switch has finished. */
+static uint64_t wake_task_locked(struct task *t) {
     int core = select_core(t);
     struct rq *rq = &g_rq[core];
-    int kick = 0;
+    uint64_t kick = 0;
 
-    uint64_t f = spin_lock_irqsave(&rq->lock);
-    if (!t->on_rq && t->state != TASK_ZOMBIE && t->state != TASK_RUNNING) {
+    spin_lock(&rq->lock);
+    if (t->state == TASK_BLOCKED || t->state == TASK_SLEEPING) {
+        t->wait_channel = NULL;
+        t->timed_wait = 0;
         t->core = core;
         rq_enqueue(rq, t, 0);
         struct task *cur = rq->current;
         if (!cur || cur->is_idle || t->priority < cur->priority) {
             rq->need_resched = 1;
-            kick = core != current_core();
+            if (core != current_core()) kick = 1ULL << core;
         }
     }
-    spin_unlock_irqrestore(&rq->lock, f);
-    if (kick) apic_send_ipi(g_core_to_lapic[core], IRQ_VECTOR_RESCHEDULE);
+    spin_unlock(&rq->lock);
+    return kick;
+}
+
+static void kick_woken_queues(uint64_t mask) {
+    while (mask) {
+        int core = __builtin_ctzll(mask);
+        mask &= mask - 1;
+        apic_send_ipi(g_core_to_lapic[core], IRQ_VECTOR_RESCHEDULE);
+    }
 }
 
 static void scheduler_resched_isr(struct registers *regs) {
@@ -393,7 +413,6 @@ void scheduler_init(void) {
         spin_lock_init(&g_rq[c].lock);
     }
     spin_lock_init(&g_tasks_lock);
-    spin_lock_init(&g_sleep_lock);
 
     memset(g_fx_template, 0, sizeof(g_fx_template));
     *(uint16_t *)&g_fx_template[0] = 0x037F;
@@ -441,6 +460,7 @@ void scheduler_start(void) {
     uint64_t f = spin_lock_irqsave(&rq->lock);
     rq->idle = idle;
     rq->current = main_task;
+    __atomic_store_n(&rq->busy, 1, __ATOMIC_RELAXED);
     rq->online = 1;
     spin_unlock_irqrestore(&rq->lock, f);
 
@@ -599,7 +619,7 @@ static void adjust_priority(struct task *t, enum sched_reason reason) {
 
 static struct task *steal_for(int core) {
     int busiest = -1, most = 0;
-    for (int c = 0; c < g_core_count; c++) {
+    for (int c = 0; c < scheduler_core_count(); c++) {
         if (c == core || !g_rq[c].online) continue;
         int q = g_rq[c].nr_queued;
         if (q > most) { most = q; busiest = c; }
@@ -653,7 +673,7 @@ static void reschedule(int core, struct registers *regs, enum sched_reason reaso
     }
 
     struct task *next = rq_pick(rq);
-    if (!next && g_core_count > 1) next = steal_for(core);
+    if (!next && scheduler_core_count() > 1) next = steal_for(core);
     if (!next) next = rq->idle;
 
     if (next == cur) {
@@ -678,6 +698,7 @@ static void reschedule(int core, struct registers *regs, enum sched_reason reaso
     next->switches++;
     next->last_ran_tick = g_ticks;
     rq->current = next;
+    __atomic_store_n(&rq->busy, !next->is_idle, __ATOMIC_RELAXED);
     rq->switches++;
 
     arch_switch(core, cur, next);
@@ -688,50 +709,32 @@ static void reschedule(int core, struct registers *regs, enum sched_reason reaso
 }
 
 static void wake_expired_sleepers(uint64_t now) {
-    struct task *h = __atomic_load_n(&g_sleep_head, __ATOMIC_ACQUIRE);
-    if (!h || h->wake_tick > now) return;
-    if (!spin_trylock(&g_sleep_lock)) return;
-
-    struct task *ready[64];
-    uint32_t seqs[64];
-    int n = 0;
-    while (g_sleep_head && g_sleep_head->wake_tick <= now && n < 64) {
+    if (!spin_trylock(&g_tasks_lock)) return;
+    uint64_t kick = 0;
+    for (unsigned n = 0; n < 64 && g_sleep_head && g_sleep_head->wake_tick <= now; n++) {
         struct task *t = g_sleep_head;
         g_sleep_head = t->sleep_next;
         t->sleep_next = NULL;
-        ready[n] = t;
-        seqs[n] = t->wait_seq;
-        n++;
+        kick |= wake_task_locked(t);
     }
-    spin_unlock(&g_sleep_lock);
-
-    for (int i = 0; i < n; i++) {
-        struct task *t = ready[i];
-        int wake = 0;
-        spin_lock(&g_tasks_lock);
-        if (t->wait_seq == seqs[i]) {
-            if (t->state == TASK_SLEEPING) {
-                wake = 1;
-            } else if (t->state == TASK_BLOCKED && t->timed_wait) {
-                t->wait_channel = 0;
-                t->timed_wait = 0;
-                wake = 1;
-            }
-        }
-        spin_unlock(&g_tasks_lock);
-        if (wake) wake_task(t);
-    }
+    spin_unlock(&g_tasks_lock);
+    kick_woken_queues(kick);
 }
 
-static void sleep_list_remove(struct task *t) {
-    spin_lock(&g_sleep_lock);
+static void sleep_list_remove_locked(struct task *t) {
     struct task **pp = &g_sleep_head;
     while (*pp && *pp != t) pp = &(*pp)->sleep_next;
-    if (*pp == t) {
-        *pp = t->sleep_next;
-        t->sleep_next = NULL;
-    }
-    spin_unlock(&g_sleep_lock);
+    if (*pp == t) *pp = t->sleep_next;
+    t->sleep_next = NULL;
+}
+
+static void schedule_timeout_locked(struct task *t, uint64_t ms) {
+    uint64_t now = scheduler_ticks();
+    t->wake_tick = ms > UINT64_MAX - now ? UINT64_MAX : now + ms;
+    struct task **pp = &g_sleep_head;
+    while (*pp && (*pp)->wake_tick <= t->wake_tick) pp = &(*pp)->sleep_next;
+    t->sleep_next = *pp;
+    *pp = t;
 }
 
 static void age_queue(struct rq *rq, uint64_t now) {
@@ -762,7 +765,7 @@ static void balance(int core) {
     struct rq *rq = &g_rq[core];
     int mine = rq_nr_running(rq);
     int busiest = -1, most = mine + 1;
-    for (int c = 0; c < g_core_count; c++) {
+    for (int c = 0; c < scheduler_core_count(); c++) {
         if (c == core || !g_rq[c].online) continue;
         int n = rq_nr_running(&g_rq[c]);
         if (n > most && g_rq[c].nr_queued > 0) { most = n; busiest = c; }
@@ -784,7 +787,7 @@ static void balance(int core) {
 }
 
 static int others_have_work(int core) {
-    for (int c = 0; c < g_core_count; c++)
+    for (int c = 0; c < scheduler_core_count(); c++)
         if (c != core && g_rq[c].online && g_rq[c].nr_queued > 0) return 1;
     return 0;
 }
@@ -821,7 +824,7 @@ void scheduler_tick(struct registers *regs) {
     else { rq->busy_ticks++; cur->run_ticks++; }
 
     if ((rq->local_ticks % SCHED_AGING_MS) == 0) age_queue(rq, now);
-    if (g_core_count > 1 && (rq->local_ticks % SCHED_BALANCE_MS) == (uint64_t)(core % SCHED_BALANCE_MS))
+    if (scheduler_core_count() > 1 && (rq->local_ticks % SCHED_BALANCE_MS) == (uint64_t)(core % SCHED_BALANCE_MS))
         balance(core);
 
     int expired = 0;
@@ -837,7 +840,7 @@ void scheduler_tick(struct registers *regs) {
     }
     spin_unlock(&rq->lock);
 
-    if (!want && cur_is_idle && g_core_count > 1 && others_have_work(core))
+    if (!want && cur_is_idle && scheduler_core_count() > 1 && others_have_work(core))
         want = 1;
 
     if (want)
@@ -868,21 +871,15 @@ void scheduler_sleep_ms(uint64_t ms) {
     }
     if (ms == 0) { scheduler_yield(); return; }
 
-    uint64_t f = irq_save_local();
+    uint64_t f = spin_lock_irqsave(&g_tasks_lock);
     if (t->kill_pending) {
-        irq_restore_local(f);
+        spin_unlock_irqrestore(&g_tasks_lock, f);
         return;
     }
-
-    spin_lock(&g_sleep_lock);
     t->wait_seq++;
-    t->wake_tick = g_ticks + ms;
     t->state = TASK_SLEEPING;
-    struct task **pp = &g_sleep_head;
-    while (*pp && (*pp)->wake_tick <= t->wake_tick) pp = &(*pp)->sleep_next;
-    t->sleep_next = *pp;
-    __atomic_store_n(pp, t, __ATOMIC_RELEASE);
-    spin_unlock(&g_sleep_lock);
+    schedule_timeout_locked(t, ms);
+    spin_unlock(&g_tasks_lock);
 
     asm volatile("int $0x41" ::: "memory");
 
@@ -902,23 +899,17 @@ void scheduler_block(void *channel) {
 }
 
 static void wake_channel(void *channel, int all) {
-    struct task *list[32];
-    int n;
-
-    do {
-        n = 0;
-        uint64_t flags = spin_lock_irqsave(&g_tasks_lock);
-        for (int i = 0; i < g_task_count && n < 32; i++) {
-            struct task *t = g_tasks[i];
-            if (t->state == TASK_BLOCKED && t->wait_channel == channel) {
-                t->wait_channel = 0;
-                list[n++] = t;
-                if (!all) break;
-            }
-        }
-        spin_unlock_irqrestore(&g_tasks_lock, flags);
-        for (int i = 0; i < n; i++) wake_task(list[i]);
-    } while (all && n == 32);
+    uint64_t flags = spin_lock_irqsave(&g_tasks_lock);
+    uint64_t kick = 0;
+    for (int i = 0; i < g_task_count; i++) {
+        struct task *t = g_tasks[i];
+        if (t->state != TASK_BLOCKED || t->wait_channel != channel) continue;
+        if (t->timed_wait) sleep_list_remove_locked(t);
+        kick |= wake_task_locked(t);
+        if (!all) break;
+    }
+    spin_unlock_irqrestore(&g_tasks_lock, flags);
+    kick_woken_queues(kick);
 }
 
 void scheduler_wake(void *channel) {
@@ -933,40 +924,19 @@ int scheduler_wait(void *channel, volatile int *flag, uint64_t timeout_ms) {
     struct task *t = current_task();
     if (!t || t->is_idle || !g_rq[t->core].online) return __atomic_load_n(flag, __ATOMIC_ACQUIRE) ? 0 : -1;
 
-    uint64_t f = irq_save_local();
-
-    t->wait_seq++;
-    if (timeout_ms) {
-        spin_lock(&g_sleep_lock);
-        t->wake_tick = g_ticks + timeout_ms;
-        t->timed_wait = 1;
-        struct task **pp = &g_sleep_head;
-        while (*pp && (*pp)->wake_tick <= t->wake_tick) pp = &(*pp)->sleep_next;
-        t->sleep_next = *pp;
-        __atomic_store_n(pp, t, __ATOMIC_RELEASE);
-        spin_unlock(&g_sleep_lock);
-    }
-
-    spin_lock(&g_tasks_lock);
+    uint64_t f = spin_lock_irqsave(&g_tasks_lock);
     if (__atomic_load_n(flag, __ATOMIC_ACQUIRE) || t->kill_pending) {
-        t->timed_wait = 0;
-        spin_unlock(&g_tasks_lock);
-        if (timeout_ms) sleep_list_remove(t);
-        irq_restore_local(f);
+        spin_unlock_irqrestore(&g_tasks_lock, f);
         return __atomic_load_n(flag, __ATOMIC_ACQUIRE) ? 0 : -1;
     }
+    t->wait_seq++;
     t->wait_channel = channel;
     t->state = TASK_BLOCKED;
+    t->timed_wait = timeout_ms != 0;
+    if (timeout_ms) schedule_timeout_locked(t, timeout_ms);
     spin_unlock(&g_tasks_lock);
 
     asm volatile("int $0x41" ::: "memory");
-
-    if (timeout_ms) {
-        spin_lock(&g_tasks_lock);
-        t->timed_wait = 0;
-        spin_unlock(&g_tasks_lock);
-        sleep_list_remove(t);
-    }
     irq_restore_local(f);
     return __atomic_load_n(flag, __ATOMIC_ACQUIRE) ? 0 : -1;
 }
@@ -1054,33 +1024,19 @@ void scheduler_dump_stacks(const char *const *prefixes) {
 }
 
 int scheduler_wake_matching(int (*pred)(struct task *, void *), void *ctx) {
-    struct task *list[64];
-    int n;
+    uint64_t flags = spin_lock_irqsave(&g_tasks_lock);
+    uint64_t kick = 0;
     int total = 0;
-
-    do {
-        n = 0;
-        uint64_t flags = spin_lock_irqsave(&g_tasks_lock);
-        for (int i = 0; i < g_task_count && n < 64; i++) {
-            struct task *t = g_tasks[i];
-            if ((t->state == TASK_BLOCKED || t->state == TASK_SLEEPING) && pred(t, ctx)) {
-                t->wait_channel = 0;
-                t->timed_wait = 0;
-                t->wait_seq++;
-                list[n++] = t;
-            }
-        }
-        spin_unlock_irqrestore(&g_tasks_lock, flags);
-
-        for (int i = 0; i < n; i++) {
-            uint64_t f = irq_save_local();
-            sleep_list_remove(list[i]);
-            irq_restore_local(f);
-            wake_task(list[i]);
-        }
-        total += n;
-    } while (n == 64);
-
+    for (int i = 0; i < g_task_count; i++) {
+        struct task *t = g_tasks[i];
+        if ((t->state != TASK_BLOCKED && t->state != TASK_SLEEPING) || !pred(t, ctx))
+            continue;
+        if (t->state == TASK_SLEEPING || t->timed_wait) sleep_list_remove_locked(t);
+        kick |= wake_task_locked(t);
+        total++;
+    }
+    spin_unlock_irqrestore(&g_tasks_lock, flags);
+    kick_woken_queues(kick);
     return total;
 }
 
@@ -1107,7 +1063,7 @@ int scheduler_snapshot(struct sched_task_info *out, int max) {
 }
 
 int scheduler_core_info(int core, struct sched_core_info *out) {
-    if (core < 0 || core >= g_core_count || !g_rq[core].online || !out) return -1;
+    if (core < 0 || core >= scheduler_core_count() || !g_rq[core].online || !out) return -1;
     struct rq *rq = &g_rq[core];
     out->nr_running = rq_nr_running(rq);
     out->busy_ticks = rq->busy_ticks;

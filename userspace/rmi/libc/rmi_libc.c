@@ -4,6 +4,7 @@
 #include "rmi.h"
 #include "rmi_libc.h"
 #include "rmi_thread_state.h"
+#include <rmi/file_lock.h>
 
 #include <ctype.h>
 #include <errno.h>
@@ -26,11 +27,7 @@ int *__errno_location(void) {
 
 #define errno (*__errno_location())
 
-struct sink {
-    char *buf;
-    size_t cap;
-    size_t used;
-};
+#include "rmi_printf_fp.h"
 
 static void sink_char(struct sink *s, char c) {
     if (s->used + 1 < s->cap) s->buf[s->used] = c;
@@ -103,153 +100,6 @@ static void fmt_signed(struct sink *s, int64_t v, int width, int prec, int zero,
     if (left) pad(s, width, 0, 0, (size_t)total);
 }
 
-static double pow10d(int n) {
-    double v = 1.0;
-    for (int i = 0; i < n; i++) v *= 10.0;
-    return v;
-}
-
-static void fmt_exp(struct sink *s, double v, int width, int prec, int left, int upper) {
-    if (prec < 0) prec = 6;
-    if (prec > 18) prec = 18;
-    int neg = v < 0.0;
-    if (neg) v = -v;
-    if (v != v) {
-        sink_text(s, upper ? "NAN" : "nan", 3);
-        return;
-    }
-    if (v > 1.0e308) {
-        if (neg) sink_char(s, '-');
-        sink_text(s, upper ? "INF" : "inf", 3);
-        return;
-    }
-
-    int e = 0;
-    if (v != 0.0) {
-        while (v >= 10.0) { v /= 10.0; e++; }
-        while (v < 1.0) { v *= 10.0; e--; }
-    }
-    uint64_t ip = (uint64_t)v;
-    double frac = v - (double)ip;
-    uint64_t fi = (uint64_t)(frac * pow10d(prec) + 0.5);
-    if (fi >= (uint64_t)pow10d(prec)) {
-        ip++;
-        fi = 0;
-        if (ip == 10) { ip = 1; e++; }
-    }
-
-    char body[64];
-    size_t o = 0;
-    if (neg) body[o++] = '-';
-    body[o++] = (char)('0' + ip);
-    if (prec > 0) {
-        body[o++] = '.';
-        char fpart[32];
-        size_t fl = utoa(fi, 10, 0, fpart);
-        for (int i = (int)fl; i < prec; i++) body[o++] = '0';
-        for (size_t i = 0; i < fl; i++) body[o++] = fpart[i];
-    }
-    body[o++] = upper ? 'E' : 'e';
-    int ea = e < 0 ? -e : e;
-    body[o++] = e < 0 ? '-' : '+';
-    if (ea >= 100) {
-        body[o++] = (char)('0' + ea / 100);
-        body[o++] = (char)('0' + (ea / 10) % 10);
-        body[o++] = (char)('0' + ea % 10);
-    } else {
-        body[o++] = (char)('0' + ea / 10);
-        body[o++] = (char)('0' + ea % 10);
-    }
-    body[o] = '\0';
-    if (!left) pad(s, width, 0, 0, o);
-    sink_text(s, body, o);
-    if (left) pad(s, width, 0, 0, o);
-}
-
-static void fmt_float(struct sink *s, double v, int width, int prec, int left) {
-    if (prec < 0) prec = 6;
-    if (prec > 18) prec = 18;
-    if (v != v) {
-        sink_text(s, "nan", 3);
-        return;
-    }
-    if (v > 1.0e308 || v < -1.0e308) {
-        if (v < 0) sink_char(s, '-');
-        sink_text(s, "inf", 3);
-        return;
-    }
-    if (v >= 1.0e19 || v <= -1.0e19) {
-        fmt_exp(s, v, width, prec, left, 0);
-        return;
-    }
-
-    int neg = v < 0.0;
-    if (neg) v = -v;
-    uint64_t ip = (uint64_t)v;
-    double frac = v - (double)ip;
-    uint64_t fi = (uint64_t)(frac * pow10d(prec) + 0.5);
-    if (fi >= (uint64_t)pow10d(prec)) {
-        ip++;
-        fi = 0;
-    }
-    char body[64];
-    size_t o = 0;
-    char ipart[32];
-    size_t il = utoa(ip, 10, 0, ipart);
-    if (neg) body[o++] = '-';
-    for (size_t i = 0; i < il; i++) body[o++] = ipart[i];
-    if (prec > 0) {
-        body[o++] = '.';
-        char fpart[32];
-        size_t fl = utoa(fi, 10, 0, fpart);
-        for (int i = (int)fl; i < prec; i++) body[o++] = '0';
-        for (size_t i = 0; i < fl; i++) body[o++] = fpart[i];
-    }
-    body[o] = '\0';
-    if (!left) pad(s, width, 0, 0, o);
-    sink_text(s, body, o);
-    if (left) pad(s, width, 0, 0, o);
-}
-
-static void fmt_general(struct sink *s, double v, int width, int prec, int left, int upper) {
-    if (prec < 0) prec = 6;
-    if (prec == 0) prec = 1;
-    if (v != v) {
-        sink_text(s, upper ? "NAN" : "nan", 3);
-        return;
-    }
-    if (v > 1.0e308 || v < -1.0e308) {
-        if (v < 0) sink_char(s, '-');
-        sink_text(s, upper ? "INF" : "inf", 3);
-        return;
-    }
-
-    int neg = v < 0.0;
-    double a = neg ? -v : v;
-    int e = 0;
-    if (a != 0.0) {
-        double t = a;
-        while (t >= 10.0) { t /= 10.0; e++; }
-        while (t < 1.0) { t *= 10.0; e--; }
-    }
-    if (e < -4 || e >= prec) {
-        fmt_exp(s, neg ? -a : a, width, prec - 1, left, upper);
-        return;
-    }
-
-    int fp = prec - 1 - e;
-    if (fp < 0) fp = 0;
-    char tmp[64];
-    struct sink ts = { tmp, sizeof(tmp), 0 };
-    fmt_float(&ts, neg ? -a : a, 0, fp, 0);
-    size_t len = ts.used;
-    while (len > 0 && tmp[len - 1] == '0') len--;
-    if (len > 0 && tmp[len - 1] == '.') len--;
-    if (!left) pad(s, width, 0, 0, len);
-    sink_text(s, tmp, len);
-    if (left) pad(s, width, 0, 0, len);
-}
-
 static void fmt_string(struct sink *s, const char *str, int width, int prec, int left) {
     if (!str) str = "(null)";
     size_t n = strlen(str);
@@ -306,7 +156,7 @@ int vsnprintf(char *buf, size_t cap, const char *fmt, va_list ap) {
                 while (*p >= '0' && *p <= '9') prec = prec * 10 + (*p++ - '0');
             }
         }
-        int lmod = 0, llmod = 0, zmod = 0, hmod = 0;
+        int lmod = 0, llmod = 0, zmod = 0, hmod = 0, long_double = 0;
         for (;; p++) {
             if (*p == 'l' && p[1] == 'l') {
                 llmod = 1;
@@ -314,6 +164,7 @@ int vsnprintf(char *buf, size_t cap, const char *fmt, va_list ap) {
             } else if (*p == 'l') lmod = 1;
             else if (*p == 'z') zmod = 1;
             else if (*p == 'h') hmod++;
+            else if (*p == 'L') long_double = 1;
             else break;
         }
         char c = *p;
@@ -355,18 +206,13 @@ int vsnprintf(char *buf, size_t cap, const char *fmt, va_list ap) {
         } else if (c == 's') {
             const char *str = va_arg(ap, const char *);
             fmt_string(&s, str, width, prec, left);
-        } else if (c == 'f' || c == 'F') {
-            double v = va_arg(ap, double);
-            if (space && v >= 0) sink_char(&s, ' ');
-            fmt_float(&s, v, width, prec, left);
-        } else if (c == 'e' || c == 'E') {
-            double v = va_arg(ap, double);
-            if (space && v >= 0) sink_char(&s, ' ');
-            fmt_exp(&s, v, width, prec, left, c == 'E');
-        } else if (c == 'g' || c == 'G') {
-            double v = va_arg(ap, double);
-            if (space && v >= 0) sink_char(&s, ' ');
-            fmt_general(&s, v, width, prec, left, c == 'G');
+        } else if (c && strchr("aAeEfFgG", c)) {
+            unsigned flags = (alt ? RMI_FMT_ALT : 0) | (zero ? RMI_FMT_ZERO : 0) |
+                (left ? RMI_FMT_LEFT : 0) | (space ? RMI_FMT_SPACE : 0) | (plus ? RMI_FMT_PLUS : 0);
+            if (rmi_format_float(&s, ap, long_double, width, prec, flags, c) < 0) {
+                errno = EOVERFLOW;
+                return -1;
+            }
         } else if (c == 'n') {
             int *out = va_arg(ap, int *);
             if (out) *out = (int)s.used;
@@ -404,7 +250,12 @@ static rmi_space_t space_named(rmi_space_t *cache, const char *name) {
     return rmi_libc_space(cache, name);
 }
 
+/* Standard streams initially use the native console; after freopen they
+ * follow their redirected descriptors even when called through printf/puts. */
+#define FILE_REDIRECTED (1u << 29)
 static int console_write(const char *s, size_t n) {
+    if (stdout->fd < 0 || ((unsigned)stdout->mode & FILE_REDIRECTED))
+        return fwrite(s, 1, n, stdout) == n ? 0 : -1;
     rmi_space_t sp = space_named(&sp_console, "console");
     if (!sp) return -1;
     rmi_value_t a[1], ret[1];
@@ -426,13 +277,12 @@ int vprintf(const char *fmt, va_list ap) {
     int n = vsnprintf(buf, sizeof(buf), fmt, copy);
     va_end(copy);
     if (n < (int)sizeof(buf)) {
-        console_write(buf, (size_t)n);
-        return n;
+        return console_write(buf, (size_t)n) < 0 ? -1 : n;
     }
     char *big = malloc((size_t)n + 1);
     if (!big) return -1;
     vsnprintf(big, (size_t)n + 1, fmt, ap);
-    console_write(big, (size_t)n);
+    if (console_write(big, (size_t)n) < 0) n = -1;
     free(big);
     return n;
 }
@@ -452,15 +302,14 @@ int puts(const char *s) {
     memcpy(buf, s, n);
     buf[n] = '\n';
     buf[n + 1] = '\0';
-    console_write(buf, n + 1);
+    int rc = console_write(buf, n + 1);
     free(buf);
-    return (int)n + 1;
+    return rc < 0 ? EOF : (int)n + 1;
 }
 
 int putchar(int c) {
     char ch[2] = {(char)c, '\0'};
-    console_write(ch, 1);
-    return (unsigned char)ch[0];
+    return console_write(ch, 1) < 0 ? EOF : (unsigned char)ch[0];
 }
 
 int fflush(FILE *stream) {
@@ -616,6 +465,35 @@ static struct block *heap_head;
 static unsigned int heap_lock;
 static const size_t heap_page = 4096;
 
+/* Free-list links occupy the block payload only while it is free.
+ * The ordinary header and the position of aligned_alloc pointers do not change. */
+struct free_links { struct block *next, *prev; };
+static struct block *heap_bins[64];
+
+static unsigned heap_bin(size_t n) {
+    if (n <= 512) return (unsigned)((n - 1) / 16);
+    return 32 + (unsigned)(8 * sizeof(unsigned long) - 1 -
+                            __builtin_clzl((unsigned long)(n - 1)) - 9);
+}
+
+static struct free_links *links(struct block *b) { return (struct free_links *)(b + 1); }
+
+static void bin_add(struct block *b) {
+    unsigned k = heap_bin(b->size);
+    struct block *head = heap_bins[k];
+    links(b)->next = head;
+    links(b)->prev = NULL;
+    if (head) links(head)->prev = b;
+    heap_bins[k] = b;
+}
+
+static void bin_remove(struct block *b) {
+    struct block *n = links(b)->next, *p = links(b)->prev;
+    if (p) links(p)->next = n;
+    else heap_bins[heap_bin(b->size)] = n;
+    if (n) links(n)->prev = p;
+}
+
 static void heap_add(struct block *b) {
     b->prev = NULL;
     b->next = heap_head;
@@ -626,6 +504,7 @@ static void heap_add(struct block *b) {
 static int heap_grow(size_t need) {
     if (need > (size_t)1 << 30) return 0;
     size_t bytes = need + sizeof(struct block) + 32;
+    if (bytes < 65536) bytes = 65536;
     bytes = (bytes + heap_page - 1) & ~(heap_page - 1);
     if (bytes > (size_t)1 << 30) return 0;
     uint8_t *mem = (uint8_t *)rmi_vm_map((uint64_t)bytes);
@@ -634,6 +513,7 @@ static int heap_grow(size_t need) {
     b->size = bytes - sizeof(struct block);
     b->used = 0;
     heap_add(b);
+    bin_add(b);
     return 1;
 }
 
@@ -647,6 +527,7 @@ static void heap_split(struct block *b, size_t need) {
         if (b->next) b->next->prev = nb;
         b->next = nb;
         b->size = need;
+        bin_add(nb);
     }
 }
 
@@ -655,20 +536,18 @@ static void *malloc_locked(size_t n) {
     if (n > (size_t)-16) return NULL;
     size_t need = (n + 15) & ~(size_t)15;
     if (need < n) return NULL;
-    for (struct block *b = heap_head; b; b = b->next) {
-        if (!b->used && b->size >= need) {
-            heap_split(b, need);
-            b->used = 1;
-            return (uint8_t *)b + sizeof(struct block);
+    if (need > (size_t)1 << 30) return NULL;
+    for (int pass = 0; pass < 2; pass++) {
+        for (unsigned k = heap_bin(need); k < 64; k++) {
+            for (struct block *b = heap_bins[k]; b; b = links(b)->next) {
+                if (b->size < need) continue;
+                bin_remove(b);
+                heap_split(b, need);
+                b->used = 1;
+                return b + 1;
+            }
         }
-    }
-    if (!heap_grow(need)) return NULL;
-    for (struct block *b = heap_head; b; b = b->next) {
-        if (!b->used && b->size >= need) {
-            heap_split(b, need);
-            b->used = 1;
-            return (uint8_t *)b + sizeof(struct block);
-        }
+        if (!pass && !heap_grow(need)) break;
     }
     return NULL;
 }
@@ -679,16 +558,20 @@ static void free_locked(void *p) {
     b->used = 0;
     if (b->next && !b->next->used &&
         (uint8_t *)b + sizeof(struct block) + b->size == (uint8_t *)b->next) {
+        bin_remove(b->next);
         b->size += sizeof(struct block) + b->next->size;
         b->next = b->next->next;
         if (b->next) b->next->prev = b;
     }
     if (b->prev && !b->prev->used &&
         (uint8_t *)b->prev + sizeof(struct block) + b->prev->size == (uint8_t *)b) {
+        bin_remove(b->prev);
         b->prev->size += sizeof(struct block) + b->size;
         b->prev->next = b->next;
         if (b->next) b->next->prev = b->prev;
+        b = b->prev;
     }
+    bin_add(b);
 }
 
 void *malloc(size_t n) {
@@ -697,6 +580,52 @@ void *malloc(size_t n) {
     rmi_runtime_unlock(&heap_lock);
     if (!p) errno = ENOMEM;
     return p;
+}
+
+/* Split a free block *before* the requested aligned payload. The ordinary
+ * block header stays immediately before the returned address, so free and
+ * realloc need no special side table or offset cookie. */
+static void *malloc_aligned_locked(size_t alignment,size_t size) {
+    if(alignment<=16)return malloc_locked(size);
+    if(!size)size=1;
+    if(size>(1u<<30)||alignment>(1u<<30)||size+alignment+sizeof(struct block)+64>(1u<<30))return NULL;
+    size_t need=(size+15)&~(size_t)15;
+    for(int pass=0;pass<2;pass++) {
+        for(unsigned k=heap_bin(need);k<64;k++)
+        for(struct block *b=heap_bins[k];b;b=links(b)->next) {
+            if(b->used||b->size<need)continue;
+            uintptr_t start=(uintptr_t)b+sizeof(*b),mask=alignment-1;
+            if(start>UINTPTR_MAX-mask)continue;
+            uintptr_t aligned=(start+mask)&~mask;
+            size_t lead=aligned-start;
+            while(lead&&lead<sizeof(*b)+32) {
+                if(aligned>UINTPTR_MAX-alignment){lead=b->size+1;break;}
+                aligned+=alignment;lead=aligned-start;
+            }
+            if(lead>b->size||need>b->size-lead)continue;
+            bin_remove(b);
+            if(lead) {
+                struct block *nb=(struct block*)(aligned-sizeof(*b));
+                nb->size=b->size-lead;nb->used=0;nb->prev=b;nb->next=b->next;
+                if(b->next)b->next->prev=nb;
+                b->next=nb;b->size=lead-sizeof(*b);bin_add(b);b=nb;
+            }
+            heap_split(b,need);b->used=1;return (uint8_t*)b+sizeof(*b);
+        }
+        if(!pass&&!heap_grow(need+alignment+sizeof(struct block)+32))break;
+    }
+    return NULL;
+}
+int posix_memalign(void **out,size_t alignment,size_t size) {
+    if(!out||alignment<sizeof(void*)||(alignment&(alignment-1))||(alignment%sizeof(void*)))return EINVAL;
+    rmi_runtime_lock(&heap_lock);void *p=malloc_aligned_locked(alignment,size);rmi_runtime_unlock(&heap_lock);
+    if(!p)return ENOMEM;
+    *out=p;return 0;
+}
+void *aligned_alloc(size_t alignment,size_t size) {
+    if(!alignment||(alignment&(alignment-1))||size%alignment){errno=EINVAL;return NULL;}
+    void *p=NULL;if(alignment<sizeof(void*))alignment=sizeof(void*);
+    int r=posix_memalign(&p,alignment,size);if(r){errno=r;return NULL;}return p;
 }
 
 void free(void *p) {
@@ -735,7 +664,13 @@ void *realloc(void *p, size_t n) {
     return np;
 }
 
+extern void rmi_run_atexit(void) __attribute__((weak));
+extern void __cxa_finalize(void*) __attribute__((weak));
+extern void rmi_cxx_thread_finalize(void) __attribute__((weak));
 void exit(int code) {
+    if(rmi_cxx_thread_finalize)rmi_cxx_thread_finalize();
+    if(rmi_run_atexit)rmi_run_atexit();
+    if(__cxa_finalize)__cxa_finalize(NULL);
     rmi_exit(code);
 }
 
@@ -897,6 +832,15 @@ static int fs_errno(int r) {
         case RMI_ERR_BUSY: return EBUSY;
         case RMI_ERR_TOOBIG: return ENOSPC;
         case RMI_ERR_NOSYS: return ENOSYS;
+        case RMI_ERR_BADFD: return EBADF;
+        case RMI_ERR_AGAIN: return EAGAIN;
+        case RMI_ERR_NOIMPL: return EOPNOTSUPP;
+        case RMI_ERR_XDEV: return EXDEV;
+        case RMI_ERR_NOTDIR: return ENOTDIR;
+        case RMI_ERR_ISDIR: return EISDIR;
+        case RMI_ERR_NOTEMPTY: return ENOTEMPTY;
+        case RMI_ERR_ROFS: return EROFS;
+        case RMI_ERR_NAMETOOLONG: return ENAMETOOLONG;
         default: return EIO;
     }
 }
@@ -916,6 +860,16 @@ static long fs_call(const char *fn, const rmi_value_t *a, int n, int64_t *out) {
     if (nret > 0) rmi_value_free(&ret[0]);
     return 0;
 }
+
+static int file_lock_call(const char *op, int fd) {
+    rmi_value_t arg = { .type = RMI_INT, .u.i = fd };
+    int64_t result;
+    return fs_call(op, &arg, 1, &result) ? -1 : (int)result;
+}
+
+int rmi_fs_try_lock(int fd) { return file_lock_call("try_lock", fd); }
+int rmi_fs_unlock(int fd) { return file_lock_call("unlock", fd); }
+int rmi_fs_lock_held(int fd) { return file_lock_call("lock_held", fd); }
 
 int open(const char *path, int flags, ...) {
     int mode = 0644;
@@ -1161,43 +1115,108 @@ void __assert_fail(const char *expr, const char *file, int line, const char *fun
 }
 
 static FILE __rmi_stdin = { 0, 0, 0, 0 };
-static FILE __rmi_stdout = { 1, 0, 0, 0 };
-static FILE __rmi_stderr = { 2, 0, 0, 0 };
+static FILE __rmi_stdout = { 1, 0, 0, O_WRONLY };
+static FILE __rmi_stderr = { 2, 0, 0, O_WRONLY };
 
 FILE *stdin = &__rmi_stdin;
 FILE *stdout = &__rmi_stdout;
 FILE *stderr = &__rmi_stderr;
 
-FILE *fopen(const char *path, const char *mode) {
-    if (!path || !mode) return NULL;
-    int flags;
-    int base = mode[0];
-    int plus = 0;
-    for (const char *p = mode; *p; p++)
-        if (*p == '+') plus = 1;
-    if (base == 'r') flags = plus ? O_RDWR : O_RDONLY;
-    else if (base == 'w') flags = (plus ? O_RDWR : O_WRONLY) | O_CREAT | O_TRUNC;
-    else if (base == 'a') flags = (plus ? O_RDWR : O_WRONLY) | O_CREAT | O_APPEND;
-    else return NULL;
-    int fd = open(path, flags, 0644);
-    if (fd < 0) return NULL;
-    FILE *f = (FILE *)malloc(sizeof(FILE));
-    if (!f) {
-        close(fd);
-        return NULL;
+static int file_mode(const char *mode) {
+    if (!mode || (*mode != 'r' && *mode != 'w' && *mode != 'a')) {
+        errno = EINVAL;
+        return -1;
     }
-    f->fd = fd;
-    __atomic_store_n(&f->eof, 0, __ATOMIC_RELAXED);
-    f->err = 0;
-    f->mode = flags;
+    int base = *mode++, plus = 0, binary = 0, exclusive = 0;
+    while (*mode) {
+        if (*mode == '+' && !plus) plus = 1;
+        else if (*mode == 'b' && !binary) binary = 1;
+        else if (*mode == 'x' && base == 'w' && !exclusive) exclusive = O_EXCL;
+        else { errno = EINVAL; return -1; }
+        ++mode;
+    }
+    int flags = plus ? O_RDWR : base == 'r' ? O_RDONLY : O_WRONLY;
+    return flags | exclusive | (base == 'w' ? O_CREAT|O_TRUNC : base == 'a' ? O_CREAT|O_APPEND : 0);
+}
+
+static FILE *file_alloc(int fd, int flags) {
+    FILE *f = malloc(sizeof(*f));
+    if (f) *f = (FILE){.fd=fd, .mode=flags};
     return f;
 }
 
+FILE *fopen(const char *path, const char *mode) {
+    int flags = file_mode(mode);
+    if (flags < 0) return NULL;
+    if (!path) { errno = EINVAL; return NULL; }
+    int fd = open(path, flags, 0644);
+    if (fd < 0) return NULL;
+    FILE *f = file_alloc(fd, flags);
+    if (!f) close(fd);
+    return f;
+}
+
+FILE *fdopen(int fd, const char *mode) {
+    int flags = file_mode(mode);
+    if (flags < 0) return NULL;
+    rmi_value_t arg = { .type = RMI_INT, .u.i = fd };
+    int64_t actual;
+    if (fs_call("open_flags", &arg, 1, &actual)) {
+        if (errno == ENOENT || errno == EINVAL) errno = EBADF;
+        return NULL;
+    }
+    if ((actual & 3) != O_RDWR && (actual & 3) != (flags & 3)) {
+        errno = EINVAL;
+        return NULL;
+    }
+    /* A seek before every write is not atomic append. Require the descriptor
+     * to have been opened with O_APPEND rather than weakening that guarantee. */
+    if ((flags & O_APPEND) && !(actual & O_APPEND)) { errno = EOPNOTSUPP; return NULL; }
+    return file_alloc(fd, flags);
+}
+
 int fclose(FILE *f) {
-    if (!f) return -1;
-    int r = close(f->fd);
-    free(f);
-    return r;
+    if (!f) { errno = EINVAL; return EOF; }
+    int result = close(f->fd);
+    if (f == &__rmi_stdin || f == &__rmi_stdout || f == &__rmi_stderr) f->fd = -1;
+    else free(f);
+    return result;
+}
+
+FILE *freopen(const char *path, const char *mode, FILE *f) {
+    if (!f) { errno = EINVAL; return NULL; }
+    int flags = file_mode(mode);
+    if (flags >= 0 && !path) errno = EOPNOTSUPP;
+    int fd = flags < 0 || !path ? -1 : open(path, flags, 0644);
+    if (fd >= 0) {
+        if (fd == f->fd || f->fd < 0) {
+            *f = (FILE){.fd=fd, .mode=flags|FILE_REDIRECTED};
+            return f;
+        }
+        rmi_value_t args[] = {{.type=RMI_INT,.u.i=fd}, {.type=RMI_INT,.u.i=f->fd}};
+        int64_t dst;
+        int rc = fs_call("dup_to", args, 2, &dst);
+        int e = errno;
+        close(fd);
+        if (!rc) {
+            *f = (FILE){.fd=(int)dst, .mode=flags|FILE_REDIRECTED};
+            return f;
+        }
+        errno = e;
+    }
+    int e = errno;
+    fclose(f);
+    errno = e;
+    return NULL;
+}
+
+static int file_access(FILE *f, int writing) {
+    int bad = !f || f->fd < 0 || ((f->mode & 3) == (writing ? O_RDONLY : O_WRONLY));
+    if (bad) {
+        if (f) __atomic_store_n(&f->err, 1, __ATOMIC_RELAXED);
+        errno = EBADF;
+    }
+    return !bad;
 }
 
 /* One byte of pushback fits alongside the native open flags. The public
@@ -1220,6 +1239,7 @@ int fgetc(FILE *f) {
 
 size_t fread(void *ptr, size_t size, size_t n, FILE *f) {
     if (!f || !ptr || !size) return 0;
+    if (!n || !file_access(f,0)) return 0;
     if (n > (size_t)-1 / size) { errno = EINVAL; return 0; }
     size_t want = size * n;
     size_t got = 0;
@@ -1248,6 +1268,7 @@ size_t fread(void *ptr, size_t size, size_t n, FILE *f) {
 
 size_t fwrite(const void *ptr, size_t size, size_t n, FILE *f) {
     if (!f || !ptr || !size) return 0;
+    if (!n || !file_access(f,1)) return 0;
     if (n > (size_t)-1 / size) { errno = EINVAL; return 0; }
     size_t total = size * n;
     long done = write(f->fd, ptr, total);
@@ -1276,7 +1297,7 @@ char *fgets(char *s, int n, FILE *f) {
 
 int fputc(int c, FILE *f) {
     unsigned char value = (unsigned char)c;
-    if (!f) { errno = EINVAL; return EOF; }
+    if (!file_access(f,1)) return EOF;
     if (write(f->fd, &value, 1) != 1) {
         __atomic_store_n(&f->err, 1, __ATOMIC_RELAXED);
         return EOF;
@@ -1285,19 +1306,19 @@ int fputc(int c, FILE *f) {
 }
 
 int fputs(const char *s, FILE *f) {
-    if (!s || !f) return -1;
+    if (!s || !file_access(f,1)) return EOF;
     size_t len = strlen(s);
-    return write(f->fd, s, len) == (long)len ? 0 : -1;
+    return fwrite(s, 1, len, f) == len ? 0 : EOF;
 }
 
 int vfprintf(FILE *f, const char *fmt, va_list ap) {
+    if (!file_access(f,1)) return -1;
     char buf[1024];
     va_list copy;
     va_copy(copy, ap);
     int n = vsnprintf(buf, sizeof(buf), fmt, copy);
     va_end(copy);
     if (n < 0) return n;
-    if (!f) return n;
     char *out = buf;
     if (n >= (int)sizeof(buf)) {
         out = malloc((size_t)n + 1);
@@ -1314,7 +1335,7 @@ int vfprintf(FILE *f, const char *fmt, va_list ap) {
         done += (int)w;
     }
     if (out != buf) free(out);
-    return done;
+    return done == n ? n : -1;
 }
 
 int fprintf(FILE *f, const char *fmt, ...) {
@@ -1366,57 +1387,6 @@ int setvbuf(FILE *f, char *buf, int mode, size_t size) {
     (void)mode;
     (void)size;
     return 0;
-}
-
-double strtod(const char *s, char **end) {
-    if (!s) return 0.0;
-    const char *start = s;
-    while (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r') s++;
-    int neg = 0;
-    if (*s == '-' || *s == '+') neg = *s++ == '-';
-    uint64_t mant = 0;
-    int kept = 0;
-    int before_point = 0;
-    for (; *s >= '0' && *s <= '9'; s++) {
-        before_point++;
-        if (mant > (UINT64_MAX - 9) / 10) continue;
-        mant = mant * 10 + (uint64_t)(*s - '0');
-        kept++;
-    }
-    if (*s == '.') {
-        s++;
-        for (; *s >= '0' && *s <= '9'; s++) {
-            if (mant > (UINT64_MAX - 9) / 10) continue;
-            mant = mant * 10 + (uint64_t)(*s - '0');
-            kept++;
-        }
-    }
-    int exp = 0;
-    if (*s == 'e' || *s == 'E') {
-        const char *exp_at = s;
-        s++;
-        int exp_neg = 0;
-        if (*s == '-' || *s == '+') exp_neg = *s++ == '-';
-        const char *digits_at = s;
-        for (; *s >= '0' && *s <= '9'; s++) {
-            if (exp < 100000) exp = exp * 10 + (*s - '0');
-        }
-        if (s == digits_at) s = exp_at;
-        else if (exp_neg) exp = -exp;
-    }
-    if (end) *end = (char *)(kept ? s : start);
-    double v = (double)mant;
-    int e = exp + before_point - kept;
-    while (e > 0) {
-        v *= 10.0;
-        e--;
-    }
-    while (e < 0) {
-        v /= 10.0;
-        e++;
-    }
-    if (v == HUGE_VAL || (mant && v == 0.0)) errno = ERANGE;
-    return neg ? -v : v;
 }
 
 double atof(const char *s) {

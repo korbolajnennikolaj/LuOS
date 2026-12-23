@@ -31,7 +31,25 @@ extern FILE *stdout;
 extern FILE *stderr;
 
 FILE *fopen(const char *path, const char *mode);
+FILE *fopen64(const char *path, const char *mode);
+#define L_tmpnam 20
+char *tmpnam(char *dst);
+FILE *tmpfile(void);
+FILE *fdopen(int fd, const char *mode);
+FILE *freopen(const char *path, const char *mode, FILE *stream);
 int fclose(FILE *f);
+int fileno(FILE *f);
+void clearerr(FILE *f);
+int getc(FILE *f);
+int putc(int c, FILE *f);
+int fseeko(FILE *f, long off, int whence);
+int fseeko64(FILE *f, long off, int whence);
+long ftello(FILE *f);
+long ftello64(FILE *f);
+int sscanf(const char *s, const char *fmt, ...);
+int vsscanf(const char *s, const char *fmt, va_list ap);
+int fscanf(FILE *f, const char *fmt, ...);
+int vfscanf(FILE *f, const char *fmt, va_list ap);
 size_t fread(void *ptr, size_t size, size_t n, FILE *f);
 size_t fwrite(const void *ptr, size_t size, size_t n, FILE *f);
 char *fgets(char *s, int n, FILE *f);

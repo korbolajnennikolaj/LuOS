@@ -559,16 +559,17 @@ static int dir_lookup(ext2_fs_t *fs, ext2_inode_t *dir, const char *name, size_t
     for (uint64_t pos = 0; pos < dsize; ) {
         uint32_t lblk = (uint32_t)(pos / fs->block_size);
         uint32_t pblk = 0;
-        if (block_ptr_get(fs, dir, lblk, false, &pblk) != FS_OK || pblk == 0) {
-            pos += fs->block_size;
-            continue;
-        }
+        int rr=block_ptr_get(fs,dir,lblk,false,&pblk);
+        if (rr || !pblk) { kfree(buf); return rr ? rr : FS_ERR_CORRUPT; }
         if (read_block(fs, pblk, buf) != FS_OK) { ret = FS_ERR_IO; break; }
 
         uint32_t off = 0;
         while (off + EXT2_DIR_MIN_REC_LEN <= fs->block_size) {
             ext2_dirent_t *de = (ext2_dirent_t *)(buf + off);
-            if (de->rec_len < EXT2_DIR_MIN_REC_LEN || off + de->rec_len > fs->block_size) break;
+            if (de->rec_len < EXT2_DIR_MIN_REC_LEN || (de->rec_len & 3) ||
+                off + de->rec_len > fs->block_size || de->name_len > de->rec_len-8) {
+                kfree(buf); return FS_ERR_CORRUPT;
+            }
 
             if (de->inode != 0 && de->name_len == name_len && memcmp(de->name, name, name_len) == 0) {
                 if (out_ino) *out_ino = de->inode;
@@ -606,16 +607,17 @@ static int dir_first_free(ext2_fs_t *fs, uint32_t dir_ino, ext2_inode_t *dir,
     for (uint64_t pos = 0; pos < dsize; ) {
         uint32_t lblk = (uint32_t)(pos / fs->block_size);
         uint32_t pblk = 0;
-        if (block_ptr_get(fs, dir, lblk, false, &pblk) != FS_OK || pblk == 0) {
-            pos += fs->block_size;
-            continue;
-        }
+        int rr=block_ptr_get(fs,dir,lblk,false,&pblk);
+        if (rr || !pblk) { kfree(buf); return rr ? rr : FS_ERR_CORRUPT; }
         if (read_block(fs, pblk, buf) != FS_OK) { kfree(buf); return FS_ERR_IO; }
 
         uint32_t off = 0;
         while (off + EXT2_DIR_MIN_REC_LEN <= fs->block_size) {
             ext2_dirent_t *de = (ext2_dirent_t *)(buf + off);
-            if (de->rec_len < EXT2_DIR_MIN_REC_LEN || off + de->rec_len > fs->block_size) break;
+            if (de->rec_len < EXT2_DIR_MIN_REC_LEN || (de->rec_len & 3) ||
+                off + de->rec_len > fs->block_size || de->name_len > de->rec_len-8) {
+                kfree(buf); return FS_ERR_CORRUPT;
+            }
 
             uint16_t used = de->inode ? EXT2_DIR_REC_LEN(de->name_len) : 8;
 
@@ -694,17 +696,18 @@ static int dir_remove_entry(ext2_fs_t *fs, ext2_inode_t *dir, const char *name, 
     for (uint64_t pos = 0; pos < dsize; ) {
         uint32_t lblk = (uint32_t)(pos / fs->block_size);
         uint32_t pblk = 0;
-        if (block_ptr_get(fs, dir, lblk, false, &pblk) != FS_OK || pblk == 0) {
-            pos += fs->block_size;
-            continue;
-        }
+        int rr=block_ptr_get(fs,dir,lblk,false,&pblk);
+        if (rr || !pblk) { kfree(buf); return rr ? rr : FS_ERR_CORRUPT; }
         if (read_block(fs, pblk, buf) != FS_OK) { ret = FS_ERR_IO; break; }
 
         uint32_t off = 0;
         uint32_t prev_off = 0;
         while (off + EXT2_DIR_MIN_REC_LEN <= fs->block_size) {
             ext2_dirent_t *de = (ext2_dirent_t *)(buf + off);
-            if (de->rec_len < EXT2_DIR_MIN_REC_LEN || off + de->rec_len > fs->block_size) break;
+            if (de->rec_len < EXT2_DIR_MIN_REC_LEN || (de->rec_len & 3) ||
+                off + de->rec_len > fs->block_size || de->name_len > de->rec_len-8) {
+                kfree(buf); return FS_ERR_CORRUPT;
+            }
 
             if (de->inode != 0 && de->name_len == name_len && memcmp(de->name, name, name_len) == 0) {
                 if (off > 0) {
@@ -738,16 +741,17 @@ static int dir_is_empty(ext2_fs_t *fs, ext2_inode_t *dir) {
     for (uint64_t pos = 0; pos < dsize && ret == FS_OK; ) {
         uint32_t lblk = (uint32_t)(pos / fs->block_size);
         uint32_t pblk = 0;
-        if (block_ptr_get(fs, dir, lblk, false, &pblk) != FS_OK || pblk == 0) {
-            pos += fs->block_size;
-            continue;
-        }
+        int rr=block_ptr_get(fs,dir,lblk,false,&pblk);
+        if (rr || !pblk) { kfree(buf); return rr ? rr : FS_ERR_CORRUPT; }
         if (read_block(fs, pblk, buf) != FS_OK) { ret = FS_ERR_IO; break; }
 
         uint32_t off = 0;
         while (off + EXT2_DIR_MIN_REC_LEN <= fs->block_size) {
             ext2_dirent_t *de = (ext2_dirent_t *)(buf + off);
-            if (de->rec_len < EXT2_DIR_MIN_REC_LEN || off + de->rec_len > fs->block_size) break;
+            if (de->rec_len < EXT2_DIR_MIN_REC_LEN || (de->rec_len & 3) ||
+                off + de->rec_len > fs->block_size || de->name_len > de->rec_len-8) {
+                kfree(buf); return FS_ERR_CORRUPT;
+            }
 
             if (de->inode != 0) {
                 if (!(de->name_len == 1 && de->name[0] == '.') &&
@@ -817,6 +821,8 @@ static int resolve_parent(ext2_fs_t *fs, const char *path, fs_path_parts_t *pp,
     return FS_OK;
 }
 
+#include "ext2_rename.inc"
+
 static int ext2_op_open(fs_t *fsroot, const char *path, bool create, bool truncate_flag, fs_file_t *out) {
     ext2_fs_t *fs = (ext2_fs_t *)fsroot->priv;
     int r;
@@ -851,6 +857,8 @@ static int ext2_op_open(fs_t *fsroot, const char *path, bool create, bool trunca
             ef->size = inode_size(&raw);
             ef->writable = true;
 
+            ef->next=fs->files; fs->files=ef;
+            out->object_key = ef->ino;
             out->priv = ef;
             out->size = ef->size;
             out->pos = 0;
@@ -890,6 +898,8 @@ static int ext2_op_open(fs_t *fsroot, const char *path, bool create, bool trunca
         ef->size = 0;
         ef->writable = true;
 
+        ef->next=fs->files; fs->files=ef;
+        out->object_key = ef->ino;
         out->priv = ef;
         out->size = 0;
         out->pos = 0;
@@ -899,18 +909,34 @@ static int ext2_op_open(fs_t *fsroot, const char *path, bool create, bool trunca
     return FS_ERR_PARAM;
 }
 
+static int ext2_op_sync(fs_file_t *f) {
+    /* write and truncate commit inode changes under the volume lock. Never
+     * replace a newer hard-link count or block map with a descriptor cache. */
+    return f && f->priv ? FS_OK : FS_ERR_PARAM;
+}
+
 static int ext2_op_close(fs_file_t *f) {
-    ext2_file_t *ef = (ext2_file_t *)f->priv;
-    if (ef) {
-        inode_set_size(&ef->inode, ef->size);
-        write_inode(ef->fs, ef->ino, &ef->inode);
-        kfree(ef);
-    }
-    f->priv = NULL;
-    return FS_OK;
+    ext2_file_t *ef=f->priv;
+    if (!ef) return FS_ERR_PARAM;
+    ext2_file_t **link=&ef->fs->files;
+    while (*link && *link!=ef) link=&(*link)->next;
+    if (*link) *link=ef->next;
+    int r=ext2_last_close(ef->fs,ef->ino);
+    kfree(ef);
+    f->priv=NULL;
+    return r;
+}
+
+static int ext2_refresh(fs_file_t *f) {
+    ext2_file_t *ef=f->priv;
+    int r=read_inode(ef->fs,ef->ino,&ef->inode);
+    if (!r) f->size=ef->size=inode_size(&ef->inode);
+    return r;
 }
 
 static int64_t ext2_op_read(fs_file_t *f, void *buf, uint64_t size) {
+    int refresh=ext2_refresh(f);
+    if (refresh) return refresh;
     ext2_file_t *ef = (ext2_file_t *)f->priv;
     if (f->pos > ef->size) return 0;
     int64_t n = ext2_read_data(ef->fs, &ef->inode, f->pos, buf, size);
@@ -919,6 +945,8 @@ static int64_t ext2_op_read(fs_file_t *f, void *buf, uint64_t size) {
 }
 
 static int64_t ext2_op_write(fs_file_t *f, const void *buf, uint64_t size) {
+    int refresh=ext2_refresh(f);
+    if (refresh) return refresh;
     ext2_file_t *ef = (ext2_file_t *)f->priv;
     int r = ext2_write_data(ef->fs, ef->ino, &ef->inode, f->pos, buf, size);
     if (r != FS_OK) return r;
@@ -934,6 +962,8 @@ static int ext2_op_seek(fs_file_t *f, uint64_t pos) {
 }
 
 static int ext2_op_truncate(fs_file_t *f, uint64_t size) {
+    int refresh=ext2_refresh(f);
+    if (refresh) return refresh;
     ext2_file_t *ef = (ext2_file_t *)f->priv;
     int r = truncate_to(ef->fs, ef->ino, &ef->inode, size);
     if (r != FS_OK) return r;
@@ -963,6 +993,7 @@ static int ext2_op_opendir(fs_t *fsroot, const char *path, fs_dir_t *out) {
     it->loaded_lblk = (uint32_t)-1;
     if (!it->blockbuf) { kfree(it); return FS_ERR_NOMEM; }
 
+    it->next=fs->dirs; fs->dirs=it;
     out->priv = it;
     return FS_OK;
 }
@@ -1013,12 +1044,15 @@ static int ext2_op_readdir(fs_dir_t *dir, fs_dirent_t *out) {
 
 static int ext2_op_closedir(fs_dir_t *dir) {
     ext2_diriter_t *it = (ext2_diriter_t *)dir->priv;
-    if (it) {
-        if (it->blockbuf) kfree(it->blockbuf);
-        kfree(it);
-    }
-    dir->priv = NULL;
-    return FS_OK;
+    if (!it) return FS_ERR_PARAM;
+    ext2_diriter_t **link=&it->fs->dirs;
+    while (*link && *link!=it) link=&(*link)->next;
+    if (*link) *link=it->next;
+    int r=ext2_last_close(it->fs,it->ino);
+    kfree(it->blockbuf);
+    kfree(it);
+    dir->priv=NULL;
+    return r;
 }
 
 static int ext2_op_mkdir(fs_t *fsroot, const char *path) {
@@ -1101,17 +1135,16 @@ static int ext2_op_unlink(fs_t *fsroot, const char *path) {
     if (read_inode(fs, child, &raw) != FS_OK) return FS_ERR_IO;
     if ((raw.i_mode & EXT2_S_IFMT) == EXT2_S_IFDIR) return FS_ERR_ISDIR;
 
-    r = dir_remove_entry(fs, &parent, name, name_len);
-    if (r != FS_OK) return r;
-
-    if (raw.i_links_count > 0) raw.i_links_count--;
-    if (raw.i_links_count == 0) {
-        truncate_to(fs, child, &raw, 0);
-        raw.i_dtime = 1;
-        write_inode(fs, child, &raw);
-        return free_inode(fs, child, false);
-    }
-    return write_inode(fs, child, &raw);
+    if ((raw.i_mode&EXT2_S_IFMT)!=EXT2_S_IFREG || raw.i_file_acl) return FS_ERR_NOSUPP;
+    if (!raw.i_links_count) return FS_ERR_CORRUPT;
+    ext2_fs_t copy;
+    struct rename_io io;
+    begin_rename_io(&io,&copy,fs);
+    r=dir_remove_entry(&copy,&parent,name,name_len);
+    if (!r) { --raw.i_links_count; r=destroy_unlinked(&copy,child,&raw); }
+    r=rename_finish(&io,r);
+    if (!r) fs->sb=copy.sb;
+    return r;
 }
 
 static int ext2_op_rmdir(fs_t *fsroot, const char *path) {
@@ -1137,18 +1170,17 @@ static int ext2_op_rmdir(fs_t *fsroot, const char *path) {
     if (e == FS_ERR_NOTEMPTY) return e;
     if (e != FS_OK) return e;
 
-    r = dir_remove_entry(fs, &parent, name, name_len);
-    if (r != FS_OK) return r;
-
-    truncate_to(fs, child, &raw, 0);
-    raw.i_dtime = 1;
-    write_inode(fs, child, &raw);
-
-    r = free_inode(fs, child, true);
-    if (r != FS_OK) return r;
-
-    if (parent.i_links_count > 1) parent.i_links_count--;
-    return write_inode(fs, parent_ino, &parent);
+    if (child==EXT2_ROOT_INO || !strcmp(name,".") || !strcmp(name,"..")) return FS_ERR_PARAM;
+    if (raw.i_links_count!=2 || parent.i_links_count<2) return FS_ERR_CORRUPT;
+    ext2_fs_t copy;
+    struct rename_io io;
+    begin_rename_io(&io,&copy,fs);
+    r=dir_remove_entry(&copy,&parent,name,name_len);
+    if (!r) { raw.i_links_count=0; r=destroy_unlinked(&copy,child,&raw); }
+    if (!r) { --parent.i_links_count; r=write_inode(&copy,parent_ino,&parent); }
+    r=rename_finish(&io,r);
+    if (!r) fs->sb=copy.sb;
+    return r;
 }
 
 static int ext2_op_stat(fs_t *fsroot, const char *path, fs_dirent_t *out) {
@@ -1187,6 +1219,7 @@ static int ext2_op_unmount(fs_t *fsroot) {
 const fs_ops_t ext2_ops = {
     .open = ext2_op_open,
     .close = ext2_op_close,
+    .sync = ext2_op_sync,
     .read = ext2_op_read,
     .write = ext2_op_write,
     .seek = ext2_op_seek,
@@ -1194,6 +1227,7 @@ const fs_ops_t ext2_ops = {
     .opendir = ext2_op_opendir,
     .readdir = ext2_op_readdir,
     .closedir = ext2_op_closedir,
+    .rename = ext2_op_rename,
     .mkdir = ext2_op_mkdir,
     .unlink = ext2_op_unlink,
     .rmdir = ext2_op_rmdir,
@@ -1287,8 +1321,10 @@ int ext2_mount(struct block_device *dev, fs_t *out) {
             kfree(fs);
             return FS_ERR_CORRUPT;
         }
-        if (sb.s_desc_size < EXT2_DESC_SIZE_V0 || sb.s_desc_size > fs->block_size ||
-            (sb.s_desc_size & (sb.s_desc_size - 1)) != 0) {
+        /* ext2 images without the 64-bit descriptor extension may leave this
+         * reserved field zero; that denotes the original 32-byte layout. */
+        if (sb.s_desc_size && (sb.s_desc_size < EXT2_DESC_SIZE_V0 ||
+            sb.s_desc_size > fs->block_size || (sb.s_desc_size & (sb.s_desc_size - 1)) != 0)) {
             kfree(fs);
             return FS_ERR_CORRUPT;
         }

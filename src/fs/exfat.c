@@ -962,6 +962,15 @@ static int exfat_op_open(fs_t *fsroot, const char *path, bool create, bool trunc
     return FS_OK;
 }
 
+static int exfat_op_sync(fs_file_t *f) {
+    exfat_file_t *ef=f->priv;
+    if (!ef) return FS_ERR_PARAM;
+    if (!ef->dirty) return FS_OK;
+    int r=update_set_stream(ef->fs,&ef->loc,&ef->chain,ef->size,ef->valid_size);
+    if (r==FS_OK) ef->dirty=false;
+    return r;
+}
+
 static int exfat_op_close(fs_file_t *f) {
     exfat_file_t *ef = (exfat_file_t *)f->priv;
     if (!ef) return FS_OK;
@@ -1219,6 +1228,7 @@ static int exfat_op_unmount(fs_t *fsroot) {
 const fs_ops_t exfat_ops = {
     .open = exfat_op_open,
     .close = exfat_op_close,
+    .sync = exfat_op_sync,
     .read = exfat_op_read,
     .write = exfat_op_write,
     .seek = exfat_op_seek,

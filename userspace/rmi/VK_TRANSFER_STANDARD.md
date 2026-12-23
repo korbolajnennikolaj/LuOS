@@ -13,6 +13,7 @@ the synchronization adapter):
 - vkAllocateCommandBuffers, vkFreeCommandBuffers, vkResetCommandBuffer
 - vkBeginCommandBuffer, vkEndCommandBuffer
 - vkCmdFillBuffer, vkCmdCopyBuffer
+- vkCreateFence, vkDestroyFence, vkGetFenceStatus, vkResetFences, vkWaitForFences
 - vkQueueSubmit
 
 These are procedure-compatible adapters to the protected `gpu_vk_transfer`
@@ -22,14 +23,15 @@ submissions on the selected Mesa device. Up to four pools per owner
 session and four command buffers per pool are admitted. A recording may
 retain 64 resource references. One primary command buffer per allocation
 and submit, one region per copy, no custom allocator or pNext chains,
-no application-supplied fence or semaphore, and only the selected graphics
+no semaphore, and only the selected graphics
 queue are admitted. The transfer implementation restricts pool flags to
 TRANSIENT and RESET_COMMAND_BUFFER; command begin accepts zero flags or
 ONE_TIME_SUBMIT. Reset supports RELEASE_RESOURCES. Re-record through an
 explicit reset.
 
 QueueSubmit does not merely enqueue a transport message. It submits a real
-VkCommandBuffer with a private VkFence, waits for that fence, and returns
+VkCommandBuffer with a private VkFence, or an owner fence supplied by the
+caller. It waits for that fence and returns
 only after successful completion. A failed or ambiguous submission
 revokes the owner session and retires its exclusive Mesa process.
 Conservative Vulkan memory barriers order host writes, transfer reads and
@@ -39,6 +41,14 @@ submission until the command buffer or pool is reset, freed or destroyed.
 References are released before resource cleanup on session close or owner
 exit. Range/usage checks and nonoverlapping same-buffer copy are enforced
 by the kernel; resource binding disallows aliases of the same memory range.
+
+Fence creation supports the ordinary signaled and unsignaled initial states.
+One session can hold 16 fences. Wait and reset validate the full input set
+before operating on it; duplicate or cross-session tokens are rejected.
+Finite and infinite waits use bounded Mesa wait slices, releasing the
+session lock between slices so another owner thread can submit work.
+As required by Vulkan, callers synchronize fence destruction/reset against
+concurrent use. Closing a session destroys its remaining native fences.
 
 Use rmi_vk_transfer_command_status() to check the status of void recording
 procedures; the adapter rejects submission after a failed recording command.
@@ -57,3 +67,11 @@ submits with native fence completion, releases command references, and
 compares every returned word. It also checks attempted range/overlap
 violations, destruction/readback while referenced, and stale command
 tokens. No external GPU is required for this software path.
+
+Binary semaphore submission accepts one submit batch, zero or one primary
+command, and up to four waits and four signals. Each semaphore is an owner,
+session and device-scoped token. Waits must have a completed producer on this
+synchronously retired queue, and duplicate waits or already-signaled outputs
+are rejected. There are no native pointers in public packets. A synchronization
+only submit still reaches the native Vulkan queue. WSI acquisition/presentation
+can signal or consume these same objects under the entered session guard.

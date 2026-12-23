@@ -978,6 +978,15 @@ static int fat32_op_open(fs_t *fsroot, const char *path, bool create, bool trunc
     return FS_OK;
 }
 
+static int fat32_op_sync(fs_file_t *f) {
+    fat32_file_t *ff=f->priv;
+    if (!ff) return FS_ERR_PARAM;
+    if (!ff->dirty) return FS_OK;
+    int r=patch_dirent(ff->fs,ff->dirent_cluster,ff->dirent_offset,ff->first_cluster,(uint32_t)f->size);
+    if (r==FS_OK) ff->dirty=false;
+    return r;
+}
+
 static int fat32_op_close(fs_file_t *f) {
     fat32_file_t *ff = (fat32_file_t *)f->priv;
     if (!ff) return FS_OK;
@@ -1330,6 +1339,7 @@ static int fat32_op_unmount(fs_t *fsroot) {
 const fs_ops_t fat32_ops = {
     .open = fat32_op_open,
     .close = fat32_op_close,
+    .sync = fat32_op_sync,
     .read = fat32_op_read,
     .write = fat32_op_write,
     .seek = fat32_op_seek,

@@ -28,6 +28,8 @@ enum mesa_out_kind {
     M_OUT_EXACT,
     M_OUT_CSTR,
     M_OUT_SRCS,
+    M_OUT_ACTIVE_DECL,
+    M_OUT_ATTACHED_SHADERS,
 };
 
 struct mesa_gl_sig {

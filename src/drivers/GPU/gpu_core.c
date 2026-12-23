@@ -48,6 +48,7 @@
 #include "components/Memory/heap.h"
 #include "kernel/lkpi/lkpi.h"
 #include "kernel/scheduler/scheduler.h"
+#include "drivers/GPU/gpu_completion.h"
 #include "drivers/Timer/timer.h"
 #include "drivers/Timer/tsc_driver.h"
 #include "drivers/Input/keyboard_driver.h"
@@ -1568,8 +1569,7 @@ static bool lease_same_mode(const gpu_drm_modeinfo_uapi *a, const gpu_drm_modein
 
 int gpu_present_lease_alive(gpu_present *p) {
     if (p->software) {
-        uint32_t w=0,h=0;
-        return !limine_video_is_headless() && limine_video_fb_info(NULL,&w,&h,NULL) && w>=p->fb_w && h>=p->fb_h;
+        return limine_video_scanout_alive(p->software_claim);
     }
     if (!p->lease_card || !lease_route(p)) return 0;
     gpu_drm_crtc_uapi c = {.crtc_id = p->crtc_id};
@@ -1583,7 +1583,8 @@ int gpu_present_lease_open(gpu_present *p, int dev, int mon) {
     if (__atomic_load_n(&gpu_probe_live, __ATOMIC_ACQUIRE)) return GPU_ERR_BUSY;
     if (dev == -1 && mon == -1) {
         uint32_t w=0,h=0;
-        if (limine_video_is_headless() || !limine_video_fb_info(NULL,&w,&h,NULL) || !w || !h) return GPU_ERR_UNSUPPORTED;
+        p->software_claim=limine_video_claim_scanout(&w,&h);
+        if (!p->software_claim) return GPU_ERR_BUSY;
         p->software=true; p->dev_idx=GPU_SOFTWARE_DEVICE; p->mon_idx=-1;
         p->fb_w=p->width=w>1920?1920:w;
         p->fb_h=p->height=h>1080?1080:h;
@@ -1642,11 +1643,14 @@ static int lease_flip(gpu_present *p, uint32_t fb) {
 
 int gpu_present_software_frame(gpu_present *p,const uint32_t *bgra,bool bottom_up) {
     if (!p->software || !bgra) return GPU_ERR_PARAM;
-    return limine_video_present_bgra(bgra,p->fb_w,p->fb_h,bottom_up)?GPU_OK:GPU_ERR_STATE;
+    return limine_video_present_bgra(p->software_claim,bgra,p->fb_w,p->fb_h,bottom_up)?GPU_OK:GPU_ERR_STATE;
 }
 
 int gpu_present_lease_close(gpu_present *p) {
-    if (p->software) { memset(p,0,sizeof(*p)); return GPU_OK; }
+    if (p->software) {
+        limine_video_release_scanout(p->software_claim);
+        memset(p,0,sizeof(*p));return GPU_OK;
+    }
     if (!p->lease_card) return GPU_OK;
     int r = p->lease_pending ? lease_wait(p) : GPU_OK;
     if (!r && p->lease_orig != p->lease_front) r = lease_flip(p, p->lease_orig);
@@ -2089,7 +2093,7 @@ int gpu_slot_publish(int dev_idx, uint32_t seq, uint32_t status) {
     }
     slot->status = status;
     slot->complete_ns = gpu_now_ms();
-    slot->done_flag = 1;
+    __atomic_store_n(&slot->done_flag, 1, __ATOMIC_RELEASE);
     ctx->total_completed++;
     spin_unlock_irqrestore(&gpu_registry_lock, flags);
     scheduler_wake_all((void *)&slot->done_flag);
@@ -2342,7 +2346,7 @@ int gpu_flush(int client_id, uint32_t timeout_ms) {
     }
     if (!timeout_ms) return GPU_OK;
 
-    int w = scheduler_wait((void *)&slot->done_flag, (volatile int *)&slot->done_flag, timeout_ms);
+    int w = gpu_wait_completion(&slot->done_flag, timeout_ms);
     int rc = GPU_ERR_TIMEOUT;
     flags = spin_lock_irqsave(&gpu_registry_lock);
     if (w == 0 && slot->seq == c->seq && slot->done_flag) {
@@ -2470,7 +2474,7 @@ int gpu_translator_complete(int dev_idx, const struct gpu_done *done, const void
     slot->status = done->status;
     slot->fail_opcode = (uint16_t)done->fail_opcode;
     slot->complete_ns = gpu_now_ms();
-    slot->done_flag = 1;
+    __atomic_store_n(&slot->done_flag, 1, __ATOMIC_RELEASE);
     ctx->total_completed++;
     spin_unlock_irqrestore(&gpu_registry_lock, flags);
 

@@ -139,6 +139,8 @@ bool mesa_ready(void);
 bool mesa_failed(void);
 int mesa_prime_set(int sel);
 int mesa_prime_get(void);
+/* Read-only snapshot of resolved render device (-1 denotes software). */
+int mesa_prime_route(uint32_t *generation);
 const char *mesa_prime_name(int sel);
 int mesa_prime_count(void);
 const char *mesa_prime_card(int idx);
@@ -183,6 +185,8 @@ bool mesa_card_context(struct mesa_card_ctx *out);
 bool mesa_surface_context(struct mesa_card_ctx *out);
 void *mesa_host_drm_file(int fd);
 void *mesa_pinned_file_ref(int fd,uint32_t epoch);
+struct process;
+struct process *mesa_pinned_process_ref(uint32_t epoch);
 const char *mesa_renderer(void);
 
 #endif

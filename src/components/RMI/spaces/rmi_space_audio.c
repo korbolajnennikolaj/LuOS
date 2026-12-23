@@ -4,6 +4,8 @@
 #include "components/RMI/rmi_spaces.h"
 #include "components/Memory/heap.h"
 #include "drivers/Audio/audio_core.h"
+#include "kernel/proc/process.h"
+#include "kernel/scheduler/scheduler.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -190,6 +192,106 @@ static int afn_set_output_mode(void *ctx, const rmi_value_t *a, int n, rmi_value
     return audio_set_output_mode(dev, mode) ? RMI_ERR_IO : ret_int(ret, cap, 0);
 }
 
+/* Managed default playback: exclusive, process-owned stream with an opaque
+ * token. The resolved device is pinned for writes/close, rather than looking
+ * up -1 separately for each operation. A route change returns AGAIN so the
+ * caller can reopen without writing into somebody else's new device. */
+static unsigned pcm_gate;
+static uint64_t pcm_sequence;
+static struct {
+    int owner, dev;
+    uint32_t generation, frame_bytes;
+    uint64_t token;
+} pcm;
+static int pcm_try(void) { return !__atomic_exchange_n(&pcm_gate,1,__ATOMIC_ACQUIRE); }
+static void pcm_leave(void) { __atomic_store_n(&pcm_gate,0,__ATOMIC_RELEASE); }
+static int pcm_pid(void) { struct process *p=rmi_caller(); return p?p->pid:0; }
+static uint32_t pcm_generation(int dev) {
+    return audio_device_generation(dev);
+}
+static int pcm_default(void) {
+    int dev=dev_index(-1);
+    struct audio_device *d=audio_get_device(dev);
+    return d&&d->has_direction[AUDIO_DIR_PLAYBACK]?dev:-1;
+}
+static void pcm_drop_locked(void) {
+    struct audio_core_driver *c=core();
+    if(pcm.token&&c&&c->close&&pcm_generation(pcm.dev)==pcm.generation&&audio_get_device(pcm.dev))
+        c->close(pcm.dev,AUDIO_DIR_PLAYBACK);
+    memset(&pcm,0,sizeof(pcm));
+}
+void rmi_space_audio_on_exit(struct process *p) {
+    if(!p)return;
+    while(!pcm_try())scheduler_yield();
+    if(pcm.token&&pcm.owner==p->pid)pcm_drop_locked();
+    pcm_leave();
+}
+static int afn_pcm_open(void *ctx,const rmi_value_t *a,int n,rmi_value_t *ret,int cap) {
+    (void)ctx;int pid=pcm_pid();
+    if(pid<=0)return RMI_ERR_ACCESS;
+    if(n!=3||!a||a[0].type!=RMI_INT||a[0].u.i!=-1||a[1].type!=RMI_INT||a[2].type!=RMI_INT||
+       a[1].u.i<AUDIO_RATE_MIN||a[1].u.i>AUDIO_RATE_MAX||a[2].u.i<1||a[2].u.i>AUDIO_MAX_CHANNELS)return RMI_ERR_INVAL;
+    if(cap<2)return RMI_ERR_TOOBIG;
+    if(!pcm_try())return RMI_ERR_BUSY;
+    int r=RMI_ERR_IO,dev=pcm_default();
+    struct audio_core_driver *c=core();
+    if(pcm.token)r=RMI_ERR_BUSY;
+    else if(dev<0)r=RMI_ERR_NOENT;
+    else if(!c||!c->open||!c->start||!c->close||!c->write)r=RMI_ERR_NOIMPL;
+    else if(pcm_sequence>=0x7fffffffffffffffULL)r=RMI_ERR_NOSPACE;
+    else {
+        uint32_t generation=pcm_generation(dev);
+        struct audio_format fmt={.sample_rate=(uint32_t)a[1].u.i,.channels=(uint8_t)a[2].u.i,
+                                 .bits_per_sample=16,.format=AUDIO_FMT_S16_LE};
+        int e=c->open(dev,AUDIO_DIR_PLAYBACK,&fmt);
+        if(e==AUDIO_ERR_BUSY)r=RMI_ERR_BUSY;
+        else if(e==AUDIO_OK) {
+            pcm.owner=pid;pcm.dev=dev;pcm.generation=generation;
+            pcm.frame_bytes=(uint32_t)fmt.channels*2u;pcm.token=++pcm_sequence;
+            if(pcm_default()!=dev||pcm_generation(dev)!=generation)r=RMI_ERR_AGAIN;
+            else if(!c->start(dev,AUDIO_DIR_PLAYBACK)) {
+                ret_int(ret,1,pcm.token);ret_int(ret+1,1,dev);r=2;
+            }
+            if(r!=2)pcm_drop_locked();
+        }
+    }
+    pcm_leave();return r;
+}
+static int afn_pcm_write(void *ctx,const rmi_value_t *a,int n,rmi_value_t *ret,int cap) {
+    (void)ctx;int pid=pcm_pid();
+    if(pid<=0)return RMI_ERR_ACCESS;
+    if(n!=2||!a||a[0].type!=RMI_INT||a[0].u.i<=0||a[1].type!=RMI_BYTES||
+       !a[1].u.b.data||!a[1].u.b.len||a[1].u.b.len>AUDIO_RING_SIZE)return RMI_ERR_INVAL;
+    if(cap<1)return RMI_ERR_TOOBIG;
+    if(!pcm_try())return RMI_ERR_BUSY;
+    int r=RMI_ERR_ACCESS;
+    if(pcm.token==(uint64_t)a[0].u.i&&pcm.owner==pid) {
+        if(pcm_default()!=pcm.dev||pcm_generation(pcm.dev)!=pcm.generation)r=RMI_ERR_AGAIN;
+        else if(a[1].u.b.len%pcm.frame_bytes)r=RMI_ERR_INVAL;
+        else {
+            int k=core()->write(pcm.dev,a[1].u.b.data,a[1].u.b.len);
+            r=k<0?RMI_ERR_IO:ret_int(ret,cap,k);
+        }
+    }
+    pcm_leave();return r;
+}
+static int afn_pcm_close(void *ctx,const rmi_value_t *a,int n,rmi_value_t *ret,int cap) {
+    (void)ctx;int pid=pcm_pid();
+    if(pid<=0)return RMI_ERR_ACCESS;
+    if(n!=1||!a||a[0].type!=RMI_INT||a[0].u.i<=0)return RMI_ERR_INVAL;
+    if(cap<1)return RMI_ERR_TOOBIG;
+    if(!pcm_try())return RMI_ERR_BUSY;
+    int r=RMI_ERR_ACCESS;
+    if(pcm.token==(uint64_t)a[0].u.i&&pcm.owner==pid) {pcm_drop_locked();r=ret_int(ret,cap,0);}
+    pcm_leave();return r;
+}
+/* Legacy playback calls are serialized with the managed lease and cannot
+ * manipulate its stream. Keep legacy capture and unleased devices intact. */
+static int pcm_legacy_enter(int dev,int dir) {
+    if(!pcm_try())return RMI_ERR_BUSY;
+    if(dir==AUDIO_DIR_PLAYBACK&&pcm.token&&pcm.dev==dev){pcm_leave();return RMI_ERR_BUSY;}
+    return RMI_OK;
+}
 static int afn_open(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, int cap) {
     (void)ctx;
     struct audio_core_driver *c = core();
@@ -205,7 +307,9 @@ static int afn_open(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, in
     if (dir != AUDIO_DIR_PLAYBACK && dir != AUDIO_DIR_CAPTURE) return RMI_ERR_INVAL;
     if (fmt.sample_rate < AUDIO_RATE_MIN || fmt.sample_rate > AUDIO_RATE_MAX) return RMI_ERR_INVAL;
     if (!fmt.channels || fmt.channels > AUDIO_MAX_CHANNELS) return RMI_ERR_INVAL;
-    return c->open(dev, (uint8_t)dir, &fmt) ? RMI_ERR_IO : ret_int(ret, cap, 0);
+    int gate=pcm_legacy_enter(dev,dir);if(gate)return gate;
+    int e=c->open(dev,(uint8_t)dir,&fmt);pcm_leave();
+    return e?RMI_ERR_IO:ret_int(ret,cap,0);
 }
 
 static int afn_write(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, int cap) {
@@ -214,7 +318,8 @@ static int afn_write(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, i
     if (!c || !c->write) return RMI_ERR_NOIMPL;
     int dev = dev_index(arg_int(a, n, 0, -1));
     if (n < 2 || a[1].type != RMI_BYTES || !a[1].u.b.len) return RMI_ERR_INVAL;
-    int r = c->write(dev, a[1].u.b.data, a[1].u.b.len);
+    int gate=pcm_legacy_enter(dev,AUDIO_DIR_PLAYBACK);if(gate)return gate;
+    int r = c->write(dev, a[1].u.b.data, a[1].u.b.len);pcm_leave();
     return r < 0 ? RMI_ERR_IO : ret_int(ret, cap, r);
 }
 
@@ -224,7 +329,10 @@ static int afn_start(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, i
     if (!c || !c->start) return RMI_ERR_NOIMPL;
     int dev = dev_index(arg_int(a, n, 0, -1));
     int dir = (int)arg_int(a, n, 1, AUDIO_DIR_PLAYBACK);
-    return c->start(dev, (uint8_t)dir) ? RMI_ERR_IO : ret_int(ret, cap, 0);
+    if(dir!=AUDIO_DIR_PLAYBACK&&dir!=AUDIO_DIR_CAPTURE)return RMI_ERR_INVAL;
+    int gate=pcm_legacy_enter(dev,dir);if(gate)return gate;
+    int e=c->start(dev,(uint8_t)dir);pcm_leave();
+    return e?RMI_ERR_IO:ret_int(ret,cap,0);
 }
 
 static int afn_stop(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, int cap) {
@@ -233,7 +341,10 @@ static int afn_stop(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, in
     if (!c || !c->stop) return RMI_ERR_NOIMPL;
     int dev = dev_index(arg_int(a, n, 0, -1));
     int dir = (int)arg_int(a, n, 1, AUDIO_DIR_PLAYBACK);
-    return c->stop(dev, (uint8_t)dir) ? RMI_ERR_IO : ret_int(ret, cap, 0);
+    if(dir!=AUDIO_DIR_PLAYBACK&&dir!=AUDIO_DIR_CAPTURE)return RMI_ERR_INVAL;
+    int gate=pcm_legacy_enter(dev,dir);if(gate)return gate;
+    int e=c->stop(dev,(uint8_t)dir);pcm_leave();
+    return e?RMI_ERR_IO:ret_int(ret,cap,0);
 }
 
 static int afn_drain(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, int cap) {
@@ -242,7 +353,9 @@ static int afn_drain(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, i
     if (!c || !c->drain) return RMI_ERR_NOIMPL;
     int dev = dev_index(arg_int(a, n, 0, -1));
     uint32_t timeout = (uint32_t)arg_int(a, n, 1, 1000);
-    return c->drain(dev, timeout) ? RMI_ERR_IO : ret_int(ret, cap, 0);
+    int gate=pcm_legacy_enter(dev,AUDIO_DIR_PLAYBACK);if(gate)return gate;
+    int e=c->drain(dev,timeout);pcm_leave();
+    return e?RMI_ERR_IO:ret_int(ret,cap,0);
 }
 
 static rmi_space_t self_space(void) {
@@ -282,6 +395,9 @@ static const struct rmi_sym_def audio_syms[] = {
     RMI_FUNC_DEF("route_remove", RMI_ACCESS_PUBLIC_RW, afn_route_remove, NULL, "(dev:int) -> int"),
     RMI_FUNC_DEF("route_reset", RMI_ACCESS_PUBLIC_RW, afn_route_reset, NULL, "() -> int"),
     RMI_FUNC_DEF("set_output_mode", RMI_ACCESS_PUBLIC_RW, afn_set_output_mode, NULL, "(dev:int, mode:int) -> int"),
+    RMI_FUNC_DEF("pcm_open",RMI_ACCESS_PUBLIC_RW,afn_pcm_open,NULL,"(dev:int, rate:int, channels:int) -> (token:int, device:int)"),
+    RMI_FUNC_DEF("pcm_write",RMI_ACCESS_PUBLIC_RW,afn_pcm_write,NULL,"(token:int, data:bytes) -> int"),
+    RMI_FUNC_DEF("pcm_close",RMI_ACCESS_PUBLIC_RW,afn_pcm_close,NULL,"(token:int) -> int"),
     RMI_FUNC_DEF("open", RMI_ACCESS_PUBLIC_RW, afn_open, NULL, "(dev:int, dir:int, rate:int, channels:int) -> int"),
     RMI_FUNC_DEF("write", RMI_ACCESS_PUBLIC_RW, afn_write, NULL, "(dev:int, data:bytes) -> int"),
     RMI_FUNC_DEF("start", RMI_ACCESS_PUBLIC_RW, afn_start, NULL, "(dev:int, dir:int) -> int"),

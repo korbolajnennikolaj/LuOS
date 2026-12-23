@@ -52,6 +52,8 @@ _Static_assert(sizeof(struct rmi_space_def) % _Alignof(struct rmi_space_def) == 
 void rmi_init(void);
 void rmi_space_usb_init(void);
 void rmi_space_audio_init(void);
+struct process;
+void rmi_space_audio_on_exit(struct process *p);
 void rmi_space_keyboard_init(void);
 struct process *rmi_caller(void);
 int rmi_publish_kernel(rmi_space_t sp, const char *event, const rmi_value_t *args, int nargs);

@@ -174,7 +174,13 @@ void rmi_proc_exit_hook(struct process *p);
 int proc_count(void);
 struct process *proc_at(int index);
 
+/* Combined budget for checked, page-isolated GPU imports (per address
+ * space and globally in the managed Vulkan backend). Single imports remain
+ * limited to 16 MiB. This is separate from the ordinary 16 MiB RMI quota. */
+#define LUOS_GPU_SHARED_BUDGET (48ULL << 20)
+int mm_map_gpu_shared(struct mm *mm, struct ufile *file, uint64_t len, uint64_t *out);
 int mm_map_rmi_shared(struct mm *mm, struct ufile *file, uint64_t len, bool writable, uint64_t *out);
+int mm_unmap_rmi_shared_exact(struct mm *mm, struct ufile *file,uint64_t addr,uint64_t len);
 int mm_init(struct mm *mm);
 void mm_destroy(struct mm *mm);
 int mm_map(struct mm *mm, uint64_t addr, uint64_t len, uint32_t prot, uint32_t flags, struct ufile *file,

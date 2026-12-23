@@ -192,18 +192,21 @@ static void ps2_process_byte(uint8_t raw) {
             kbd_state.is_alt_pressed = pressed;
             break;
         case PS2_KEY_CAPS_LOCK:
+            key_held[key] = pressed;
             if (pressed) {
                 kbd_state.is_caps_lock = !kbd_state.is_caps_lock;
                 leds_dirty = true;
             }
             return;
         case PS2_KEY_NUM_LOCK:
+            key_held[key] = pressed;
             if (pressed) {
                 kbd_state.is_num_lock = !kbd_state.is_num_lock;
                 leds_dirty = true;
             }
             return;
         case PS2_KEY_SCROLL_LOCK:
+            key_held[key] = pressed;
             if (pressed) {
                 kbd_state.is_scroll_lock = !kbd_state.is_scroll_lock;
                 leds_dirty = true;
@@ -289,6 +292,26 @@ static bool keyboard_is_key_pressed(uint8_t scancode) {
 static bool keyboard_is_ext_key_pressed(uint16_t ext_code) {
     uint8_t low = (uint8_t)(ext_code & 0x7F);
     return ext_held[low];
+}
+
+/* Copy both sets under the same lock used by IRQ and polled input. */
+static void keyboard_snapshot_keys(uint8_t base[16], uint8_t extended[16]) {
+    uint64_t flags = ps2_bus_acquire();
+    for (unsigned byte = 0; byte < 16; ++byte) {
+        uint8_t b = 0, e = 0;
+        for (unsigned bit = 0; bit < 8; ++bit) {
+            unsigned sc = byte * 8 + bit;
+            if (key_held[sc]) b |= (uint8_t)(1u << bit);
+            if (ext_held[sc]) e |= (uint8_t)(1u << bit);
+        }
+        base[byte] = b;
+        extended[byte] = e;
+    }
+    if (kbd_state.is_rctrl_pressed)
+        extended[PS2_EXT_RCTRL / 8] |= 1u << (PS2_EXT_RCTRL % 8);
+    if (kbd_state.is_ralt_pressed)
+        extended[PS2_EXT_RALT / 8] |= 1u << (PS2_EXT_RALT % 8);
+    ps2_bus_release(flags);
 }
 
 static char keyboard_scancode_to_char(uint8_t sc) {
@@ -386,6 +409,7 @@ static struct ps2_keyboard_driver drv = {
     .get_extended_key = keyboard_get_extended_key,
     .has_extended_key = keyboard_has_extended_key,
     .is_ext_key_pressed = keyboard_is_ext_key_pressed,
+    .snapshot_keys = keyboard_snapshot_keys,
 };
 
 struct ps2_keyboard_driver *return_ps2_keyboard_driver(void) {

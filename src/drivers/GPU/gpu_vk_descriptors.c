@@ -194,8 +194,10 @@ int gpu_vk_descriptor_set_ref_locked(const struct gpu_vk_session_view *v,int64_t
     s->refs++;*native=s->b.native;*bound_mask=s->bound;return RMI_OK;
 }
 void gpu_vk_descriptor_set_unref_locked(const struct gpu_vk_session_view *v,int64_t token){struct dset *s=set(v,token);if(s&&s->refs)s->refs--;}
+#include "gpu_vk_mixed.inc"
 bool gpu_vk_descriptors_drop(int owner,int64_t session,bool host){
     bool uncertain=false;
+    host=mixed_drop(owner,session,host,&uncertain);
     for(unsigned i=0;i<DESC_POOLS;++i){struct dpool *p=&pools[i];if(!p->b.token||p->b.owner!=owner||p->b.session!=session)continue;
         struct gpu_vk_session_view v={.owner=owner,.session=session,.device=p->b.device};
         for(unsigned j=0;j<DESC_SETS;++j)if(sets[j].pool==p->b.token&&sets[j].refs)host=false;

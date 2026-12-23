@@ -44,6 +44,10 @@ void *memrchr(const void *s, int c, size_t n);
 int strcasecmp(const char *a, const char *b);
 int strncasecmp(const char *a, const char *b, size_t n);
 
+char *strchrnul(const char *,int);
+size_t strlcpy(char *,const char *,size_t);
+size_t strlcat(char *,const char *,size_t);
+
 #ifdef __cplusplus
 }
 #endif

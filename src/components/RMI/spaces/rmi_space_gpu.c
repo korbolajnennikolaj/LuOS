@@ -511,6 +511,14 @@ static int gl_build(const struct mesa_gl_sig *sig, const uint8_t *args, uint32_t
         uint32_t need = (uint32_t)(cnt * sig->out_mul);
         if (need > out_len) out_len = need;
     }
+    if (sig->out_kind == M_OUT_ATTACHED_SHADERS) {
+        if(cargs[1]>1019)return RMI_ERR_TOOBIG;
+        out_len=4+4*(uint32_t)cargs[1];
+    }
+    if (sig->out_kind == M_OUT_ACTIVE_DECL) {
+        if (cargs[2] > 4064) return RMI_ERR_TOOBIG;
+        out_len = 12 + (uint32_t)cargs[2];
+    }
     if (sig->out_kind == M_OUT_CSTR && out_len < 256) out_len = 256;
     if (sig->out_kind != M_OUT_NONE && out_len == 0) out_len = 4;
     uint32_t rc = out_len + 4 + (sig->has_ret ? 8 : 0);
@@ -1150,6 +1158,28 @@ static int rgba_target(void *ctx,const rmi_value_t *a,int n,rmi_value_t *ret,int
     if(selected<0||dev<0)return RMI_ERR_NOENT;
     ret_int(ret,1,dev);ret_int(ret+1,1,selected);return 2;
 }
+/* A hint only: opening a surface still revalidates the actual DRM lease.
+ * Do not probe a card, change PRIME, or initialize the GPU from a query. */
+static int render_target(void *ctx,const rmi_value_t *a,int n,rmi_value_t *ret,int cap) {
+    (void)ctx;
+    if(n!=1||!a||a[0].type!=RMI_INT||a[0].u.i< -1||a[0].u.i>=GPU_MON_MAX)return RMI_ERR_INVAL;
+    if(cap<3)return RMI_ERR_TOOBIG;
+    uint32_t generation=0;
+    int dev=mesa_prime_route(&generation), selected=-1;
+    if(gpu_stack_started()&&dev>=0) {
+        for(int i=0;i<gpu_monitor_count();i++) {
+            const gpu_monitor *m=gpu_monitor_get(i);
+            if(!m||m->dev_idx!=dev||(a[0].u.i>=0&&a[0].u.i!=i)||
+               !m->connected||!m->enabled||m->cloned||!m->fb_id||!m->crtc_id||
+               m->mode_current<0||m->mode_current>=m->mode_count)continue;
+            if(selected>=0)return RMI_ERR_BUSY;
+            selected=i;
+        }
+        /* An initialized render GPU is not necessarily a usable scanout. */
+        if(selected<0)return RMI_ERR_NOENT;
+    } else dev=-1;
+    ret_int(ret,1,dev);ret_int(ret+1,1,selected);ret_int(ret+2,1,generation);return 3;
+}
 static int rgba_rows(void *ctx,const rmi_value_t *a,int n,rmi_value_t *ret,int cap) {
     (void)ctx;int pid=current_pid();
     if(pid<=0)return RMI_ERR_ACCESS;
@@ -1249,6 +1279,7 @@ static const struct rmi_sym_def gpu_syms[] = {
     RMI_FUNC_DEF("gl_surface_present",RMI_ACCESS_PUBLIC_RW,gl_surface_present,NULL,"(handle:int)->int"),
     RMI_FUNC_DEF("gl_surface_close",RMI_ACCESS_PUBLIC_RW,scanout_close,NULL,"(handle:int)->int"),
 
+    RMI_FUNC_DEF("render_target", RMI_ACCESS_PUBLIC_READ, render_target, NULL, "(monitor:int) -> (dev:int, monitor:int, generation:int)"),
     RMI_FUNC_DEF("scanout_rgba_target", RMI_ACCESS_PUBLIC_READ, rgba_target,NULL, "(monitor:int)->(dev:int,monitor:int)"),
     RMI_FUNC_DEF("scanout_rgba_rows", RMI_ACCESS_PUBLIC_RW, rgba_rows,NULL, "(handle:int,width:int,height:int,y:int,rgba:bytes)->int"),
     RMI_FUNC_DEF("scanout_rgba_show", RMI_ACCESS_PUBLIC_RW, rgba_show,NULL, "(handle:int)->int"),

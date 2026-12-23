@@ -598,7 +598,7 @@ long rmi_doorbell(struct registers *r) {
     struct rmi_msg m;
     if (copy_from_user(&m, r->rdi, sizeof(m))) return RMI_ERR_INVAL;
     if (m.ver != RMI_MSG_VERSION) return RMI_ERR_INVAL;
-    if (m.op >= RMI_OP_THREAD_CREATE && m.op <= RMI_OP_THREAD_CANCELLED)
+    if (m.op >= RMI_OP_THREAD_CREATE && m.op <= RMI_OP_THREAD_INIT_TLS)
         return rmi_native_dispatch(p, &m);
     if (m.op == RMI_OP_GPU_DMA_VIEW) return gpu_dmaview_dispatch(p, &m);
     if (m.op == RMI_OP_SHARED_VIEW) return rmi_shared_dispatch(p, &m);

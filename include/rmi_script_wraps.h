@@ -98,7 +98,7 @@ static const struct rmi_script_wrap rmi_wraps_kernel[] = {
 static const struct rmi_script_wrap rmi_wraps_keyboard[] = {
     RMI_V("backend_count"), RMI_V("active_type"), RMI_V("has_key"),
     RMI_V("caps_lock"),     RMI_V("num_lock"),    RMI_V("scroll_lock"),
-    RMI_W("get_key"),  RMI_W("key_event"),  RMI_W("pressed"), RMI_W("pressed_mask"),
+    RMI_W("get_key"),  RMI_W("key_event"),  RMI_W("pressed"), RMI_W("pressed_mask"), RMI_W("hid_pressed_mask"),
     RMI_W("char"),     RMI_W("set_leds"),   RMI_W("state"),
     RMI_W_END,
 };

@@ -51,9 +51,15 @@ static uint64_t rdtsc64(void) {
 
 static uint64_t monotonic_ns(void) {
     uint64_t tpm = tsc_ticks_per_ms();
-    if (!tpm) return (uint64_t)scheduler_ticks() * 1000000ULL;
     uint64_t t = rdtsc64();
-    return (t / tpm) * 1000000ULL + ((t % tpm) * 1000000ULL) / tpm;
+    uint64_t now = tpm ? (t / tpm) * 1000000ULL + ((t % tpm) * 1000000ULL) / tpm
+                       : (uint64_t)scheduler_ticks() * 1000000ULL;
+    /* Preserve monotonic observations across migration between CPUs even if
+     * their counters differ slightly. Concurrent calls may share a value. */
+    static uint64_t last;
+    uint64_t seen=__atomic_load_n(&last,__ATOMIC_ACQUIRE);
+    while(now>seen&&!__atomic_compare_exchange_n(&last,&seen,now,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) { }
+    return now>seen?now:seen;
 }
 
 static int64_t days_from_civil(int64_t y, unsigned m, unsigned d) {
@@ -67,18 +73,21 @@ static int64_t days_from_civil(int64_t y, unsigned m, unsigned d) {
 
 static uint64_t realtime_ns(void) {
     static uint64_t epoch_at_boot_ns;
-    if (!epoch_at_boot_ns) {
+    uint64_t epoch=__atomic_load_n(&epoch_at_boot_ns,__ATOMIC_ACQUIRE);
+    if (!epoch) {
         struct rtc_driver *rtc = return_rtc_driver();
         struct system_time *t = (rtc && rtc->get_rtc_time) ? rtc->get_rtc_time() : NULL;
         uint64_t secs = 1767225600ULL;
         if (t && t->year >= 1970) {
-            unsigned yr = t->year + (t->century ? (unsigned)t->century * 100u : 0u);
+            /* rtc_driver already returns the four-digit year. */
+            unsigned yr = t->year;
             secs = (uint64_t)days_from_civil((int64_t)yr, t->month, t->day) * 86400ULL +
                    (uint64_t)t->hours * 3600ULL + (uint64_t)t->minutes * 60ULL + (uint64_t)t->seconds;
         }
-        epoch_at_boot_ns = secs * 1000000000ULL - monotonic_ns();
+        uint64_t candidate=secs*1000000000ULL-monotonic_ns();
+        if(__atomic_compare_exchange_n(&epoch_at_boot_ns,&epoch,candidate,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))epoch=candidate;
     }
-    return epoch_at_boot_ns + monotonic_ns();
+    return epoch + monotonic_ns();
 }
 
 static int tget_uptime(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, int cap) {
@@ -112,7 +121,8 @@ static int tget_date(void *ctx, const rmi_value_t *a, int n, rmi_value_t *ret, i
     if (!t) {
         snprintf(line, sizeof(line), "no clock");
     } else {
-        unsigned yr = t->year + (t->century ? (unsigned)t->century * 100u : 0u);
+        /* rtc_driver already returns the four-digit year. */
+        unsigned yr = t->year;
         snprintf(line, sizeof(line), "%04u-%02u-%02u %02u:%02u:%02u", yr, t->month, t->day, t->hours, t->minutes,
                  t->seconds);
     }

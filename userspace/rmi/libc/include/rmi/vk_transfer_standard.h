@@ -3,6 +3,7 @@
 #define LUOS_RMI_VK_TRANSFER_STANDARD_H
 #include <rmi/vk_device_resources.h>
 #include <stdlib.h>
+#include <rmi/vk_wait.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -12,14 +13,16 @@ extern "C" {
 
 /* Exact Khronos procedure signatures for the protected transfer profile.
  * One primary command buffer per allocation and submit, one region per copy,
- * no application semaphores/fences or pNext. QueueSubmit waits a private
- * native fence before returning. Objects remain pinned until reset/free.
+ * up to four binary waits/signals and no pNext. QueueSubmit waits a checked public
+ * fence or private native fence before returning. Objects remain pinned until reset/free.
  * The application must externally synchronize this adapter's device storage
  * and keep it alive until rmi_vk_transfer_unbind(). Handles are local proxies. */
 #define RMI_VK_TRANSFER_TAG UINT64_C(0x4c55564b54524652)
 #define RMI_VK_TRANSFER_CMD_TAG UINT64_C(0x4c55564b54434d44)
 enum {RVT_FAMILY=0,RVT_POOL_CREATE,RVT_POOL_DESTROY,RVT_POOL_RESET,RVT_ALLOC,RVT_FREE,RVT_RESET,
-      RVT_BEGIN,RVT_END,RVT_FILL,RVT_COPY,RVT_SUBMIT};
+      RVT_BEGIN,RVT_END,RVT_FILL,RVT_COPY,RVT_SUBMIT,
+      RVT_FENCE_CREATE,RVT_FENCE_DESTROY,RVT_FENCE_GET,RVT_FENCE_RESET,RVT_FENCE_WAIT,RVT_SUBMIT_FENCE,RVT_SEM_CREATE,RVT_SEM_DESTROY,RVT_SUBMIT_SYNC,RVT_IMAGE_BARRIER,RVT_BUFFER_TO_IMAGE,RVT_IMAGE_TO_BUFFER,RVT_MD_BIND,RVT_MD_PUSH,RVT_GRAPH_BIND,RVT_GRAPH_VERTEX,RVT_GRAPH_VIEWPORT,RVT_GRAPH_SCISSOR,RVT_GRAPH_DRAW,RVT_GRAPH_INDEX,RVT_GRAPH_INDEXED,RVT_GRAPH_INDIRECT};
+#define RMI_VK_TRANSFER_MAX_FENCES 16u
 typedef struct rmi_vk_transfer_state rmi_vk_transfer_state_t;
 typedef struct rmi_vk_transfer_command {
     uint64_t tag;
@@ -42,7 +45,7 @@ static inline VkResult rmi_vk_transfer_result(int r) {
     return rmi_vk_device_resources_result(r);
 }
 static inline int rmi_vk_transfer_call(rmi_vk_transfer_state_t *s,unsigned op,const uint64_t *a,uint32_t count,int64_t *out) {
-    if(!s||s->tag!=RMI_VK_TRANSFER_TAG||!s->device||s->device->owner!=getpid()||!s->space||count>6||(!a&&count))return RMI_ERR_INVAL;
+    if(!s||s->tag!=RMI_VK_TRANSFER_TAG||!s->device||s->device->owner!=getpid()||!s->space||count>37||(!a&&count))return RMI_ERR_INVAL;
     rmi_value_t args[3],ret;memset(args,0,sizeof(args));memset(&ret,0,sizeof(ret));args[0].type=RMI_INT;args[0].u.i=s->device->session;
     args[1].type=RMI_INT;args[1].u.i=op;
     uint64_t dummy=0;args[2].type=RMI_BYTES;args[2].u.b.data=(uint8_t*)(count?a:&dummy);args[2].u.b.len=count*8;
@@ -188,14 +191,123 @@ static VKAPI_ATTR inline VkResult VKAPI_CALL rmi_vk_transfer_EndCommandBuffer(Vk
 static VKAPI_ATTR inline VkResult VKAPI_CALL rmi_vk_transfer_QueueSubmit(VkQueue queue,uint32_t submitCount,const VkSubmitInfo *pSubmits,VkFence fence) {
     rmi_vk_transfer_state_t *s=(rmi_vk_transfer_state_t*)(void*)queue;
     if(!s||s->tag!=RMI_VK_TRANSFER_TAG||!s->device||s->device->owner!=getpid())return VK_ERROR_INITIALIZATION_FAILED;
-    if(submitCount!=1||!pSubmits||fence||pSubmits->sType!=VK_STRUCTURE_TYPE_SUBMIT_INFO||pSubmits->pNext||
-        pSubmits->waitSemaphoreCount||pSubmits->signalSemaphoreCount||pSubmits->commandBufferCount!=1||!pSubmits->pCommandBuffers)
-        return rmi_vk_transfer_result(rmi_vk_transfer_dev_status(s,RMI_ERR_NOIMPL));
-    rmi_vk_transfer_command_t *c=rmi_vk_transfer_cmd(pSubmits->pCommandBuffers[0]);
-    if(!c||c->state!=s||c->status)return rmi_vk_transfer_result(rmi_vk_transfer_dev_status(s,RMI_ERR_INVAL));
-    uint64_t a[]={(uint64_t)c->token};c->status=rmi_vk_transfer_call(s,RVT_SUBMIT,a,1,NULL);
-    return rmi_vk_transfer_result(c->status);
+    if(submitCount>1 || (submitCount&&!pSubmits))return rmi_vk_transfer_result(rmi_vk_transfer_dev_status(s,RMI_ERR_NOIMPL));
+    uint64_t a[16]={0,(uint64_t)(uintptr_t)fence,0,0};unsigned pos=4;
+    if(submitCount){
+        const VkSubmitInfo *info=pSubmits;
+        if(info->sType!=VK_STRUCTURE_TYPE_SUBMIT_INFO || info->pNext || info->waitSemaphoreCount>4 ||
+            info->signalSemaphoreCount>4 || info->commandBufferCount>1)
+            return rmi_vk_transfer_result(rmi_vk_transfer_dev_status(s,RMI_ERR_NOIMPL));
+        if((info->commandBufferCount&&!info->pCommandBuffers) ||
+            (info->waitSemaphoreCount && (!info->pWaitSemaphores || !info->pWaitDstStageMask)) ||
+            (info->signalSemaphoreCount && !info->pSignalSemaphores))
+            return rmi_vk_transfer_result(rmi_vk_transfer_dev_status(s,RMI_ERR_INVAL));
+        if(info->commandBufferCount){
+            rmi_vk_transfer_command_t *c=rmi_vk_transfer_cmd(info->pCommandBuffers[0]);
+            if(!c||c->state!=s||c->status)return rmi_vk_transfer_result(rmi_vk_transfer_dev_status(s,RMI_ERR_INVAL));
+            a[0]=(uint64_t)c->token;
+        }
+        a[2]=info->waitSemaphoreCount;a[3]=info->signalSemaphoreCount;
+        for(unsigned i=0;i<info->waitSemaphoreCount;i++){a[pos++]=(uintptr_t)info->pWaitSemaphores[i];a[pos++]=info->pWaitDstStageMask[i];}
+        for(unsigned i=0;i<info->signalSemaphoreCount;i++)a[pos++]=(uintptr_t)info->pSignalSemaphores[i];
+    }
+    int rc=rmi_vk_transfer_call(s,RVT_SUBMIT_SYNC,a,pos,NULL);
+    return rc==RMI_ERR_TIMEOUT?VK_ERROR_DEVICE_LOST:rmi_vk_transfer_result(rc);
 }
+static VKAPI_ATTR inline VkResult VKAPI_CALL rmi_vk_transfer_CreateSemaphore(VkDevice device,const VkSemaphoreCreateInfo *info,
+    const VkAllocationCallbacks *allocator,VkSemaphore *out) {
+    rmi_vk_transfer_state_t *s=rmi_vk_transfer_from(device);if(out)*out=VK_NULL_HANDLE;
+    if(!s||!info||!out||info->sType!=VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO)
+        return rmi_vk_transfer_result(rmi_vk_transfer_dev_status(s,RMI_ERR_INVAL));
+    if(allocator||info->pNext||info->flags)return rmi_vk_transfer_result(rmi_vk_transfer_dev_status(s,RMI_ERR_NOIMPL));
+    int64_t token=0;int rc=rmi_vk_transfer_call(s,RVT_SEM_CREATE,NULL,0,&token);
+    if(!rc && token<=0)rc=rmi_vk_transfer_dev_status(s,RMI_ERR_PROTO);
+    if(!rc)*out=(VkSemaphore)(uintptr_t)token;
+    return rmi_vk_transfer_result(rc);
+}
+static VKAPI_ATTR inline void VKAPI_CALL rmi_vk_transfer_DestroySemaphore(VkDevice device,VkSemaphore sem,const VkAllocationCallbacks *allocator) {
+    rmi_vk_transfer_state_t *s=rmi_vk_transfer_from(device);if(!s)return;
+    if(allocator){rmi_vk_transfer_dev_status(s,RMI_ERR_NOIMPL);return;}
+    if(!sem){rmi_vk_transfer_dev_status(s,0);return;}
+    uint64_t arg=(uintptr_t)sem;(void)rmi_vk_transfer_call(s,RVT_SEM_DESTROY,&arg,1,NULL);
+}
+static VKAPI_ATTR inline VkResult VKAPI_CALL rmi_vk_transfer_CreateFence(VkDevice device,
+    const VkFenceCreateInfo *info, const VkAllocationCallbacks *allocator, VkFence *out) {
+    rmi_vk_transfer_state_t *s = rmi_vk_transfer_from(device);
+    if (out) *out = VK_NULL_HANDLE;
+    if (!s || !info || !out || info->sType != VK_STRUCTURE_TYPE_FENCE_CREATE_INFO)
+        return rmi_vk_transfer_result(rmi_vk_transfer_dev_status(s, RMI_ERR_INVAL));
+    if (allocator || info->pNext || (info->flags & ~VK_FENCE_CREATE_SIGNALED_BIT))
+        return rmi_vk_transfer_result(rmi_vk_transfer_dev_status(s, RMI_ERR_NOIMPL));
+    uint64_t arg = info->flags; int64_t token = 0;
+    int rc = rmi_vk_transfer_call(s, RVT_FENCE_CREATE, &arg, 1, &token);
+    if (!rc && token <= 0) rc = rmi_vk_transfer_dev_status(s, RMI_ERR_PROTO);
+    if (!rc) *out = (VkFence)(uintptr_t)token;
+    return rmi_vk_transfer_result(rc);
+}
+static VKAPI_ATTR inline void VKAPI_CALL rmi_vk_transfer_DestroyFence(VkDevice device,
+    VkFence fence, const VkAllocationCallbacks *allocator) {
+    rmi_vk_transfer_state_t *s = rmi_vk_transfer_from(device);
+    if (!s) return;
+    if (allocator) { rmi_vk_transfer_dev_status(s, RMI_ERR_NOIMPL); return; }
+    if (!fence) { rmi_vk_transfer_dev_status(s, 0); return; }
+    uint64_t arg = (uintptr_t)fence;
+    (void)rmi_vk_transfer_call(s, RVT_FENCE_DESTROY, &arg, 1, NULL);
+}
+static VKAPI_ATTR inline VkResult VKAPI_CALL rmi_vk_transfer_GetFenceStatus(VkDevice device, VkFence fence) {
+    rmi_vk_transfer_state_t *s = rmi_vk_transfer_from(device);
+    uint64_t arg = (uintptr_t)fence; int64_t result = 0;
+    int rc = rmi_vk_transfer_call(s, RVT_FENCE_GET, &arg, 1, &result);
+    if (!rc && result != VK_SUCCESS && result != VK_NOT_READY) rc = rmi_vk_transfer_dev_status(s, RMI_ERR_PROTO);
+    return rc ? rmi_vk_transfer_result(rc) : (VkResult)result;
+}
+static VKAPI_ATTR inline VkResult VKAPI_CALL rmi_vk_transfer_ResetFences(VkDevice device,
+    uint32_t count, const VkFence *fences) {
+    rmi_vk_transfer_state_t *s = rmi_vk_transfer_from(device);
+    if (!count || count > RMI_VK_TRANSFER_MAX_FENCES || !fences)
+        return rmi_vk_transfer_result(rmi_vk_transfer_dev_status(s, RMI_ERR_INVAL));
+    uint64_t args[RMI_VK_TRANSFER_MAX_FENCES];
+    for (unsigned i = 0; i < count; ++i) args[i] = (uintptr_t)fences[i];
+    return rmi_vk_transfer_result(rmi_vk_transfer_call(s, RVT_FENCE_RESET, args, count, NULL));
+}
+static VKAPI_ATTR inline VkResult VKAPI_CALL rmi_vk_transfer_WaitForFences(VkDevice device,
+    uint32_t count, const VkFence *fences, VkBool32 all, uint64_t timeout) {
+    rmi_vk_transfer_state_t *s = rmi_vk_transfer_from(device);
+    if (!s || !count || count > RMI_VK_TRANSFER_MAX_FENCES || !fences || all > 1)
+        return rmi_vk_transfer_result(rmi_vk_transfer_dev_status(s, RMI_ERR_INVAL));
+    uint64_t args[RMI_VK_TRANSFER_MAX_FENCES+2], remaining=timeout, start=0, last=0;
+    rmi_space_t timer=0;
+    if (timeout && timeout != UINT64_MAX) {
+        timer=rmi_import(RMI_NAMED, "time");
+        int rc=timer?rmi_vk_wait_now(timer,&start):RMI_ERR_NOENT;
+        if (rc) return rmi_vk_transfer_result(rmi_vk_transfer_dev_status(s,rc));
+        last=start;
+    }
+    args[0]=all;
+    for (uint32_t i=0;i<count;++i) args[2+i]=(uintptr_t)fences[i];
+    for (;;) {
+        /* Return the session lock to potential submitters between bounded
+         * waits, without turning a whole-array ANY wait into N waits. */
+        args[1]=remaining>2000000u?2000000u:remaining;
+        int64_t result=0;
+        int rc=rmi_vk_transfer_call(s,RVT_FENCE_WAIT,args,2+count,&result);
+        if (rc) return rc==RMI_ERR_TIMEOUT?VK_ERROR_DEVICE_LOST:rmi_vk_transfer_result(rc);
+        if (result==VK_SUCCESS) return VK_SUCCESS;
+        if (result!=VK_TIMEOUT) return rmi_vk_transfer_result(rmi_vk_transfer_dev_status(s,RMI_ERR_PROTO));
+        if (!remaining) return VK_TIMEOUT;
+        if (timer) {
+            uint64_t now;
+            rc=rmi_vk_wait_now(timer,&now);
+            if (rc || now<last) return rmi_vk_transfer_result(rmi_vk_transfer_dev_status(s,rc?rc:RMI_ERR_IO));
+            if (now-start>=timeout) return VK_TIMEOUT;
+            remaining=timeout-(now-start);last=now;
+        }
+    }
+}
+
+#include <rmi/vk_transfer_images.inc>
+#include <rmi/vk_transfer_graphics.inc>
+
 #define RVT_PROC(name) if(!strcmp(n,"vk"#name)){PFN_vk##name f=rmi_vk_transfer_##name;return (PFN_vkVoidFunction)f;}
 static inline PFN_vkVoidFunction rmi_vk_transfer_get_proc(const char *n) {
     if(!n)return NULL;
@@ -207,9 +319,15 @@ static inline PFN_vkVoidFunction rmi_vk_transfer_get_proc(const char *n) {
     RVT_PROC(ResetCommandBuffer)
     RVT_PROC(BeginCommandBuffer)
     RVT_PROC(EndCommandBuffer)
+    RVT_PROC(CmdBindDescriptorSets) RVT_PROC(CmdPushConstants) RVT_PROC(CmdPipelineBarrier) RVT_PROC(CmdCopyBufferToImage) RVT_PROC(CmdCopyImageToBuffer)
+    RVT_PROC(CmdClearColorImage) RVT_PROC(CmdClearDepthStencilImage) RVT_PROC(CmdCopyImage)
+    RVT_PROC(CmdBindPipeline) RVT_PROC(CmdBindVertexBuffers) RVT_PROC(CmdSetViewport) RVT_PROC(CmdSetScissor) RVT_PROC(CmdDraw) RVT_PROC(CmdBindIndexBuffer) RVT_PROC(CmdDrawIndexed) RVT_PROC(CmdDrawIndexedIndirect)
     RVT_PROC(CmdFillBuffer)
     RVT_PROC(CmdCopyBuffer)
+    RVT_PROC(CreateSemaphore) RVT_PROC(DestroySemaphore)
     RVT_PROC(QueueSubmit)
+    RVT_PROC(CreateFence) RVT_PROC(DestroyFence) RVT_PROC(GetFenceStatus)
+    RVT_PROC(ResetFences) RVT_PROC(WaitForFences)
     return NULL;
 }
 #undef RVT_PROC

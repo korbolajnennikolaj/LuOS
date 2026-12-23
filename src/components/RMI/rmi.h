@@ -99,6 +99,13 @@ typedef enum rmi_host_kind {
 #define RMI_ERR_LOOP (-18)
 #define RMI_ERR_AGAIN (-19)
 #define RMI_ERR_CLOSED (-20)
+#define RMI_ERR_XDEV (-21)
+#define RMI_ERR_NOTDIR (-22)
+#define RMI_ERR_ISDIR (-23)
+#define RMI_ERR_NOTEMPTY (-24)
+#define RMI_ERR_ROFS (-25)
+#define RMI_ERR_NAMETOOLONG (-26)
+#define RMI_ERR_BADFD (-27)
 
 typedef struct rmi_value {
     uint8_t type;

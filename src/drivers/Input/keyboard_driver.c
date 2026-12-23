@@ -772,6 +772,32 @@ static enum key_code vkbd_scancode_to_key_code(uint8_t sc) {
     return KEY_CODE_COUNT;
 }
 
+/* Stable physical-key ABI: HID Usage Page 0x07, not a backend scancode
+ * or a layout-dependent character. Preserve simultaneous input devices. */
+static void vkbd_snapshot_usages(uint8_t mask[32]) {
+    for (unsigned i = 0; i < 32; ++i) mask[i] = 0;
+    FOR_EACH_BACKEND(i) {
+        struct keyboard_backend *b = &vkbd.backends[i];
+        if (!b->active) continue;
+        if (b->type == USB_KEYBOARD && b->drv.usb && b->drv.usb->snapshot_usages) {
+            uint8_t usb[32];
+            b->drv.usb->snapshot_usages(usb);
+            for (unsigned j = 0; j < 32; ++j) mask[j] |= usb[j];
+        }
+        if (b->type == PS2_KEYBOARD && b->drv.ps2 && b->drv.ps2->snapshot_keys) {
+            uint8_t base[16], extended[16];
+            b->drv.ps2->snapshot_keys(base, extended);
+            for (unsigned key = 0; key < KEY_CODE_COUNT; ++key) {
+                unsigned usage = key_code_usb[key], sc = key_code_ps2_base[key];
+                unsigned ext = key_code_ps2_ext[key];
+                if (usage && ((sc && (base[sc / 8] & (1u << (sc % 8)))) ||
+                              (ext && (extended[ext / 8] & (1u << (ext % 8))))))
+                    mask[usage / 8] |= (uint8_t)(1u << (usage % 8));
+            }
+        }
+    }
+}
+
 static bool vkbd_is_key_pressed_enum(enum key_code key) {
     if ((unsigned)key >= KEY_CODE_COUNT) return false;
 
@@ -858,6 +884,7 @@ static struct keyboard_driver vkbd = {
     .get_state = vkbd_get_state,
     .set_leds = vkbd_set_leds,
     .is_key_pressed = vkbd_is_key_pressed,
+    .snapshot_usages = vkbd_snapshot_usages,
     .get_key = vkbd_get_key,
     .has_key = vkbd_has_key,
     .has_extended_key = vkbd_has_extended_key,

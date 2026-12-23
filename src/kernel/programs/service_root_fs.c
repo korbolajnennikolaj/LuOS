@@ -224,7 +224,7 @@ int rootfs_mount_device(const char *device_name, const char *mount_point, int *o
     return rootfs_mount_device_ex(device_name, mount_point, out_fs_err, true);
 }
 
-static int rootfs_mount_device_ex(const char *device_name, const char *mount_point, int *out_fs_err, bool verbose) {
+static int rootfs_mount_locked(const char *device_name, const char *mount_point, int *out_fs_err, bool verbose) {
     if (out_fs_err) *out_fs_err = FS_OK;
     if (!device_name || !device_name[0] || !mount_point || mount_point[0] != '/') return ROOTFS_ERR_PARAM;
     if (strlen(mount_point) >= ROOTFS_MOUNT_PATH_MAX) return ROOTFS_ERR_PARAM;
@@ -301,7 +301,16 @@ static int rootfs_mount_device_ex(const char *device_name, const char *mount_poi
     return ROOTFS_OK;
 }
 
-int rootfs_unmount_point(const char *mount_point) {
+/* Serialize path resolution for namespace mutations with mount topology
+ * changes. The sleepable, recursive FS gate is always taken before a volume. */
+static int rootfs_mount_device_ex(const char *device_name, const char *point, int *err, bool verbose) {
+    fs_lock();
+    int r=rootfs_mount_locked(device_name,point,err,verbose);
+    fs_unlock();
+    return r;
+}
+
+static int rootfs_unmount_locked(const char *mount_point) {
     if (!mount_point || mount_point[0] != '/') return ROOTFS_ERR_PARAM;
 
     char point[ROOTFS_MOUNT_PATH_MAX];
@@ -351,6 +360,13 @@ int rootfs_unmount_point(const char *mount_point) {
     }
     LOG_INFO("%s unmounted%s", point, slot == 0 ? ", automatic root mount disabled" : "");
     return ROOTFS_OK;
+}
+
+int rootfs_unmount_point(const char *point) {
+    fs_lock();
+    int r=rootfs_unmount_locked(point);
+    fs_unlock();
+    return r;
 }
 
 static uint8_t mbr_type_for(enum fs_type type, struct block_device *dev) {
@@ -484,7 +500,9 @@ static void root_fs_entry(void *arg) {
     root_fs_last_beat_ms = service_uptime_ms();
 
     while (!service_stop_requested(svc->id)) {
+        fs_lock();
         rootfs_drop_lost_mounts();
+        fs_unlock();
 
         if ((tick % ROOT_FS_AUTO_MOUNT_TICKS) == 0) rootfs_try_auto_mount();
 

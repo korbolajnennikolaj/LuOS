@@ -199,6 +199,22 @@ int mm_unmap(struct mm *mm, uint64_t addr, uint64_t len) {
     return r;
 }
 
+/* A GPU resource can revoke only the mapping it originally created.
+ * Do not unmap a different allocation at a recycled user address. */
+int mm_unmap_rmi_shared_exact(struct mm *mm,struct ufile *file,uint64_t addr,uint64_t len) {
+    if(!mm||!file||!len||(addr&(PAGE_SIZE-1))||(len&(PAGE_SIZE-1))||addr>USER_LIMIT||len>USER_LIMIT-addr)
+        return -LX_EINVAL;
+    kmutex_lock(&mm->lock);
+    int r=-LX_ENOENT;
+    if(mm->pml4){
+        int i=vma_lower_bound(mm,addr);
+        if(i<mm->nvma&&mm->vmas[i].start==addr&&mm->vmas[i].end==addr+len&&
+            mm->vmas[i].rmi_view&&mm->vmas[i].file==file)
+            r=mm_unmap_locked(mm,addr,len);
+    }
+    kmutex_unlock(&mm->lock);return r;
+}
+
 static bool mm_range_free(struct mm *mm, uint64_t addr, uint64_t len) {
     int i = vma_lower_bound(mm, addr);
     return i >= mm->nvma || mm->vmas[i].start >= addr + len;
@@ -232,22 +248,33 @@ static void vma_try_merge(struct mm *mm, int i) {
 }
 
 static int mm_map_impl(struct mm *mm, uint64_t addr, uint64_t len, uint32_t prot, uint32_t flags, struct ufile *file,
-                       uint64_t off, uint64_t file_bytes, void *dev_ctx, bool rmi_view, bool pending_device, uint64_t *out_addr);
+                       uint64_t off, uint64_t file_bytes, void *dev_ctx, uint8_t rmi_view, bool pending_device, uint64_t *out_addr);
 
 int mm_map(struct mm *mm, uint64_t addr, uint64_t len, uint32_t prot, uint32_t flags, struct ufile *file,
            uint64_t off, uint64_t file_bytes, uint64_t *out_addr) {
     return mm_map_impl(mm, addr, len, prot, flags, file, off, file_bytes, NULL, false, false, out_addr);
 }
 
-int mm_map_rmi_shared(struct mm *mm, struct ufile *file, uint64_t len, bool writable, uint64_t *out) {
+/* Only the graphics service may request a GPU-class mapping. Each class
+ * is bounded independently; page ownership, protections and the total VMA
+ * count limit remain identical. Ordinary RMI mappings retain their budget. */
+enum { RMI_VIEW_STANDARD = 1, RMI_VIEW_GPU = 2 };
+static int mm_map_rmi_class(struct mm *mm, struct ufile *file, uint64_t len, bool writable, uint8_t cls, uint64_t *out) {
     if (!file || !file->ops->page || !len || (len & (PAGE_SIZE - 1))) return -LX_EINVAL;
     /* Only an RO insertion can make an ongoing kernel usercopy newly
      * forbidden. Never take this gate with mm.lock already held. */
     if (!writable) kmutex_lock(&mm->rmi_userwrite);
     int r = mm_map_impl(mm, 0, len, LX_PROT_READ | (writable ? LX_PROT_WRITE : 0), LX_MAP_SHARED,
-                        file, 0, len, NULL, true, false, out);
+                        file, 0, len, NULL, cls, false, out);
     if (!writable) kmutex_unlock(&mm->rmi_userwrite);
     return r;
+}
+
+int mm_map_rmi_shared(struct mm *mm, struct ufile *file, uint64_t len, bool writable, uint64_t *out) {
+    return mm_map_rmi_class(mm, file, len, writable, RMI_VIEW_STANDARD, out);
+}
+int mm_map_gpu_shared(struct mm *mm, struct ufile *file, uint64_t len, uint64_t *out) {
+    return mm_map_rmi_class(mm, file, len, true, RMI_VIEW_GPU, out);
 }
 
 int mm_map_device(struct mm *mm, uint64_t addr, uint64_t len, uint32_t prot, uint32_t flags, void *dev_ctx,
@@ -309,7 +336,7 @@ int mm_reserve_range(struct mm *mm, uint64_t addr, uint64_t len, uint32_t flags,
 }
 
 static int mm_map_impl(struct mm *mm, uint64_t addr, uint64_t len, uint32_t prot, uint32_t flags, struct ufile *file,
-                       uint64_t off, uint64_t file_bytes, void *dev_ctx, bool rmi_view, bool pending_device, uint64_t *out_addr) {
+                       uint64_t off, uint64_t file_bytes, void *dev_ctx, uint8_t rmi_view, bool pending_device, uint64_t *out_addr) {
     len = page_up(len);
     if (!len) return -LX_EINVAL;
     if (addr & (PAGE_SIZE - 1)) {
@@ -318,15 +345,16 @@ static int mm_map_impl(struct mm *mm, uint64_t addr, uint64_t len, uint32_t prot
     }
 
     kmutex_lock(&mm->lock);
+    if(!mm->pml4){kmutex_unlock(&mm->lock);return -LX_ENOENT;}
     if (rmi_view) {
         uint64_t bytes = len;
         unsigned count = 0;
         for (int i = 0; i < mm->nvma; i++) {
             if (!mm->vmas[i].rmi_view) continue;
             count++;
-            bytes += mm->vmas[i].end - mm->vmas[i].start;
+            if (mm->vmas[i].rmi_view == rmi_view) bytes += mm->vmas[i].end - mm->vmas[i].start;
         }
-        if (count >= 64 || bytes > (16ull << 20)) {
+        if (count >= 64 || bytes > (rmi_view == RMI_VIEW_GPU ? LUOS_GPU_SHARED_BUDGET : (16ull << 20))) {
             kmutex_unlock(&mm->lock);
             return -LX_ENOSPC;
         }

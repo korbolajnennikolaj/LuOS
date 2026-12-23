@@ -28,6 +28,7 @@ struct ufile_ops {
     int64_t (*write_user)(struct ufile *f, uint64_t ubuf, uint64_t n);
     int64_t (*mmap)(struct ufile *f, uint64_t addr, uint64_t len, uint32_t prot, uint32_t flags, uint64_t off);
     uint64_t (*page)(struct ufile *f, uint64_t index);
+    int64_t (*available)(struct ufile *f);
 };
 
 struct ufile {
@@ -66,6 +67,10 @@ int vfs_mkdir(const char *abs);
 int vfs_unlink(const char *abs, bool dir);
 int vfs_rename(const char *from, const char *to);
 
+int vfs_sync_file(struct ufile *file);
+enum file_lock_action { FILE_LOCK_TRY, FILE_LOCK_DROP, FILE_LOCK_QUERY };
+int vfs_file_lock(struct ufile *file, enum file_lock_action action);
+int64_t vfs_read_available(struct ufile *file);
 struct ufile *vfs_console_open(void);
 int vfs_pipe(struct ufile **rd, struct ufile **wr, uint32_t flags);
 int vfs_memfd_fixed(const char *name, uint64_t size, struct ufile **out);

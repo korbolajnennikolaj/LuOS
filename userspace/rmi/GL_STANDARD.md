@@ -38,16 +38,17 @@ Mesa context; they do not imply that every entry point for that version
 is supplied by this transport. No GL extensions are advertised by the SDK.
 Check `glGetError()` for GL errors and `rmi_gl_transport_error()` for
 a transport failure. Pointer data is copied; vertex and index offsets
-must refer to a bound local buffer. GPU accesses are constrained by the
+must refer to a bound local buffer, including integer vertex attributes. GPU accesses are constrained by the
 verified robust context.
 
-The SDK splits large buffer transfers into bounded writes/reads and RGBA8
-texture uploads and RGBA8 readbacks into bounded tiles/rows. The transport
-has fixed pixel packing, no client vertex-array pointers, no raw mapped
+The SDK splits large buffer transfers into bounded writes/reads and RGBA/BGRA unsigned-byte
+texture uploads and readbacks into bounded tiles/rows. The transport
+supports 1, 2 and 4 byte pack/unpack alignment for these 4-byte pixels, no client vertex-array pointers, no raw mapped
 driver pointers, and no external memory imports. Shader source input is
 bounded to 16 KiB, and the available query pnames, texture formats and
 buffer targets are explicitly validated. Shader information logs, uniform
-arrays, matrices and uniform blocks, checked UBO range binds and buffer copies, samplers, timer/occlusion queries, instanced indexing,
+arrays, matrices and uniform blocks, active uniform and attribute reflection
+(names up to 4063 bytes plus terminator), checked UBO range binds and buffer copies, samplers, timer/occlusion queries, instanced indexing,
 and framebuffer/renderbuffer operations are supported within those bounds.
 Compatibility includes scalar fixed-function transforms and immediate-mode
 vertices, not client-memory arrays or arbitrary legacy display lists.

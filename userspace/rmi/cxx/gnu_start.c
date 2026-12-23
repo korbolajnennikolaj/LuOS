@@ -23,6 +23,7 @@
 #endif
 _Static_assert(sizeof(pthread_t) == sizeof(void *), "pthread handle ABI");
 _Static_assert(offsetof(pthread_mutex_t, __data.__lock) == 0, "mutex lock word ABI");
+_Static_assert(sizeof(pthread_mutex_t)==40&&offsetof(pthread_mutex_t,__data.__kind)==16,"GNU mutex kind layout");
 _Static_assert(offsetof(pthread_cond_t, __data.__wseq) == 0, "condition sequence ABI");
 
 
@@ -64,33 +65,6 @@ int nanosleep(const struct timespec *req, struct timespec *remaining) {
     rmi_sleep_ms((uint32_t)ms);
     if (remaining) *remaining = (struct timespec){0, 0};
     return 0;
-}
-
-/* glibc headers redirect strtoul under C23; bind the SDK's legacy
- * function by symbol name to avoid recursing through that redirect. */
-extern unsigned long rmi_legacy_strtoul(const char *, char **, int) __asm__("strtoul");
-
-unsigned long __isoc23_strtoul(const char *s, char **end, int base) {
-    const char *p = s;
-    while (*p == ' ' || (*p >= '\t' && *p <= '\r')) ++p;
-    int neg = *p == '-';
-    if (*p == '-' || *p == '+') ++p;
-    if ((base == 0 || base == 2) && p[0] == '0' && (p[1] == 'b' || p[1] == 'B') &&
-        (p[2] == '0' || p[2] == '1')) {
-        p += 2;
-        unsigned long value = 0;
-        int range = 0;
-        while (*p == '0' || *p == '1') {
-            unsigned bit = (unsigned)(*p++ - '0');
-            if (value > (ULONG_MAX - bit) / 2) range = 1;
-            value = value * 2 + bit;
-        }
-        if (end) *end = (char *)p;
-        if (range) { errno = ERANGE; return ULONG_MAX; }
-        return neg ? 0UL - value : value;
-    }
-    if (base != 0 && (base < 2 || base > 36)) { errno = EINVAL; return 0; }
-    return rmi_legacy_strtoul(s, end, base);
 }
 
 int _dl_find_object(void *address, struct dl_find_object *out) {
@@ -170,10 +144,90 @@ extern void (*__init_array_start[])(void), (*__init_array_end[])(void);
 extern void (*__fini_array_start[])(void), (*__fini_array_end[])(void);
 extern int main(int, char **);
 
+/* Local-exec TLS in a fixed-address static executable: initialize from
+ * its mapped PT_TLS template, never load a DSO or use a Linux syscall. */
+extern int rmi_static_tls_init(const void *, size_t, size_t, size_t);
+static int setup_tls(void) {
+    const Elf64_Ehdr *eh = &__ehdr_start;
+    if (eh->e_type != ET_EXEC || eh->e_phentsize != sizeof(Elf64_Phdr)) return -1;
+    const Elf64_Phdr *ph = (const Elf64_Phdr *)((const char *)eh + eh->e_phoff);
+    const Elf64_Phdr *tls = NULL;
+    for (unsigned i = 0; i < eh->e_phnum; ++i) {
+        if (ph[i].p_type != PT_TLS) continue;
+        if (tls) return -1;
+        tls = &ph[i];
+    }
+    if (!tls) return 0;
+    if (tls->p_filesz) {
+        unsigned i;
+        for (i = 0; i < eh->e_phnum; ++i) {
+            if (ph[i].p_type != PT_LOAD || !(ph[i].p_flags & PF_R) ||
+                ph[i].p_vaddr > tls->p_vaddr) continue;
+            uint64_t off = tls->p_vaddr - ph[i].p_vaddr;
+            if (off <= ph[i].p_filesz && tls->p_filesz <= ph[i].p_filesz - off) break;
+        }
+        if (i == eh->e_phnum) return -1;
+    }
+    return rmi_static_tls_init((void *)(uintptr_t)tls->p_vaddr, tls->p_filesz,
+                               tls->p_memsz, tls->p_align);
+}
+
+/* The Itanium guard's first byte is the initialized flag tested inline
+ * by GCC. Keep the pending flag in the next byte and wait on the whole
+ * aligned word, so a failed initializer can wake peers to retry. */
+extern int rmi_futex_wait(uint32_t *, uint32_t, uint32_t);
+extern int rmi_futex_wake(uint32_t *, int);
+int __cxa_guard_acquire(void *guard) {
+    uint32_t *word = guard;
+    for (;;) {
+        uint32_t state = __atomic_load_n(word, __ATOMIC_ACQUIRE);
+        if (state == 1) return 0;
+        if (!state && __atomic_compare_exchange_n(word, &state, 0x100u, 0,
+                                                  __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return 1;
+        if (state != 0x100u) continue;
+        int rc = rmi_futex_wait(word, state, 0);
+        if (rc && rc != EINTR && rc != EAGAIN) abort();
+    }
+}
+
+static void guard_finish(void *guard, uint32_t state) {
+    uint32_t *word = guard;
+    __atomic_store_n(word, state, __ATOMIC_RELEASE);
+    (void)rmi_futex_wake(word, INT_MAX);
+}
+void __cxa_guard_release(void *guard) { guard_finish(guard, 1); }
+void __cxa_guard_abort(void *guard) { guard_finish(guard, 0); }
+
+static _Thread_local struct fini_record *thread_fini;
+int __cxa_thread_atexit(void (*fn)(void *), void *arg, void *dso) {
+    if (!fn) return -1;
+    struct fini_record *rec = malloc(sizeof(*rec));
+    if (!rec) return -1;
+    *rec = (struct fini_record){fn, arg, dso, thread_fini};
+    thread_fini = rec;
+    return 0;
+}
+
+int __cxa_thread_atexit_impl(void (*fn)(void *),void *arg,void *dso) { return __cxa_thread_atexit(fn,arg,dso); }
+
+void rmi_cxx_thread_finalize(void) {
+    while (thread_fini) {
+        struct fini_record *rec = thread_fini;
+        thread_fini = rec->next;
+        rec->fn(rec->arg);
+        free(rec);
+    }
+}
+
+extern void rmi_gnu_pthread_profile_enable(void);
 __attribute__((noreturn)) void rmi_std_start(int argc, char **argv) {
+    if (setup_tls()) rmi_exit(127);
+    rmi_gnu_pthread_profile_enable();
     environ = argv + argc + 1;
     for (void (**p)(void) = __init_array_start; p != __init_array_end; ++p) (*p)();
     int status = main(argc, argv);
+    rmi_cxx_thread_finalize();
     __cxa_finalize(NULL);
     for (void (**p)(void) = __fini_array_end; p != __fini_array_start;) (*--p)();
     rmi_exit(status);

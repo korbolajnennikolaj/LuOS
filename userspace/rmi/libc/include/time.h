@@ -9,11 +9,18 @@ extern "C" {
 #endif
 
 #include <stdint.h>
+#include <stddef.h>
 
 #define CLOCKS_PER_SEC 1000000
 
 typedef int64_t time_t;
 typedef uint64_t clock_t;
+typedef int clockid_t;
+#define CLOCK_REALTIME 0
+#define CLOCK_MONOTONIC 1
+#define CLOCK_MONOTONIC_RAW 4
+struct timespec { time_t tv_sec; long tv_nsec; };
+int clock_gettime(clockid_t id, struct timespec *out);
 
 struct tm {
     int tm_sec;

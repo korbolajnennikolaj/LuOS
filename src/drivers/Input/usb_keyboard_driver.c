@@ -103,6 +103,36 @@ typedef struct usb_keyboard_instance {
 
 static struct usb_keyboard_instance keyboards[MAX_USB_KEYBOARDS];
 static int keyboard_count = 0;
+/* Publish each boot report as one word, independently of the console queues. */
+static uint64_t published_report[MAX_USB_KEYBOARDS];
+
+static void publish_report(struct usb_keyboard_instance *kbd, const uint8_t rep[8]) {
+    uint64_t *slot = &published_report[kbd - keyboards];
+    uint64_t value = rep[0];
+    for (unsigned i = 2; i < 8; ++i) {
+        if (rep[i] && rep[i] < 4) {
+            /* ErrorRollOver/POSTFail/ErrorUndefined: no new key array.
+             * The independent modifier byte remains valid. */
+            value = (__atomic_load_n(slot, __ATOMIC_RELAXED) & ~(uint64_t)0xff) | rep[0];
+            break;
+        }
+        value |= (uint64_t)rep[i] << (8 * i);
+    }
+    __atomic_store_n(slot, value, __ATOMIC_RELEASE);
+}
+
+static void usb_snapshot_usages(uint8_t mask[32]) {
+    for (unsigned i = 0; i < 32; ++i) mask[i] = 0;
+    for (unsigned k = 0; k < MAX_USB_KEYBOARDS; ++k) {
+        uint64_t report = __atomic_load_n(&published_report[k], __ATOMIC_ACQUIRE);
+        mask[0xe0 / 8] |= (uint8_t)report;
+        for (unsigned i = 2; i < 8; ++i) {
+            uint8_t usage = (uint8_t)(report >> (8 * i));
+            if (usage >= 4 && usage < 0xe0)
+                mask[usage / 8] |= (uint8_t)(1u << (usage % 8));
+        }
+    }
+}
 
 static uint8_t key_buffer[USB_KBD_BUFFER_SIZE];
 
@@ -202,6 +232,7 @@ static bool push_extended_if_special(uint8_t hid) {
 static void process_report(struct usb_keyboard_instance *kbd, const uint8_t *rep)
 {
 
+    publish_report(kbd, rep);
     bool all_ff = true;
     for (int i = 2; i < 8; i++)
         if (rep[i] != 0x01) { all_ff = false; break; }
@@ -479,9 +510,10 @@ static bool usb_kbd_try_attach(struct usb_core_driver *core, struct usb_device *
     uint8_t init_rep[8] = {0};
     ret = usb_kbd_class_request(core, dev, 0xA1, HID_GET_REPORT, 0x0100,
                                 dev->hid_interface, 8, init_rep);
-    if (ret == 0)
+    if (ret == 0) {
+        publish_report(kbd, init_rep);
         for (int j = 0; j < 8; j++) kbd->last_report[j] = init_rep[j];
-    else
+    } else
         LOG_DEBUG("addr %u: GET_REPORT failed (%d)", (unsigned)dev->address, ret);
 
     usb_event_register_handler_for_device(
@@ -516,6 +548,7 @@ static void usb_kbd_on_usb_event(const usb_event_t *evt, void *ctx) {
             if (keyboards[k].active && keyboards[k].dev == evt->device) {
                 LOG_INFO("USB keyboard %d detached", k);
                 keyboards[k].active = false;
+                __atomic_store_n(&published_report[k], 0, __ATOMIC_RELEASE);
                 keyboards[k].pending = false;
                 keyboards[k].dev = NULL;
             }
@@ -575,9 +608,12 @@ static struct usb_keyboard_driver drv = {
     .get_extended_key = usb_kbd_get_extended_key,
     .keyboard_count = usb_kbd_get_count,
     .last_key_modifiers = usb_kbd_last_key_modifiers,
+    .snapshot_usages = usb_snapshot_usages,
 };
 
 struct usb_keyboard_driver *return_usb_keyboard_driver(void) {
+    for (unsigned k = 0; k < MAX_USB_KEYBOARDS; ++k)
+        __atomic_store_n(&published_report[k], 0, __ATOMIC_RELEASE);
     keyboard_count = 0;
     buffer_head = 0;
     buffer_tail = 0;

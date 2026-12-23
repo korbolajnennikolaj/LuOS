@@ -59,6 +59,7 @@ int *__errno_location(void);
 #define EINPROGRESS 115
 #define EWOULDBLOCK EAGAIN
 #define EDOM 33
+#define EOVERFLOW 75
 
 void perror(const char *s);
 char *strerror(int err);

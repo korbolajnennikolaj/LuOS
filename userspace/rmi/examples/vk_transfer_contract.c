@@ -67,10 +67,24 @@ int main(void) {
     CHECK(rmi_vk_transfer_EndCommandBuffer(cmd)==VK_SUCCESS);
     VkSubmitInfo submit={.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO,.commandBufferCount=1,.pCommandBuffers=&cmd};
     CHECK(rmi_vk_transfer_QueueSubmit(queue,1,&submit,VK_NULL_HANDLE)==VK_SUCCESS);
+    /* Completed one-time commands cannot be submitted again; the native
+       fence has retired the resource lease, so data is immediately readable. */
+    CHECK(!rmi_vk_device_resources_read(device,mems[1],0,dst,sizeof(dst)));
+    for(uint32_t i=0;i<WORDS;i++)CHECK(dst[i]==(i>=1024&&i<2048?0x11223344u:src[i]));
+    CHECK(rmi_vk_transfer_QueueSubmit(queue,1,&submit,VK_NULL_HANDLE)!=VK_SUCCESS);
+    CHECK(rmi_vk_transfer_ResetCommandBuffer(cmd,0)==VK_SUCCESS);
+    /* A reusable command instead holds its resource references until reset. */
+    begin.flags=0;
+    CHECK(rmi_vk_transfer_BeginCommandBuffer(cmd,&begin)==VK_SUCCESS);
+    rmi_vk_transfer_CmdCopyBuffer(cmd,bufs[0],bufs[1],1,&copy);
+    CHECK(!rmi_vk_transfer_command_status(cmd));
+    CHECK(rmi_vk_transfer_EndCommandBuffer(cmd)==VK_SUCCESS);
+    CHECK(rmi_vk_transfer_QueueSubmit(queue,1,&submit,VK_NULL_HANDLE)==VK_SUCCESS);
     CHECK(rmi_vk_device_resources_read(device,mems[1],0,dst,4)==RMI_ERR_BUSY);
     CHECK(rmi_vk_transfer_ResetCommandBuffer(cmd,0)==VK_SUCCESS);
     CHECK(!rmi_vk_device_resources_read(device,mems[1],0,dst,sizeof(dst)));
     for(uint32_t i=0;i<WORDS;i++)CHECK(dst[i]==(i>=1024&&i<2048?0x11223344u:src[i]));
+    puts("VK ONE-TIME LEASE RETIRE + REPLAY REJECT + REUSABLE LEASE RETAIN PASS");
     int64_t stale=proxy->token;uint64_t stale_args[]={(uint64_t)stale};
     rmi_vk_transfer_FreeCommandBuffers(device,pool,1,&cmd);CHECK(!storage.status);
     CHECK(rmi_vk_transfer_call(rmi_vk_transfer_from(device),RVT_SUBMIT,stale_args,1,NULL)==RMI_ERR_NOENT);

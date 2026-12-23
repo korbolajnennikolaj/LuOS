@@ -53,18 +53,14 @@ build/%.o: %.c | build
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-build/setjmp.o: setjmp.S | build
-	@mkdir -p $(dir $@)
-	$(CC) -c $< -o $@
-
 build/lua/%.o: lua/%.c | build
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 LIBGCC := $(shell $(CC) -print-libgcc-file-name)
 
-rmi-script-servant: $(RUNTIME_OBJS) $(LUA_OBJS) mpy-firmware $(RMI_LIB) build/setjmp.o
-	$(CC) $(LDFLAGS) -o $@ $(RUNTIME_OBJS) $(LUA_OBJS) build/setjmp.o $(MPY_OBJ) $(RMI_LIB) $(LIBGCC)
+rmi-script-servant: $(RUNTIME_OBJS) $(LUA_OBJS) mpy-firmware $(RMI_LIB)
+	$(CC) $(LDFLAGS) -o $@ $(RUNTIME_OBJS) $(LUA_OBJS) $(MPY_OBJ) $(RMI_LIB) $(LIBGCC)
 
 clean:
 	rm -rf build

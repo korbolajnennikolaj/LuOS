@@ -602,6 +602,7 @@ int gpu_shader_test_vk(uint32_t *crc_out, char *note, int note_cap);
 typedef struct gpu_present {
     bool kms;
     bool software;
+    uint64_t software_claim;
     int dev_idx;
     int mon_idx;
     uint32_t width, height, pitch;

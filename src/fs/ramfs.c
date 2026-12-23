@@ -161,6 +161,9 @@ static int ramfs_op_open(fs_t *fsroot, const char *path, bool create, bool trunc
     rf->node = n;
     n->open_count++;
 
+    /* Node lifetime is pinned by open_count, even after unlink/rename. This
+     * opaque key is used inside the kernel only, never returned to callers. */
+    out->object_key = (uintptr_t)n;
     out->priv = rf;
     out->size = n->size;
     out->pos = 0;
@@ -231,6 +234,7 @@ static int ramfs_op_opendir(fs_t *fsroot, const char *path, fs_dir_t *out) {
 
     ramfs_diriter_t *it = kmalloc(sizeof(ramfs_diriter_t));
     if (!it) return FS_ERR_NOMEM;
+    n->open_count++;
     it->dir = n;
     it->index = 0;
     out->priv = it;
@@ -252,7 +256,12 @@ static int ramfs_op_readdir(fs_dir_t *dir, fs_dirent_t *out) {
 }
 
 static int ramfs_op_closedir(fs_dir_t *dir) {
-    if (dir->priv) kfree(dir->priv);
+    ramfs_diriter_t *it=dir->priv;
+    if (it) {
+        ramfs_node_t *n=it->dir;
+        if (--n->open_count==0 && n->unlinked) node_free(dir->fs->priv,n);
+        kfree(it);
+    }
     dir->priv = NULL;
     return FS_OK;
 }
@@ -295,8 +304,35 @@ static int ramfs_op_rmdir(fs_t *fsroot, const char *path) {
     if (!n->is_dir) return FS_ERR_NOTDIR;
     if (n->first_child) return FS_ERR_NOTEMPTY;
 
-    dir_unlink(n->parent, n);
-    node_free(fs, n);
+    dir_unlink(n->parent,n);
+    if (n->open_count) n->unlinked=true;
+    else node_free(fs,n);
+    return FS_OK;
+}
+
+static int ramfs_op_rename(fs_t *root,const char *from,const char *to) {
+    ramfs_fs_t *fs=root->priv;
+    ramfs_node_t *src,*parent;
+    char name[FS_MAX_NAME+1];
+    int r=resolve(fs,from,&src);
+    if (r) return r;
+    if ((r=resolve_parent(fs,to,&parent,name))) return r;
+    if (!src->parent || !strcmp(name,".") || !strcmp(name,"..")) return FS_ERR_PARAM;
+    ramfs_node_t *dst=dir_lookup(parent,name);
+    if (dst==src) return FS_OK;
+    if (src->is_dir)
+        for (ramfs_node_t *p=parent;p;p=p->parent) if (p==src) return FS_ERR_PARAM;
+    if (dst) {
+        if (src->is_dir && !dst->is_dir) return FS_ERR_NOTDIR;
+        if (!src->is_dir && dst->is_dir) return FS_ERR_ISDIR;
+        if (dst->is_dir && dst->first_child) return FS_ERR_NOTEMPTY;
+        dir_unlink(parent,dst);
+        if (dst->open_count) dst->unlinked=true;
+        else node_free(fs,dst);
+    }
+    dir_unlink(src->parent,src);
+    strcpy(src->name,name);
+    dir_link(parent,src);
     return FS_OK;
 }
 
@@ -332,6 +368,7 @@ const fs_ops_t ramfs_ops = {
     .opendir = ramfs_op_opendir,
     .readdir = ramfs_op_readdir,
     .closedir = ramfs_op_closedir,
+    .rename = ramfs_op_rename,
     .mkdir = ramfs_op_mkdir,
     .unlink = ramfs_op_unlink,
     .rmdir = ramfs_op_rmdir,

@@ -75,32 +75,6 @@ double nearbyint(double x) {
     return round(x);
 }
 
-double fmod(double x, double y) {
-    if (y == 0.0 || x != x || y != y) return (x * y) / (x * y);
-    double r = x - floor(x / y) * y;
-    if (r >= y) r -= y;
-    if (r < 0) r += y;
-    return r;
-}
-
-double remainder(double x, double y) {
-    double r = fmod(x, y);
-    if (y != 0.0 && r > fabs(y) * 0.5) r -= y;
-    if (y != 0.0 && r < -fabs(y) * 0.5) r += y;
-    return r;
-}
-
-double sqrt(double x) {
-    if (x != x || x < 0.0) return nan("");
-    if (x == 0.0) return x;
-    union d64 v;
-    v.d = x;
-    v.u = (v.u >> 1) + 0x1FF8000000000000ULL;
-    double y = v.d;
-    for (int i = 0; i < 12; i++) y = 0.5 * (y + x / y);
-    return y;
-}
-
 double cbrt(double x) {
     if (x == 0.0 || x != x) return x;
     double y = x < 0 ? -exp(log(-x) / 3.0) : exp(log(x) / 3.0);
@@ -121,59 +95,10 @@ double hypot(double x, double y) {
     return x * sqrt(1.0 + r * r);
 }
 
-double ldexp(double x, int exp) {
-    double p = 1.0;
-    while (exp > 0) {
-        p *= 2.0;
-        exp--;
-    }
-    while (exp < 0) {
-        p *= 0.5;
-        exp++;
-    }
-    return x * p;
-}
-
-double frexp(double x, int *exp) {
-    union d64 v;
-    v.d = x;
-    int e = (int)((v.u >> 52) & 0x7FF);
-    if (e == 0) {
-        if (x == 0.0) {
-            if (exp) *exp = 0;
-            return x;
-        }
-        v.d = x * 18446744073709551616.0;
-        e = (int)((v.u >> 52) & 0x7FF);
-        e -= 64;
-    } else if (e == 0x7FF) {
-        if (exp) *exp = 0;
-        return x;
-    }
-    if (exp) *exp = e - 1022;
-    v.u = (v.u & 0x800FFFFFFFFFFFFFULL) | 0x3FE0000000000000ULL;
-    return v.d;
-}
-
 double modf(double x, double *iptr) {
     double i = trunc(x);
     if (iptr) *iptr = i;
     return x - i;
-}
-
-double exp(double x) {
-    if (x != x) return x;
-    if (x > 709.782712893384) return 1.0 / 0.0;
-    if (x < -745.1332191019411) return 0.0;
-    int k = (int)floor(x / M_LN2 + 0.5);
-    double r = x - (double)k * M_LN2;
-    double term = 1.0;
-    double sum = 1.0;
-    for (int i = 1; i <= 18; i++) {
-        term *= r / (double)i;
-        sum += term;
-    }
-    return ldexp(sum, k);
 }
 
 double exp2(double x) {
@@ -183,23 +108,6 @@ double exp2(double x) {
 double expm1(double x) {
     if (fabs(x) < 1e-5) return x + 0.5 * x * x;
     return exp(x) - 1.0;
-}
-
-double log(double x) {
-    if (x != x || x < 0.0) return nan("");
-    if (x == 0.0) return -1.0 / 0.0;
-    if (x == 1.0 / 0.0) return x;
-    int e = 0;
-    double m = frexp(x, &e);
-    double y = (m - 1.0) / (m + 1.0);
-    double y2 = y * y;
-    double term = y;
-    double sum = 0.0;
-    for (int i = 1; i <= 25; i += 2) {
-        sum += term / (double)i;
-        term *= y2;
-    }
-    return 2.0 * sum + (double)e * M_LN2;
 }
 
 double log2(double x) {
@@ -213,19 +121,6 @@ double log10(double x) {
 double log1p(double x) {
     if (fabs(x) < 1e-5) return x - 0.5 * x * x;
     return log(1.0 + x);
-}
-
-double pow(double x, double y) {
-    if (x == 0.0) return y > 0 ? 0.0 : (y == 0 ? 1.0 : 1.0 / 0.0);
-    if (y == 0.0) return 1.0;
-    if (x < 0.0) {
-        if (floor(y) == y) {
-            double r = exp(y * log(-x));
-            return ((int64_t)y & 1) ? -r : r;
-        }
-        return nan("");
-    }
-    return exp(y * log(x));
 }
 
 static double sin_series(double x) {

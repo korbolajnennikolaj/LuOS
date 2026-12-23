@@ -64,6 +64,7 @@
 
 static spinlock_t audio_registry_lock = SPINLOCK_INIT;
 static int audio_device_slots = 0;
+static uint32_t audio_device_generations[MAX_AUDIO_DEVICES];
 static volatile int audio_default_playback = -1;
 static volatile int audio_default_capture = -1;
 static volatile uint8_t audio_default_pinned = 0;
@@ -623,6 +624,11 @@ uint32_t audio_stream_capture(struct audio_device *dev, struct audio_stream *s, 
     return written;
 }
 
+uint32_t audio_device_generation(int idx) {
+    if(idx<0||idx>=MAX_AUDIO_DEVICES)return 0;
+    return __atomic_load_n(&audio_device_generations[idx],__ATOMIC_ACQUIRE);
+}
+
 int audio_get_device_count(void) {
     return audio_device_slots;
 }
@@ -725,6 +731,7 @@ int audio_core_add_device(struct audio_device *dev) {
         s->force_sw_volume = force_sw;
     }
     dev->valid = 1;
+    __atomic_add_fetch(&audio_device_generations[slot],1,__ATOMIC_RELEASE);
     device_table[AUDIO_DEVICE][slot] = dev;
     if (slot + 1 > audio_device_slots) audio_device_slots = slot + 1;
 
@@ -783,6 +790,7 @@ void audio_core_remove_device(struct audio_device *dev) {
     spin_unlock(&dev->lock);
 
     uint64_t flags = spin_lock_irqsave(&audio_registry_lock);
+    __atomic_add_fetch(&audio_device_generations[slot],1,__ATOMIC_RELEASE);
     device_table[AUDIO_DEVICE][slot] = NULL;
     while (audio_device_slots > 0 && !device_table[AUDIO_DEVICE][audio_device_slots - 1]) audio_device_slots--;
     uint32_t bit = 1u << slot;

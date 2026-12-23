@@ -164,10 +164,13 @@ typedef struct ext2_fs {
     bool has_filetype;
     bool has_journal;
     bool dirty;
+    struct ext2_file *files;
+    struct ext2_diriter *dirs;
     uint8_t *scratch;
 } ext2_fs_t;
 
 typedef struct ext2_file {
+    struct ext2_file *next;
     ext2_fs_t *fs;
     uint32_t ino;
     ext2_inode_t inode;
@@ -176,6 +179,7 @@ typedef struct ext2_file {
 } ext2_file_t;
 
 typedef struct ext2_diriter {
+    struct ext2_diriter *next;
     ext2_fs_t *fs;
     uint32_t ino;
     ext2_inode_t inode;

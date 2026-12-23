@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "rmi_native.h"
+#include <msr.h>
 #include "rmi_proto.h"
 #include "kernel/proc/futex.h"
 #include "kernel/scheduler/scheduler.h"
@@ -99,6 +100,21 @@ long rmi_native_dispatch(struct process *p, const struct rmi_msg *m) {
         case RMI_OP_THREAD_CANCELLED:
             return self->native_slot &&
                    __atomic_load_n(&p->native[self->native_slot-1].cancel, __ATOMIC_ACQUIRE);
+        case RMI_OP_THREAD_INIT_TLS: {
+            /* Only the current process's initial thread can install its TCB.
+             * The word at FS:0 is the user thread pointer in the static ABI.
+             * Neither it nor the user TLS template is followed by the kernel. */
+            if (self->native_slot || self->fs_base) return RMI_ERR_BUSY;
+            if (!a[0] || (a[0] & 15) || !user_range_ok(a[0], sizeof(uint64_t)) ||
+                a[1] || a[2] || a[3]) return RMI_ERR_INVAL;
+            uint64_t word;
+            if (copy_from_user(&word, a[0], sizeof(word)) || word != a[0]) return RMI_ERR_INVAL;
+            uint64_t f = spin_lock_irqsave(&p->native_lock);
+            self->fs_base = a[0];
+            wrmsr(MSR_IA32_FS_BASE, a[0]);
+            spin_unlock_irqrestore(&p->native_lock, f);
+            return RMI_OK;
+        }
         case RMI_OP_THREAD_TLS: return (long)self->fs_base;
         case RMI_OP_THREAD_SELF: return self->tid;
         case RMI_OP_FUTEX_WAIT:

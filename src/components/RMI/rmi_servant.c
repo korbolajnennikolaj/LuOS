@@ -4,6 +4,7 @@
 #include "drivers/GPU/gpu_dmaview.h"
 #include "drivers/GPU/gpu_core.h"
 #include "rmi_internal.h"
+#include "rmi_spaces.h"
 #include "components/Memory/heap.h"
 #include "components/logger.h"
 #include "kernel/proc/linux_abi.h"
@@ -301,6 +302,7 @@ void rmi_servant_detach(struct rmi_servant *srv) {
 
 void rmi_proc_exit_hook(struct process *p) {
     if (!p) return;
+    rmi_space_audio_on_exit(p);
     gpu_vk_scanout_drop(p->pid);
     gpu_scanout_drop(p->pid);
     rmi_stream_drop_process(p);

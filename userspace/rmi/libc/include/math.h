@@ -8,6 +8,18 @@
 extern "C" {
 #endif
 
+/* The native x86-64 SDK uses SSE2 floating evaluation. */
+#if __FLT_EVAL_METHOD__ == 2
+typedef long double float_t;
+typedef long double double_t;
+#elif __FLT_EVAL_METHOD__ == 1
+typedef double float_t;
+typedef double double_t;
+#else
+typedef float float_t;
+typedef double double_t;
+#endif
+
 #define HUGE_VAL (__builtin_huge_val())
 #define HUGE_VALF (__builtin_huge_valf())
 #define HUGE_VALL (__builtin_huge_vall())
@@ -38,6 +50,7 @@ double fdim(double x, double y);
 double floor(double x);
 double ceil(double x);
 double round(double x);
+long long llround(double x);
 double trunc(double x);
 double rint(double x);
 double nearbyint(double x);
@@ -71,6 +84,45 @@ int isinf(double x);
 int isfinite(double x);
 int signbit(double x);
 double nan(const char *tag);
+
+/* Native single-precision functions and scaled exponents. */
+float powf(float, float);
+float sinf(float);
+float cosf(float);
+float tanf(float);
+float asinf(float);
+float acosf(float);
+float atanf(float);
+float atan2f(float, float);
+void sincosf(float, float *, float *);
+float sqrtf(float);
+float floorf(float);
+float ceilf(float);
+float roundf(float);
+long lroundf(float);
+long lround(double);
+float fmodf(float, float);
+float expm1f(float);
+float logf(float);
+float fabsf(float);
+float ldexpf(float, int);
+float scalbnf(float, int);
+double scalbn(double, int);
+double remquo(double, double, int *);
+
+double acosh(double);
+double asinh(double);
+double atanh(double);
+float cbrtf(float);
+float expf(float);
+float fmaxf(float,float);
+float fminf(float,float);
+float frexpf(float,int *);
+float hypotf(float,float);
+float log10f(float);
+float log2f(float);
+float modff(float,float *);
+float sinhf(float);
 
 #ifdef __cplusplus
 }
