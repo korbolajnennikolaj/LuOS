@@ -22,7 +22,7 @@
  *                       | monitors  probe / on / mode WxH@Hz / move / clone    |
  *                       | light     panel backlight / DDC/CI luminance         |
  *                       | demos     kmscube flip / vkkmv offscreen z-buffer    |
- *                       | cpu path  boot fb + snapshot + restore, ESC aborts   |
+ *                       | cpu path  owned console scanout, ESC aborts          |
  *                       | watchdog  probe task 20 s / enum task 3 s, no hang   |
  *                       +====+----------------------+==========================+
  *                            |
@@ -147,6 +147,7 @@ struct gpu_client {
     uint8_t api;
     uint32_t seq;
     uint32_t tr_epoch;
+    bool owns_host_pin;
     uint8_t batch_open;
     uint16_t cmd_count;
     uint16_t payload_used;
@@ -189,6 +190,7 @@ static volatile int gpu_probe_live;
  * out probe remains live until its worker returns: never start a second driver
  * probe merely because the first one stopped responding. */
 static volatile int gpu_probe_control;
+static int gpu_monitor_probe_impl(int dev_idx, bool explicit_probe);
 
 static void gpu_probe_task(void *arg) {
     gpu_probe_job *j = arg;
@@ -204,6 +206,23 @@ static void gpu_probe_task(void *arg) {
     default:                result = lkpi_gpu_unbind_one(pci_name); break;
     }
     if (limine_video_is_headless()) limine_video_restore_firmware();
+    if (result >= 0) {
+        /* Enumerate candidate connectors inside the bounded probe worker,
+         * not on the shell thread or from a public render-target query.
+         * This discovers state, but never enables or modesets a head. */
+        gpu_core_refresh();
+        if (mode == GPU_PROBE_REINIT && result > 0) gpu_stack_on = true;
+        if (mode == GPU_PROBE_RESTART && r_bound > 0) gpu_stack_on = true;
+        if (mode == GPU_PROBE_BIND && result == 0) gpu_stack_on = true;
+        if (gpu_stack_started()) {
+            for (int i = 0; i < gpu_get_device_count(); ++i) {
+                struct gpu_device *d = gpu_get_device(i);
+                if (d && (d->flags & GPU_DEV_FLAG_BOUND) &&
+                    (d->flags & GPU_DEV_FLAG_MODESET) && strcmp(d->driver, "simpledrm") != 0)
+                    gpu_monitor_probe_impl(i, false);
+            }
+        }
+    }
     j->result = result;
     j->r_unbound = r_unbound;
     j->r_bound = r_bound;
@@ -228,12 +247,14 @@ static int gpu_probe_run(int mode, const char *pci_name, int timeout_ms,
         __atomic_store_n(&gpu_probe_control, 0, __ATOMIC_RELEASE);
         return GPU_ERR_BUSY;
     }
-    /* The ordinary init operation must not revoke a running render session.
-     * client_open_impl checks the same gate under gpu_client_lock. */
-    if (mode == GPU_PROBE_REINIT) {
+    /* Ordinary init cannot revoke any client. Forced reconfiguration can
+     * retire a native lease through its teardown hook, but not a kernel
+     * demo with live frame mappings. Admission and this check share a lock. */
+    {
         uint64_t flags = spin_lock_irqsave(&gpu_client_lock);
         bool used = false;
-        for (int i = 0; i <= GPU_MAX_CLIENTS; ++i) used |= gpu_clients[i].used;
+        for (int i = 0; i <= GPU_MAX_CLIENTS; ++i)
+            used |= gpu_clients[i].used && (mode == GPU_PROBE_REINIT || gpu_clients[i].owns_host_pin);
         spin_unlock_irqrestore(&gpu_client_lock, flags);
         if (used) {
             __atomic_store_n(&gpu_probe_control, 0, __ATOMIC_RELEASE);
@@ -271,12 +292,10 @@ static int gpu_probe_run(int mode, const char *pci_name, int timeout_ms,
     if (r != GPU_ERR_TIMEOUT) {
         if (unbound) *unbound = gpu_probe.r_unbound;
         if (bound) *bound = gpu_probe.r_bound;
-        gpu_core_refresh();
-        if (mode == GPU_PROBE_REINIT && r > 0) gpu_stack_on = true;
-        if (mode == GPU_PROBE_RESTART && r >= 0 && gpu_probe.r_bound > 0) gpu_stack_on = true;
-        if (mode == GPU_PROBE_BIND && r == 0) gpu_stack_on = true;
-        if ((mode == GPU_PROBE_REINIT || mode == GPU_PROBE_RESTART) && r >= 0 && gpu_stack_started())
-            mesa_prime_refresh();
+        /* Even a successful unbind or a reprobe that leaves no hardware
+         * must retire the old hardware route, not leave a stale ready host. */
+        if (r >= 0) mesa_prime_refresh();
+        else gpu_core_refresh();
     }
     __atomic_store_n(&gpu_probe_control, 0, __ATOMIC_RELEASE);
     return r;
@@ -623,8 +642,9 @@ static long kms_ioctl(int dev_idx, uint32_t cmd, void *karg, uint32_t size) {
     a.cmd = cmd;
     a.karg = karg ? karg : (void *)&dummy;
     a.size = karg ? size : (uint32_t)sizeof(dummy);
-    gpu_drm_ioctl(dev_idx, &a);
-    return a.ret;
+    int r = gpu_drm_ioctl(dev_idx, &a);
+    /* A lost file/device may fail before the driver writes the ioctl result. */
+    return r && !a.ret ? r : a.ret;
 }
 
 static int kms_set_master(int dev_idx) {
@@ -784,7 +804,7 @@ static uint32_t kms_pick_crtc(int dev_idx, gpu_monitor *mon) {
     return best;
 }
 
-int gpu_monitor_probe(int dev_idx) {
+static int gpu_monitor_probe_impl(int dev_idx, bool explicit_probe) {
     if (!gpu_stack_on) return GPU_ERR_NOT_STARTED;
     struct gpu_device *d = core_dev(dev_idx);
     if (!d) return GPU_ERR_NODEV;
@@ -804,8 +824,15 @@ int gpu_monitor_probe(int dev_idx) {
         bool still = false;
         for (int c = 0; c < n_conns; c++) if (conns[c] == m->connector_id) still = true;
         if (still) continue;
-        if (m->enabled) gpu_monitor_disable(i);
-        lkpi_console_hold_connector(d->primary_devt, m->connector_id, 0);
+        if (explicit_probe) {
+            if (m->enabled) gpu_monitor_disable(i);
+            lkpi_console_hold_connector(d->primary_devt, m->connector_id, 0);
+        } else if (m->enabled) {
+            /* Automatic route discovery cannot disable a managed output,
+             * steal DRM master, or release an explicit connector hold. */
+            m->connected = 0;
+            continue;
+        }
         if (i < gpu_mon_count - 1)
             memmove(&gpu_mons[i], &gpu_mons[i + 1], (size_t)(gpu_mon_count - i - 1) * sizeof(gpu_monitor));
         gpu_mon_count--;
@@ -834,6 +861,9 @@ int gpu_monitor_probe(int dev_idx) {
         if (modes_got > GPU_MON_MODES) modes_got = GPU_MON_MODES;
         gpu_monitor *m = &gpu_mons[slot];
         m->connected = conn.connection == GPU_DRM_CONN_CONNECTED;
+        /* Preserve the original managed mode index/timing when discovering
+         * routes automatically; a fresh enumeration may order them differently. */
+        if (!explicit_probe && m->enabled) { added++; continue; }
         m->encoder_id = conn.encoder_id;
         m->encoder_count = enc_got;
         m->mode_count = modes_got;
@@ -845,6 +875,10 @@ int gpu_monitor_probe(int dev_idx) {
     kfree(modes);
     LOG_INFO("gpu core: %d connector(s) read on %s", added, d->card);
     return GPU_OK;
+}
+
+int gpu_monitor_probe(int dev_idx) {
+    return gpu_monitor_probe_impl(dev_idx, true);
 }
 
 static void gpu_mons_forget(int dev_idx, uint32_t old_devt) {
@@ -1301,12 +1335,6 @@ int gpu_monitor_clone(int dst_idx, int src_idx) {
     return GPU_OK;
 }
 
-static bool cube_console_driver_only(int idx) {
-    const struct gpu_device *d = core_dev(idx);
-    if (!d) return false;
-    return strcmp(d->driver, "simpledrm") == 0;
-}
-
 static const gpu_drm_modeinfo_uapi *kms_mode_fit(gpu_monitor *m, uint32_t max_w, uint32_t max_h) {
     const gpu_drm_modeinfo_uapi *best = NULL;
     const gpu_drm_modeinfo_uapi *small = NULL;
@@ -1323,33 +1351,37 @@ static const gpu_drm_modeinfo_uapi *kms_mode_fit(gpu_monitor *m, uint32_t max_w,
     return best ? best : small;
 }
 
+static int claim_console_scanout(gpu_present *p, uint32_t *width, uint32_t *height) {
+    switch (limine_video_claim_scanout(&p->software_claim, width, height)) {
+    case LIMINE_SCANOUT_OK: return GPU_OK;
+    case LIMINE_SCANOUT_BUSY: return GPU_ERR_BUSY;
+    default: return GPU_ERR_UNSUPPORTED;
+    }
+}
+
 int gpu_present_open(gpu_present *p, const gpu_cube_opts *opts, uint32_t want_w, uint32_t want_h) {
     memset(p, 0, sizeof(*p));
     gpu_core_refresh();
     int dev = opts->dev_idx;
     if (dev < 0) {
-        for (int i = 0; i < gpu_get_device_count(); i++) {
-            struct gpu_device *d = gpu_get_device(i);
-            if (d && (d->flags & GPU_DEV_FLAG_BOUND) && (d->flags & GPU_DEV_FLAG_MODESET) &&
-                !cube_console_driver_only(i)) {
-                dev = i;
-                break;
-            }
-        }
+        dev = mesa_host_device(); /* same pinned host as the issuing client */
+        if (dev == GPU_SOFTWARE_DEVICE) dev = -1;
     }
     if (dev < 0) {
-        uint8_t *fbp;
-        uint32_t w, h, pitch;
-        if (!limine_video_fb_info(&fbp, &w, &h, &pitch) || w < 64 || h < 64) return GPU_ERR_NOT_STARTED;
+        if (opts->connector >= 0) return GPU_ERR_NODEV;
+        uint32_t w, h;
+        int r = claim_console_scanout(p, &w, &h);
+        if (r) return r;
+        if (w < 64 || h < 64) {
+            limine_video_release_scanout(p->software_claim);
+            p->software_claim = 0;
+            return GPU_ERR_UNSUPPORTED;
+        }
         p->kms = false;
         p->width = want_w && want_w < w ? want_w : w;
         p->height = want_h && want_h < h ? want_h : h;
         if (p->width > 1920) p->width = 1920;
         if (p->height > 1080) p->height = 1080;
-        p->pitch = pitch;
-        p->pixels = (uint32_t *)fbp;
-        p->snapshot = kmalloc((size_t)h * pitch);
-        if (p->snapshot) memcpy(p->snapshot, fbp, (size_t)h * pitch);
         return GPU_OK;
     }
 
@@ -1362,14 +1394,14 @@ int gpu_present_open(gpu_present *p, const gpu_cube_opts *opts, uint32_t want_w,
     if (mon < 0) {
         for (int i = 0; i < gpu_monitor_count(); i++) {
             const gpu_monitor *m = gpu_monitor_get(i);
-            if (m && m->connected && m->mode_count) { mon = i; break; }
+            if (m && m->dev_idx == dev && m->connected && !m->cloned && m->mode_count) { mon = i; break; }
         }
     }
     if (mon < 0 || mon >= gpu_monitor_count()) return GPU_ERR_NODEV;
     p->mon_idx = mon;
     gpu_monitor *m = &gpu_mons[mon];
-    if (!m->mode_count) return GPU_ERR_NODEV;
-    bool keep = m->enabled && m->mode_current >= 0 && m->fb_id && m->crtc_id;
+    if (m->dev_idx != dev || !m->connected || m->cloned || !m->mode_count) return GPU_ERR_NODEV;
+    bool keep = m->enabled && m->mode_current >= 0 && m->mode_current < m->mode_count && m->fb_id && m->crtc_id;
     const gpu_drm_modeinfo_uapi *mode = keep ? &m->modes[m->mode_current] : &m->modes[0];
     bool asked = false;
     if (opts->width && opts->height) {
@@ -1393,8 +1425,10 @@ int gpu_present_open(gpu_present *p, const gpu_cube_opts *opts, uint32_t want_w,
     p->width = w;
     p->height = h;
 
-    long sm = kms_set_master(dev);
-    if (sm) LOG_WARNING("gpu core: SET_MASTER on %s failed (%ld), present may be rejected", d->card, sm);
+    /* A demo is not an explicit monitor-management command: never evict a
+     * master to run it. Return contention before allocating framebuffer IDs. */
+    long sm = kms_ioctl(dev, GPU_DRM_IO(0x1e), NULL, 0);
+    if (sm) return sm == GPU_DRM_ERR_BUSY ? GPU_ERR_BUSY : GPU_ERR_DRM;
     kms_fb fbs[2];
     int fr = kms_fb_create(dev, mode->hdisplay, mode->vdisplay, &fbs[0]);
     if (!fr) {
@@ -1404,6 +1438,7 @@ int gpu_present_open(gpu_present *p, const gpu_cube_opts *opts, uint32_t want_w,
     if (fr) {
         LOG_WARNING("gpu core: dumb/ADD_FB %ux%u on %s failed (%d)", mode->hdisplay, mode->vdisplay,
                     d->card, fr);
+        kms_drop_master(dev);
         return GPU_ERR_DRM;
     }
     p->fb_id[0] = fbs[0].fb_id;
@@ -1433,6 +1468,7 @@ int gpu_present_open(gpu_present *p, const gpu_cube_opts *opts, uint32_t want_w,
         LOG_WARNING("gpu core: no CRTC on %s for connector %s", d->card, m->name);
         kms_fb_destroy(dev, &fbs[1]);
         kms_fb_destroy(dev, &fbs[0]);
+        kms_drop_master(dev);
         return GPU_ERR_DRM;
     }
     p->crtc_id = crtc;
@@ -1452,6 +1488,7 @@ int gpu_present_open(gpu_present *p, const gpu_cube_opts *opts, uint32_t want_w,
                     mode->hdisplay, mode->vdisplay, d->card, crtc, sr);
         kms_fb_destroy(dev, &fbs[1]);
         kms_fb_destroy(dev, &fbs[0]);
+        kms_drop_master(dev);
         return GPU_ERR_DRM;
     }
 
@@ -1487,11 +1524,8 @@ int gpu_present_frame(gpu_present *p, const uint32_t *rgba, uint32_t w, uint32_t
     if (h > p->height) h = p->height;
     if (!rgba || !w || !h) return GPU_ERR_PARAM;
     if (!p->kms) {
-        uint32_t *dst = p->pixels;
-        for (uint32_t y = 0; y < h; y++)
-            kms_blit_frame_row(dst + (size_t)y * (p->pitch / 4), rgba + (size_t)y * src_w, w, p->src_bgra);
-        limine_video_announce_damage();
-        return GPU_OK;
+        return limine_video_present_pixels(p->software_claim, rgba, w, h, src_w,
+                                           p->src_bgra, false) ? GPU_OK : GPU_ERR_STATE;
     }
     if (p->can_flip) {
         uint32_t back = p->cur ^ 1;
@@ -1578,33 +1612,74 @@ int gpu_present_lease_alive(gpu_present *p) {
     return c.fb_id == p->lease_front || (p->lease_pending && c.fb_id == p->lease_pending);
 }
 
+/* A native presentation can borrow an already active LuOS-managed FB or the
+ * existing DRM console's FB, never an unrelated client's FB. Do not mutate
+ * the monitor table: console buffers belong to the DRM console, not to
+ * gpu_monitor_disable()/gpu_drm_close(). */
+static int lease_target_once(int dev, int mon, gpu_present *p) {
+    const gpu_monitor *m = gpu_monitor_get(mon);
+    struct gpu_device *d = gpu_get_device(dev);
+    if (!d || !(d->flags & GPU_DEV_FLAG_BOUND) || !(d->flags & GPU_DEV_FLAG_MODESET) ||
+        !m || m->dev_idx != dev || !m->connected || m->cloned) return GPU_ERR_UNSUPPORTED;
+    p->dev_idx = dev;
+    p->mon_idx = mon;
+    p->connector_id = m->connector_id;
+    if (m->enabled) {
+        if (!m->fb_id || !m->crtc_id || m->mode_current < 0 || m->mode_current >= m->mode_count)
+            return GPU_ERR_UNSUPPORTED;
+        p->crtc_id = m->crtc_id;
+        p->lease_orig = m->fb_id;
+        p->fb_w = m->modes[m->mode_current].hdisplay;
+        p->fb_h = m->modes[m->mode_current].vdisplay;
+    } else {
+        int found = lkpi_console_route(d->primary_devt, m->connector_id, &p->crtc_id,
+                                       &p->lease_orig, &p->fb_w, &p->fb_h);
+        if (found <= 0) return found < 0 ? GPU_ERR_BUSY : GPU_ERR_UNSUPPORTED;
+    }
+    p->lease_front = p->lease_orig;
+    return p->crtc_id && p->lease_orig && p->fb_w && p->fb_h &&
+           p->fb_w <= 4096 && p->fb_h <= 2160 ? GPU_OK : GPU_ERR_UNSUPPORTED;
+}
+
+static int lease_target(int dev, int mon, gpu_present *p) {
+    /* The console flusher briefly takes its metadata lock every 16ms.
+     * Ordinary contention must not make an application without retries fail
+     * at random. No lock is held here; each attempt rechecks the full hint. */
+    int r=GPU_ERR_BUSY;
+    for (unsigned attempt=0;attempt<10 && r==GPU_ERR_BUSY;attempt++) {
+        r=lease_target_once(dev,mon,p);
+        if (r==GPU_ERR_BUSY && attempt<9) scheduler_sleep_ms(2);
+    }
+    return r;
+}
+
+int gpu_monitor_lease_target(int dev, int mon) {
+    gpu_present hint = {0};
+    return lease_target(dev, mon, &hint);
+}
+
 int gpu_present_lease_open(gpu_present *p, int dev, int mon) {
     memset(p, 0, sizeof(*p));
-    if (__atomic_load_n(&gpu_probe_live, __ATOMIC_ACQUIRE)) return GPU_ERR_BUSY;
+    if (__atomic_load_n(&gpu_probe_live, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&gpu_probe_control, __ATOMIC_ACQUIRE)) return GPU_ERR_BUSY;
     if (dev == -1 && mon == -1) {
         uint32_t w=0,h=0;
-        p->software_claim=limine_video_claim_scanout(&w,&h);
-        if (!p->software_claim) return GPU_ERR_BUSY;
+        int r = claim_console_scanout(p, &w, &h);
+        if (r) return r;
         p->software=true; p->dev_idx=GPU_SOFTWARE_DEVICE; p->mon_idx=-1;
         p->fb_w=p->width=w>1920?1920:w;
         p->fb_h=p->height=h>1080?1080:h;
         return GPU_OK;
     }
-    const gpu_monitor *m = gpu_monitor_get(mon);
+    int target = lease_target(dev, mon, p);
+    if (target) return target;
     struct gpu_device *d = gpu_get_device(dev);
-    if (!d || !m || m->dev_idx != dev || !m->enabled || !m->connected || m->cloned ||
-        !m->fb_id || !m->crtc_id || m->mode_current < 0 || m->mode_current >= m->mode_count)
-        return GPU_ERR_UNSUPPORTED;
-    p->dev_idx = dev;
-    p->crtc_id = m->crtc_id;
-    p->connector_id = m->connector_id;
-    p->lease_front = p->lease_orig = m->fb_id;
-    p->fb_w = m->modes[m->mode_current].hdisplay;
-    p->fb_h = m->modes[m->mode_current].vdisplay;
-    if (!p->fb_w || !p->fb_h || p->fb_w > 4096 || p->fb_h > 2160) return GPU_ERR_UNSUPPORTED;
+    if (!d) return GPU_ERR_NODEV;
     if (lkpi_gpu_open_dev(d->primary_devt, 2 | 04000 /* RDWR | NONBLOCK */, &p->lease_card))
         return GPU_ERR_DRM;
-    /* A native lease must not evict a DRM master, change a mode, or release a console hold. */
+    /* A native lease must not evict a DRM master, change a mode, or release a console hold.
+     * Revalidate the route after acquiring master; a retargeted console or
+     * a head taken by another client after the query must not be used. */
     gpu_drm_crtc_uapi c = {.crtc_id = p->crtc_id};
     if (lkpi_gpu_ioctl(p->lease_card, GPU_DRM_IO(0x1e), NULL) ||
         lkpi_gpu_ioctl(p->lease_card, GPU_DRM_IOC_GETCRTC, &c) || !c.mode_valid || c.x || c.y ||
@@ -1656,7 +1731,7 @@ int gpu_present_lease_close(gpu_present *p) {
     if (!r && p->lease_orig != p->lease_front) r = lease_flip(p, p->lease_orig);
     if (r && gpu_present_lease_alive(p)) {
         /* Event lost or page-flip unsupported when restoring. Restore ONLY
-         * the original LuOS FB and unchanged route; never SETCRTC a frame. */
+         * the original LuOS/DRM-console FB and unchanged route; never SETCRTC a frame. */
         gpu_drm_crtc_uapi c = {.crtc_id = p->crtc_id};
         if (!lkpi_gpu_ioctl(p->lease_card, GPU_DRM_IOC_GETCRTC, &c) && c.mode_valid &&
             (c.fb_id == p->lease_front || (p->lease_pending && c.fb_id == p->lease_pending))) {
@@ -1860,21 +1935,16 @@ void gpu_present_zc_reset(gpu_present *p) {
 
 void gpu_present_close(gpu_present *p) {
     if (!p->kms) {
-        if (p->snapshot && p->pixels) {
-            uint8_t *fbp;
-            uint32_t w, h, pitch;
-            if (limine_video_fb_info(&fbp, &w, &h, &pitch))
-                memcpy(fbp, p->snapshot, (size_t)h * pitch);
-            limine_video_announce_damage();
-            kfree(p->snapshot);
-        }
+        limine_video_release_scanout(p->software_claim);
+        p->software_claim = 0;
         return;
     }
     int dev = p->dev_idx;
     gpu_monitor *m = NULL;
     if (p->restore_mon && p->mon_idx >= 0 && p->mon_idx < gpu_mon_count) {
         m = &gpu_mons[p->mon_idx];
-        if (!m->enabled || !m->fb_id || !m->crtc_id || m->mode_current < 0 || m->dev_idx != dev) m = NULL;
+        if (!m->enabled || !m->fb_id || !m->crtc_id || m->mode_current < 0 || m->mode_current >= m->mode_count || m->dev_idx != dev ||
+            m->connector_id != p->connector_id) m = NULL;
     }
     if (m) {
         gpu_drm_crtc_uapi set;
@@ -1885,7 +1955,7 @@ void gpu_present_close(gpu_present *p) {
         set.count_connectors = 1;
         set.mode_valid = 1;
         set.mode = m->modes[m->mode_current];
-        kms_set_master(dev);
+        /* This file already holds master, or restoration must fail closed. */
         long r = kms_ioctl(dev, GPU_DRM_IOC_SETCRTC, &set, sizeof(set));
         if (r) LOG_WARNING("present: restoring %s %ux%u failed (%ld)", m->name, set.mode.hdisplay,
                            set.mode.vdisplay, r);
@@ -1909,16 +1979,12 @@ void gpu_present_close(gpu_present *p) {
 }
 
 int gpu_kmscube_run(const gpu_cube_opts *opts, uint32_t *frames_out, uint32_t *fps_out) {
-    int m = mesa_start();
-    if (m != GPU_OK) return m;
     int r = gpu_gl_cube_run(opts, frames_out, fps_out);
     if (r != GPU_OK) LOG_WARNING("kmscube(GL): real-GL path failed (%d) - check dmesg", r);
     return r;
 }
 
 int gpu_vkkmv_run(const gpu_cube_opts *opts, uint32_t *frames_out, uint32_t *fps_out) {
-    int m = mesa_start();
-    if (m != GPU_OK) return m;
     int r = gpu_vk_run(opts, frames_out, fps_out);
     if (r != GPU_OK) LOG_WARNING("vkkmv(Vulkan): real-VK path failed (%d) - check dmesg", r);
     return r;
@@ -2103,7 +2169,7 @@ int gpu_slot_publish(int dev_idx, uint32_t seq, uint32_t status) {
 /* The Mesa host shares one ordinary GL context across clients. Exclusive
  * reservation prevents unrelated batches from replacing bindings/objects. */
 static int exclusive_client = -1;
-static int client_open_impl(int dev_idx, uint8_t api, bool exclusive) {
+static int client_open_impl(int dev_idx, uint8_t api, bool exclusive, const uint32_t *pinned_epoch) {
     struct gpu_device *d = core_dev(dev_idx);
     bool software=dev_idx==GPU_SOFTWARE_DEVICE && exclusive && (api==GPU_API_OPENGL || api==GPU_API_VULKAN);
     if (!d && !software) return GPU_ERR_NODEV;
@@ -2125,6 +2191,10 @@ static int client_open_impl(int dev_idx, uint8_t api, bool exclusive) {
     gpu_clients[id].used = 1;
     gpu_clients[id].dev_idx = dev_idx;
     gpu_clients[id].api = api;
+    if (pinned_epoch) {
+        gpu_clients[id].tr_epoch = *pinned_epoch;
+        gpu_clients[id].owns_host_pin = true;
+    }
     spin_unlock_irqrestore(&gpu_client_lock, flags);
 
     if (api != GPU_API_NONE && !mesa_host_pid_get())
@@ -2140,23 +2210,42 @@ busy:
 }
 
 int gpu_client_open(int dev_idx, uint8_t api) {
-    return client_open_impl(dev_idx, api, false);
+    return client_open_impl(dev_idx, api, false, NULL);
 }
 int gpu_client_open_exclusive_api(int dev_idx,uint8_t api) {
     if (api!=GPU_API_NONE && api!=GPU_API_OPENGL && api!=GPU_API_VULKAN) return GPU_ERR_PARAM;
-    return client_open_impl(dev_idx,api,true);
+    return client_open_impl(dev_idx, api, true, NULL);
 }
 int gpu_client_open_exclusive(int dev_idx) {
-    return client_open_impl(dev_idx, GPU_API_OPENGL, true);
+    return client_open_impl(dev_idx, GPU_API_OPENGL, true, NULL);
+}
+
+/* The single Mesa process executes stateful GL/VK batches. Keep its actual
+ * translator ring and epoch together. Do not make the software sentinel a
+ * valid raw/nonexclusive client ID, or relax the scanout ownership gate. */
+int gpu_mesa_client_open(int requested_dev, uint8_t api) {
+    if (api != GPU_API_OPENGL && api != GPU_API_VULKAN) return GPU_ERR_PARAM;
+    if (requested_dev < -1 || requested_dev >= GPU_DEVICE_MAX) return GPU_ERR_NODEV;
+    int r = mesa_start();
+    if (r != GPU_OK) return r;
+    uint32_t epoch;
+    if (!mesa_pin_host(&epoch)) return mesa_ready() ? GPU_ERR_BUSY : GPU_ERR_NO_TRANSLATOR;
+    int dev = mesa_host_device();
+    if (requested_dev >= 0 && dev != requested_dev) r = GPU_ERR_NODEV;
+    else r = client_open_impl(dev, api, true, &epoch);
+    if (r < 0) mesa_unpin_host();
+    return r;
 }
 
 int gpu_client_close(int client_id) {
     struct gpu_client *c = client_get(client_id);
     if (!c) return GPU_ERR_PARAM;
     uint64_t flags = spin_lock_irqsave(&gpu_client_lock);
+    bool unpin = c->owns_host_pin;
     if (exclusive_client == client_id) exclusive_client = -1;
     memset(c, 0, sizeof(*c));
     spin_unlock_irqrestore(&gpu_client_lock, flags);
+    if (unpin) mesa_unpin_host();
     return GPU_OK;
 }
 

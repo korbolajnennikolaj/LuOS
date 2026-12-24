@@ -81,11 +81,52 @@ static int mesa_walk_trace;
 
 static volatile bool mesa_failed_v;
 static volatile int mesa_prime_sel = MESA_PRIME_AUTO;
-static int mesa_prime_resolved = MESA_PRIME_LLVM;
-static volatile uint32_t mesa_prime_gen;
+/* Low word is the resolved PRIME slot (0 == LLVM); high word is the
+ * selection generation. Publish only a fully resolved route, in one store. */
+static uint64_t mesa_prime_state;
+/* Policy mutation and publication share mesa_host_proc_lock. Resolve outside
+ * the spinlock: enumeration may sleep. A stale policy calculation is discarded. */
+static uint64_t mesa_policy_revision, mesa_policy_applied, mesa_policy_reprobe;
 static volatile uint32_t mesa_host_gen;
+static uint64_t mesa_host_serial,mesa_host_policy_revision;
+static bool mesa_host_retiring;
+
+static uint64_t mesa_prime_snapshot(void) {
+    return __atomic_load_n(&mesa_prime_state, __ATOMIC_ACQUIRE);
+}
+static int mesa_prime_snapshot_card(uint64_t state) { return (int)(uint32_t)state; }
+static uint32_t mesa_prime_snapshot_gen(uint64_t state) { return (uint32_t)(state >> 32); }
+/* Caller holds mesa_host_proc_lock. Never publish an intermediate candidate. */
+static uint64_t mesa_prime_publish_locked(int resolved, bool force_generation) {
+    uint64_t state=mesa_prime_snapshot();
+    if (force_generation || mesa_prime_snapshot_card(state)!=resolved) {
+        state=((uint64_t)(mesa_prime_snapshot_gen(state)+1u)<<32)|(uint32_t)resolved;
+        __atomic_store_n(&mesa_prime_state,state,__ATOMIC_RELEASE);
+    }
+    return state;
+}
 static volatile int mesa_prime_boot_fails;
 static int mesa_rejected_card;
+/* Called under the host/policy lock. A stale launch is not a failure of the
+ * newly requested policy, even if it happens to select the same card. */
+static int mesa_prime_note_exit_locked(int card, uint32_t gen, uint64_t revision, bool booted) {
+    uint64_t selected=mesa_prime_snapshot();
+    int fails=0;
+    if (mesa_prime_snapshot_card(selected)==card && mesa_prime_snapshot_gen(selected)==gen &&
+        mesa_policy_revision==mesa_policy_applied && mesa_policy_revision==revision) {
+        if (!booted && card>0) {
+            fails=++mesa_prime_boot_fails;
+            if (fails>=2) {
+                mesa_rejected_card=card;
+                ++mesa_policy_revision;
+                mesa_prime_publish_locked(MESA_PRIME_LLVM,false);
+                mesa_policy_applied=mesa_policy_revision;
+                mesa_prime_boot_fails=0;
+            }
+        } else if (booted) mesa_prime_boot_fails=0;
+    }
+    return fails;
+}
 static volatile uint32_t mesa_epoch;
 static char mesa_env[MESA_HOST_ENV_MAX];
 static struct mesa_host_info mesa_info_v;
@@ -96,6 +137,7 @@ static uint32_t mesa_next_frame_seq(void) {
     return seq;
 }
 static volatile int mesa_host_card;
+static char mesa_host_drm_node[16],mesa_host_driver[24];
 static int host_pinned;
 static uint64_t mesa_boot_rets[MESA_MAX_CALLS];
 static volatile uint32_t mesa_boot_nrets;
@@ -936,22 +978,16 @@ static bool mesa_emit_bootstrap(struct mesa_build *b) {
     uint32_t rsv;
     uint32_t dpy_ret;
 
-    if (mesa_prime_resolved == MESA_PRIME_LLVM) {
+    if (mesa_host_card == MESA_PRIME_LLVM) {
         a[0] = 0x31DD; a[1] = 0; a[2] = 0xFFFE;
         if (!mesa_bcall(b, "eglGetPlatformDisplay", 3, a,
                         (const uint8_t[]){MESA_ACLS_INT, MESA_ACLS_INT, MESA_ACLS_PTR}, 0))
             return false;
         dpy_ret = 0;
     } else {
-        char node[24] = "";
-        if (mesa_prime_resolved >= 1) {
-            struct gpu_device *pd = gpu_get_device(mesa_prime_resolved - 1);
-            if (pd && pd->render[0])
-                snprintf(node, sizeof(node), "/dev/dri/%s", pd->render);
-            else if (pd && pd->card[0])
-                snprintf(node, sizeof(node), "/dev/dri/%s", pd->card);
-        }
-        if (!node[0]) snprintf(node, sizeof(node), "/dev/dri/renderD128");
+        char node[32];
+        if (!mesa_host_drm_node[0]) return false;
+        snprintf(node,sizeof(node),"/dev/dri/%s",mesa_host_drm_node);
         uint32_t path_off = mb_put(b, node, (uint32_t)strlen(node) + 1);
         a[0] = path_off; a[1] = 0x80002;
         if (!mesa_bcall(b, "open", 2, a, (const uint8_t[]){MESA_ACLS_PTR, MESA_ACLS_INT}, 0))
@@ -1042,7 +1078,7 @@ static void mesa_bootstrap_push(void) {
 #define MESA_ICD(name) "/usr/share/vulkan/icd.d/" name "_icd.x86_64.json:/usr/share/vulkan/icd.d/" name "_icd.json:"
 #define MESA_ICD_LVP "/usr/share/vulkan/icd.d/lvp_icd.x86_64.json:/usr/share/vulkan/icd.d/lvp_icd.json"
 
-static const char *mesa_vk_icds(void) {
+static const char *mesa_vk_icds(const char *driver) {
     static const struct {
         const char *driver;
         const char *icds;
@@ -1053,15 +1089,17 @@ static const char *mesa_vk_icds(void) {
         {"nouveau", MESA_ICD("nouveau") MESA_ICD_LVP},
         {"virtio_gpu", MESA_ICD("virtio") MESA_ICD_LVP},
     };
-    struct gpu_device *d = mesa_prime_resolved > 0 ? gpu_get_device(mesa_prime_resolved - 1) : NULL;
-    for (size_t i = 0; d && i < sizeof(map) / sizeof(map[0]); i++)
-        if (strcmp(d->driver, map[i].driver) == 0) return map[i].icds;
+    for (size_t i=0;i<sizeof(map)/sizeof(map[0]);i++)
+        if (strcmp(driver,map[i].driver)==0) return map[i].icds;
     return MESA_ICD("radeon") MESA_ICD("intel") MESA_ICD("intel_hasvk") MESA_ICD("nouveau") MESA_ICD("virtio")
         MESA_ICD_LVP;
 }
 
 static void mesa_host_task(void *arg) {
     (void)arg;
+    const int card=mesa_host_card;
+    const uint32_t gen=mesa_host_gen;
+    const uint64_t revision=mesa_host_policy_revision;
     const char *argv[2] = {MESA_HOST_BIN, NULL};
     const char *env[12];
     int e = 0;
@@ -1075,7 +1113,7 @@ static void mesa_host_task(void *arg) {
     n += snprintf(env_buf + n, sizeof(env_buf) - n, "%c", 0);
     n += snprintf(env_buf + n, sizeof(env_buf) - n, "MESA_SHADER_CACHE_DISABLE=true");
     n += snprintf(env_buf + n, sizeof(env_buf) - n, "%c", 0);
-    if (mesa_prime_resolved == MESA_PRIME_LLVM) {
+    if (card == MESA_PRIME_LLVM) {
         n += snprintf(env_buf + n, sizeof(env_buf) - n,
                       "MESA_LOADER_DRIVER_OVERRIDE=llvmpipe");
         n += snprintf(env_buf + n, sizeof(env_buf) - n, "%c", 0);
@@ -1085,11 +1123,11 @@ static void mesa_host_task(void *arg) {
         n += snprintf(env_buf + n, sizeof(env_buf) - n, "GALLIUM_DRIVER=llvmpipe");
         n += snprintf(env_buf + n, sizeof(env_buf) - n, "%c", 0);
     } else {
-        n += snprintf(env_buf + n, sizeof(env_buf) - n, "VK_DRIVER_FILES=%s", mesa_vk_icds());
+        n += snprintf(env_buf + n, sizeof(env_buf) - n, "VK_DRIVER_FILES=%s", mesa_vk_icds(mesa_host_driver));
         n += snprintf(env_buf + n, sizeof(env_buf) - n, "%c", 0);
     }
     n += snprintf(env_buf + n, sizeof(env_buf) - n, "LIBGL_ALWAYS_SOFTWARE=%d",
-                  mesa_prime_resolved == MESA_PRIME_LLVM ? 1 : 0);
+                  card == MESA_PRIME_LLVM ? 1 : 0);
     n += snprintf(env_buf + n, sizeof(env_buf) - n, "%c", 0);
     for (int i = 0; i < n; i++) {
         if (env_buf[i] == 1) env_buf[i] = 0;
@@ -1100,38 +1138,39 @@ static void mesa_host_task(void *arg) {
         pos += (int)strlen(&env_buf[pos]) + 1;
     }
     env[e] = NULL;
-    strncpy(mesa_env, mesa_prime_resolved == MESA_PRIME_LLVM ? "llvmpipe (LLVM)" : "card GBM",
+    strncpy(mesa_env, card == MESA_PRIME_LLVM ? "llvmpipe (LLVM)" : "card GBM",
             sizeof(mesa_env) - 1);
 
     struct process *p = NULL;
-    mesa_host_gen = mesa_prime_gen;
     mesa_info_v.gl_ok=mesa_info_v.vk_ok=0;
-    mesa_host_card = mesa_prime_resolved;
     mesa_boot_nrets = 0;
     int pid = proc_spawn_abi(MESA_HOST_BIN, 1, argv, e, env, PROC_ABI_LINUX, &p);
     if (pid < 0) {
         LOG_WARNING("mesa: host spawn failed (%d) - GL/Vulkan batches queue up", pid);
+        uint64_t f=spin_lock_irqsave(&mesa_host_proc_lock);
         mesa_failed_v = true;
         mesa_host_starting = 0;
+        spin_unlock_irqrestore(&mesa_host_proc_lock,f);
         return;
     }
     uint64_t pflags = spin_lock_irqsave(&mesa_host_proc_lock);
     mesa_host_proc = p;
-    spin_unlock_irqrestore(&mesa_host_proc_lock, pflags);
     mesa_host_pid = pid;
     mesa_host_starting = 0;
+    spin_unlock_irqrestore(&mesa_host_proc_lock, pflags);
     LOG_INFO("mesa: host process pid %d (%s)", pid, mesa_env);
     int status = 0;
     proc_wait(p, &status);
     pflags = spin_lock_irqsave(&mesa_host_proc_lock);
     mesa_host_proc = NULL;
+    bool booted = mesa_boot_done;
+    mesa_boot_done = false;
+    mesa_host_retiring = true; /* do not allow a new host to reuse our frame state */
+    mesa_host_pid = 0;
     spin_unlock_irqrestore(&mesa_host_proc_lock, pflags);
     proc_put(p);
-    bool booted = mesa_boot_done;
-    mesa_host_pid = 0;
-    if (mesa_attached) gpu_translator_detach(mesa_host_card>0?mesa_host_card-1:GPU_SOFTWARE_DEVICE);
+    if (mesa_attached) gpu_translator_detach(card>0?card-1:GPU_SOFTWARE_DEVICE);
     mesa_attached = false;
-    mesa_boot_done = false;
     mesa_info_v.gl_ok=mesa_info_v.vk_ok=0;
     uint32_t dead_epoch = __atomic_fetch_add(&mesa_epoch, 1, __ATOMIC_ACQ_REL);
 
@@ -1153,32 +1192,23 @@ static void mesa_host_task(void *arg) {
     mesa_boot_nrets = 0;
     (void)mesa_dcr_publish(0, dead_epoch, 1, NULL, 0, NULL, 0);
 
+    pflags=spin_lock_irqsave(&mesa_host_proc_lock);
+    int fails=mesa_prime_note_exit_locked(card,gen,revision,booted);
+    mesa_host_retiring=false;
+    spin_unlock_irqrestore(&mesa_host_proc_lock,pflags);
     if (!booted) {
-        if (mesa_host_card>0 && mesa_host_card==mesa_prime_resolved) {
-            int fails = ++mesa_prime_boot_fails;
-            if (fails >= 2) {
-                LOG_WARNING("mesa: card PRIME host died before boot %d time(s) - falling back to llvmpipe",
-                            fails);
-                mesa_rejected_card=mesa_host_card;
-                mesa_prime_resolved = MESA_PRIME_LLVM;
-                mesa_prime_gen++;
-                mesa_prime_boot_fails = 0;
-            } else {
-                LOG_WARNING("mesa: card PRIME host died before boot (status %d), retry on next use", status);
-            }
-        }
-        LOG_WARNING("mesa: host process exited before boot (status %d)", status);
-    } else {
-        mesa_prime_boot_fails = 0;
-        LOG_WARNING("mesa: host process exited (status %d)", status);
-    }
+        if (fails>=2) LOG_WARNING("mesa: card PRIME host died before boot %d time(s) - falling back to llvmpipe",fails);
+        else if (fails) LOG_WARNING("mesa: card PRIME host died before boot (status %d), retry on next use",status);
+        LOG_WARNING("mesa: host process exited before boot (status %d)",status);
+    } else LOG_WARNING("mesa: host process exited (status %d)",status);
 }
 
 /* While retained GBM/EGL handles exist, don't launch a replacement host
  * into which those numeric values could accidentally be replayed. */
 bool mesa_pin_host(uint32_t *epoch) {
     uint64_t f = spin_lock_irqsave(&mesa_host_proc_lock);
-    bool ok = !host_pinned && mesa_host_proc && !mesa_host_starting && mesa_ready();
+    bool ok = !host_pinned && mesa_host_proc && !mesa_host_starting && !mesa_host_retiring && mesa_ready() &&
+              mesa_policy_revision==mesa_policy_applied && mesa_host_gen==mesa_prime_snapshot_gen(mesa_prime_snapshot());
     if (ok) { host_pinned = 1; *epoch = mesa_epoch_get(); }
     spin_unlock_irqrestore(&mesa_host_proc_lock, f);
     return ok;
@@ -1188,70 +1218,107 @@ void mesa_unpin_host(void) {
     host_pinned = 0;
     spin_unlock_irqrestore(&mesa_host_proc_lock, f);
 }
-int mesa_start_async(void) {
-    uint64_t f = spin_lock_irqsave(&mesa_host_proc_lock);
-    if (host_pinned) {
-        spin_unlock_irqrestore(&mesa_host_proc_lock, f);
+static int mesa_start_async_impl(bool retry_failed, uint64_t *serial) {
+    uint64_t f=spin_lock_irqsave(&mesa_host_proc_lock);
+    if (host_pinned || mesa_host_pid || mesa_host_starting || mesa_host_retiring ||
+        mesa_policy_revision!=mesa_policy_applied) {
+        spin_unlock_irqrestore(&mesa_host_proc_lock,f);
         return GPU_ERR_BUSY;
     }
-    if (mesa_host_pid || mesa_failed_v || mesa_host_starting) {
-        spin_unlock_irqrestore(&mesa_host_proc_lock, f);
-        return mesa_host_pid || mesa_host_starting ? GPU_ERR_BUSY : GPU_ERR_NO_TRANSLATOR;
+    if (mesa_failed_v && !retry_failed) {
+        spin_unlock_irqrestore(&mesa_host_proc_lock,f);
+        return GPU_ERR_NO_TRANSLATOR;
     }
-    mesa_host_starting = 1;
-    spin_unlock_irqrestore(&mesa_host_proc_lock, f);
-    struct task *t = task_create_ex("mesa-host", mesa_host_task, NULL, 2, -1, 64 * 1024);
+    if (mesa_host_serial==UINT64_MAX) {
+        spin_unlock_irqrestore(&mesa_host_proc_lock,f);
+        return GPU_ERR_UNSUPPORTED;
+    }
+    uint64_t route=mesa_prime_snapshot();
+    const int card=mesa_prime_snapshot_card(route);
+    mesa_host_drm_node[0]=mesa_host_driver[0]=0;
+    if (card>0) {
+        struct gpu_device *d=gpu_get_device(card-1);
+        if (!d || !(d->flags&GPU_DEV_FLAG_BOUND) || (!d->render[0] && !d->card[0])) {
+            spin_unlock_irqrestore(&mesa_host_proc_lock,f);
+            return GPU_ERR_NODEV;
+        }
+        strncpy(mesa_host_drm_node,d->render[0]?d->render:d->card,sizeof(mesa_host_drm_node)-1);
+        mesa_host_drm_node[sizeof(mesa_host_drm_node)-1]=0;
+        strncpy(mesa_host_driver,d->driver,sizeof(mesa_host_driver)-1);
+        mesa_host_driver[sizeof(mesa_host_driver)-1]=0;
+    }
+    mesa_host_card=card;
+    mesa_host_gen=mesa_prime_snapshot_gen(route);
+    mesa_host_policy_revision=mesa_policy_revision;
+    mesa_failed_v=false;
+    mesa_host_starting=1;
+    ++mesa_host_serial;
+    if (serial) *serial=mesa_host_serial;
+    spin_unlock_irqrestore(&mesa_host_proc_lock,f);
+    struct task *t=task_create_ex("mesa-host",mesa_host_task,NULL,2,-1,64*1024);
     if (!t) {
-        mesa_host_starting = 0;
+        f=spin_lock_irqsave(&mesa_host_proc_lock);
+        mesa_host_starting=0;
+        mesa_failed_v=true;
+        spin_unlock_irqrestore(&mesa_host_proc_lock,f);
         return GPU_ERR_NOMEM;
     }
     return GPU_OK;
 }
 
+int mesa_start_async(void) { return mesa_start_async_impl(false,NULL); }
+
 static int mesa_ensure_prime(void) {
-    int before = mesa_prime_resolved;
-    if (mesa_prime_sel == MESA_PRIME_AUTO) {
-        mesa_prime_resolved = MESA_PRIME_LLVM;
-        gpu_core_refresh();
-        for (int i = 0; i < gpu_get_device_count(); i++) {
-            struct gpu_device *d = gpu_get_device(i);
-            if (d && (d->flags & GPU_DEV_FLAG_BOUND) && strcmp(d->driver, "simpledrm") != 0 && i+1!=mesa_rejected_card) {
-                mesa_prime_resolved = i + 1;
-                break;
+    /* A policy change racing enum must recompute from the latest request.
+     * Never hold a spinlock while enumerating driver state. */
+    for (unsigned attempt=0;attempt<4;attempt++) {
+        uint64_t f=spin_lock_irqsave(&mesa_host_proc_lock);
+        const int sel=mesa_prime_sel,rejected=mesa_rejected_card;
+        const uint64_t revision=mesa_policy_revision;
+        spin_unlock_irqrestore(&mesa_host_proc_lock,f);
+        int resolved=MESA_PRIME_LLVM;
+        if (sel==MESA_PRIME_AUTO || sel>0) {
+            gpu_core_refresh();
+            int slot=0;
+            for (int i=0;i<gpu_get_device_count();i++) {
+                struct gpu_device *d=gpu_get_device(i);
+                if (!d || !(d->flags&GPU_DEV_FLAG_BOUND) || strcmp(d->driver,"simpledrm")==0) continue;
+                if (sel==MESA_PRIME_AUTO) {
+                    if (i+1!=rejected) {resolved=i+1;break;}
+                } else if (++slot==sel) {
+                    if (i+1!=rejected) resolved=i+1;
+                    break;
+                }
             }
         }
-    } else if (mesa_prime_sel > 0) {
-        int slot = 0;
-        mesa_prime_resolved = MESA_PRIME_LLVM;
-        gpu_core_refresh();
-        for (int i = 0; i < gpu_get_device_count(); i++) {
-            struct gpu_device *d = gpu_get_device(i);
-            if (!d || !(d->flags & GPU_DEV_FLAG_BOUND) || strcmp(d->driver, "simpledrm") == 0) continue;
-            if (++slot == mesa_prime_sel) {
-                if (i+1!=mesa_rejected_card) mesa_prime_resolved = i + 1;
-                break;
-            }
+        f=spin_lock_irqsave(&mesa_host_proc_lock);
+        if (revision!=mesa_policy_revision) {spin_unlock_irqrestore(&mesa_host_proc_lock,f);continue;}
+        uint64_t before=mesa_prime_snapshot();
+        /* Reprobe can replace the DRM device at the same registry index.
+         * Retire the corresponding hardware host even if its slot is unchanged. */
+        bool reprobed=mesa_policy_reprobe>mesa_policy_applied &&
+                      (resolved>0 || mesa_prime_snapshot_card(before)>0);
+        if (host_pinned && (reprobed || mesa_prime_snapshot_card(before)!=resolved)) {
+            spin_unlock_irqrestore(&mesa_host_proc_lock,f);
+            return GPU_ERR_BUSY;
         }
-        if (mesa_prime_resolved == MESA_PRIME_LLVM)
-            LOG_WARNING("mesa: PRIME slot %d no longer matches a bound card - using llvmpipe",
-                        mesa_prime_sel);
-    } else {
-        mesa_prime_resolved = mesa_prime_sel;
+        uint64_t after=mesa_prime_publish_locked(resolved,reprobed);
+        mesa_policy_applied=revision;
+        spin_unlock_irqrestore(&mesa_host_proc_lock,f);
+        if (sel>0 && resolved==MESA_PRIME_LLVM)
+            LOG_WARNING("mesa: PRIME slot %d is unavailable - using llvmpipe",sel);
+        if (after!=before) LOG_INFO("mesa: PRIME now %s (gen %u)",resolved==MESA_PRIME_LLVM?"llvmpipe":"card",mesa_prime_snapshot_gen(after));
+        return resolved;
     }
-    if (mesa_prime_resolved != before) {
-        mesa_prime_gen++;
-        LOG_INFO("mesa: PRIME now %s (gen %u)",
-                 mesa_prime_resolved == MESA_PRIME_LLVM ? "llvmpipe" : "card", mesa_prime_gen);
-    }
-    return mesa_prime_resolved;
+    return GPU_ERR_BUSY;
 }
 
 #define MESA_HOST_STALE_GRACE_MS 1500
 #define MESA_HOST_STALE_KILL_MS 10000
 
-static void mesa_host_kill(void) {
+static void mesa_host_kill(uint64_t serial) {
     uint64_t flags = spin_lock_irqsave(&mesa_host_proc_lock);
-    struct process *p = mesa_host_proc;
+    struct process *p = !serial || mesa_host_serial==serial ? mesa_host_proc : NULL;
     if (p) __atomic_add_fetch(&p->refs, 1, __ATOMIC_ACQ_REL);
     spin_unlock_irqrestore(&mesa_host_proc_lock, flags);
     if (!p) return;
@@ -1264,57 +1331,59 @@ void mesa_retire_pinned_host(void) {
     /* A failed resource-creating batch may have run before timing out.
      * Its process owns any handles we did not receive. No other GPU client
      * is admitted while the presentation owner retires this host. */
-    mesa_host_kill();
+    mesa_host_kill(0);
     for (unsigned i = 0; i < 500 && mesa_host_pid; ++i) scheduler_sleep_ms(2);
 }
 
 int mesa_start(void) {
-    if (mesa_host_pid) {
-        if (mesa_host_gen == mesa_prime_gen) {
-            uint64_t start=sys_monotonic_ns();
-            while (mesa_host_pid && !mesa_boot_done && !mesa_failed_v) {
-                if ((sys_monotonic_ns()-start)/1000000ULL>MESA_HOST_BOOT_MS) return GPU_ERR_TIMEOUT;
-                scheduler_sleep_ms(20);
+    const uint64_t start=sys_monotonic_ns();
+    uint64_t joined=0,stale=0,stale_at=0;
+    bool killed=false;
+    for (;;) {
+        uint64_t f=spin_lock_irqsave(&mesa_host_proc_lock);
+        const bool starting=mesa_host_starting,retiring=mesa_host_retiring,pinned=host_pinned;
+        const bool ready=mesa_ready(),failed=mesa_failed_v,pending=mesa_policy_revision!=mesa_policy_applied;
+        const int pid=mesa_host_pid;
+        const uint64_t serial=mesa_host_serial;
+        const uint32_t host_gen=mesa_host_gen,prime_gen=mesa_prime_snapshot_gen(mesa_prime_snapshot());
+        spin_unlock_irqrestore(&mesa_host_proc_lock,f);
+        const uint64_t now=sys_monotonic_ns();
+        if ((now-start)/1000000ULL>MESA_HOST_BOOT_MS) return GPU_ERR_TIMEOUT;
+        if (pending) {
+            if (pinned) return GPU_ERR_BUSY;
+            /* Help finish a pending policy after an interrupted refresh. */
+            int r=mesa_ensure_prime();
+            if (r<0 && r!=GPU_ERR_BUSY) return r;
+        } else if (pid || starting || retiring) {
+            if (host_gen==prime_gen) {
+                if (ready && !retiring && !starting) return GPU_OK;
+                if (failed && pid) {mesa_host_kill(serial);return GPU_ERR_NO_TRANSLATOR;}
+                /* A shell bootstrap already reserved a process but may not
+                 * have published its PID yet. Join it instead of returning BUSY. */
+                if (!retiring) joined=serial;
+            } else {
+                if (pinned) return GPU_ERR_BUSY;
+                joined=0;
+                if (stale!=serial) {stale=serial;stale_at=now;killed=false;}
+                uint64_t waited=(now-stale_at)/1000000ULL;
+                if (!killed && pid && waited>=MESA_HOST_STALE_GRACE_MS) {
+                    LOG_INFO("mesa: host pid %d belongs to PRIME gen %u (now %u) - restarting it",pid,host_gen,prime_gen);
+                    mesa_host_kill(serial);killed=true;
+                }
+                if (waited>=MESA_HOST_STALE_KILL_MS) return GPU_ERR_BUSY;
             }
-            if (mesa_failed_v && mesa_host_pid) mesa_host_kill();
-            return mesa_ready()?GPU_OK:GPU_ERR_NO_TRANSLATOR;
-        }
-        if (host_pinned) return GPU_ERR_BUSY;
-        uint64_t tw = sys_monotonic_ns();
-        bool killed = false;
-        while (mesa_host_pid) {
-            uint64_t waited = (sys_monotonic_ns() - tw) / 1000000ULL;
-            if (!killed && waited >= MESA_HOST_STALE_GRACE_MS) {
-                LOG_INFO("mesa: host pid %d belongs to PRIME gen %u (now %u) - restarting it",
-                         mesa_host_pid, mesa_host_gen, mesa_prime_gen);
-                mesa_host_kill();
-                killed = true;
+        } else {
+            if (joined && joined==serial) return GPU_ERR_NO_TRANSLATOR;
+            if (pinned) return GPU_ERR_BUSY;
+            int r=mesa_ensure_prime();
+            if (r<0 && r!=GPU_ERR_BUSY) return r;
+            if (r>=0) {
+                r=mesa_start_async_impl(true,&joined);
+                if (r!=GPU_OK && r!=GPU_ERR_BUSY) return r;
             }
-            if (waited >= MESA_HOST_STALE_KILL_MS) break;
-            scheduler_sleep_ms(20);
         }
-        if (mesa_host_pid) {
-            LOG_WARNING("mesa: stale host pid %d did not exit", mesa_host_pid);
-            return GPU_ERR_BUSY;
-        }
-    }
-    mesa_failed_v = false;
-    mesa_ensure_prime();
-    int r = mesa_start_async();
-    if (r) return r;
-    uint64_t t0 = sys_monotonic_ns();
-    while (!mesa_attached && !mesa_failed_v && (mesa_host_pid || mesa_host_starting)) {
         scheduler_sleep_ms(20);
-        if ((sys_monotonic_ns() - t0) / 1000000ULL > MESA_HOST_BOOT_MS) return GPU_ERR_TIMEOUT;
     }
-    if (!mesa_attached) return mesa_failed_v ? GPU_ERR_NO_TRANSLATOR : GPU_ERR_TIMEOUT;
-    t0 = sys_monotonic_ns();
-    while (!mesa_boot_done && !mesa_failed_v && mesa_host_pid) {
-        scheduler_sleep_ms(20);
-        if ((sys_monotonic_ns() - t0) / 1000000ULL > MESA_HOST_BOOT_MS) return GPU_ERR_TIMEOUT;
-    }
-    if (mesa_failed_v && mesa_host_pid) mesa_host_kill();
-    return mesa_boot_done ? GPU_OK : (mesa_failed_v?GPU_ERR_NO_TRANSLATOR:GPU_ERR_TIMEOUT);
 }
 
 bool mesa_ready(void) { return mesa_host_pid != 0 && mesa_boot_done; }
@@ -1322,7 +1391,12 @@ bool mesa_failed(void) { return mesa_failed_v; }
 bool mesa_boot_ok(void) { return mesa_boot_done; }
 const char *mesa_renderer(void) { return mesa_info_v.renderer; }
 
-void mesa_prime_refresh(void) { mesa_rejected_card=0;mesa_prime_boot_fails=0;mesa_ensure_prime(); }
+void mesa_prime_refresh(void) {
+    uint64_t f=spin_lock_irqsave(&mesa_host_proc_lock);
+    mesa_rejected_card=0;mesa_prime_boot_fails=0;mesa_policy_reprobe=++mesa_policy_revision;
+    spin_unlock_irqrestore(&mesa_host_proc_lock,f);
+    (void)mesa_ensure_prime();
+}
 
 int mesa_prime_count(void) {
     gpu_core_refresh();
@@ -1348,25 +1422,28 @@ const char *mesa_prime_card(int idx) {
 
 int mesa_prime_set(int sel) {
     if (sel < -1 || sel >= mesa_prime_count()) return GPU_ERR_PARAM;
-    if (sel == mesa_prime_sel) return GPU_OK;
-    if (host_pinned) return GPU_ERR_BUSY;
-    mesa_prime_sel = sel;
-    mesa_rejected_card=0;mesa_prime_boot_fails=0;
-    mesa_ensure_prime();
-    return GPU_OK;
+    uint64_t f=spin_lock_irqsave(&mesa_host_proc_lock);
+    if (sel==mesa_prime_sel && !mesa_rejected_card && mesa_policy_revision==mesa_policy_applied) {
+        spin_unlock_irqrestore(&mesa_host_proc_lock,f);
+        return GPU_OK;
+    }
+    if (host_pinned) {spin_unlock_irqrestore(&mesa_host_proc_lock,f);return GPU_ERR_BUSY;}
+    mesa_prime_sel=sel;mesa_rejected_card=0;mesa_prime_boot_fails=0;++mesa_policy_revision;
+    spin_unlock_irqrestore(&mesa_host_proc_lock,f);
+    int r=mesa_ensure_prime();
+    return r<0?r:GPU_OK;
 }
 
-int mesa_prime_get(void) { return mesa_prime_sel; }
+int mesa_prime_get(void) {
+    uint64_t f=spin_lock_irqsave(&mesa_host_proc_lock);
+    int sel=mesa_prime_sel;
+    spin_unlock_irqrestore(&mesa_host_proc_lock,f);
+    return sel;
+}
 int mesa_prime_route(uint32_t *generation) {
-    uint32_t first, last;
-    int resolved;
-    do {
-        first = __atomic_load_n(&mesa_prime_gen, __ATOMIC_ACQUIRE);
-        resolved = __atomic_load_n(&mesa_prime_resolved, __ATOMIC_ACQUIRE);
-        last = __atomic_load_n(&mesa_prime_gen, __ATOMIC_ACQUIRE);
-    } while (first != last);
-    if (generation) *generation = last;
-    return resolved - 1;
+    uint64_t state=mesa_prime_snapshot();
+    if (generation) *generation=mesa_prime_snapshot_gen(state);
+    return mesa_prime_snapshot_card(state)-1;
 }
 const char *mesa_prime_name(int sel) {
     if (sel == MESA_PRIME_AUTO) return "auto";
@@ -1445,7 +1522,7 @@ int mesa_host_info(struct mesa_host_info *out) {
     if (!out) return GPU_ERR_PARAM;
     memcpy(out, &mesa_info_v, sizeof(*out));
     out->pid = (uint32_t)mesa_host_pid;
-    out->prime_gen = mesa_prime_gen;
+    out->prime_gen = mesa_prime_snapshot_gen(mesa_prime_snapshot());
     return GPU_OK;
 }
 

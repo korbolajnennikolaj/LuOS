@@ -162,24 +162,27 @@ int gfx_gl_reset_client(int client) {
 
 int gfx_gl_start(int dev) {
     if (G.cl >= 0) return GFX_ERR_NONE;
-    int r = mesa_start();
-    if (r) {
-        gfx_fail("mesa_start: %d", r);
-        return GFX_ERR_FAIL;
-    }
-    int cl = gpu_client_open(dev >= 0 ? dev : 0, GPU_API_OPENGL);
+    int cl = gpu_mesa_client_open(dev, GPU_API_OPENGL);
     if (cl < 0) {
         gfx_fail("gpu_client_open: %d", cl);
         return GFX_ERR_FAIL;
     }
+    if (gfx_gl_reset_client(cl)) {
+        gfx_fail("GL state reset failed");
+        gpu_client_close(cl);
+        return GFX_ERR_FAIL;
+    }
     G.cl = cl;
-    G.dev = dev >= 0 ? dev : 0;
+    G.dev = dev;
     G.err[0] = 0;
-    if (gfx_gl_reset_client(cl)) gfx_fail("GL state reset failed");
     return GFX_ERR_NONE;
 }
 
 void gfx_gl_shutdown(void) {
+    if (G.present_open) {
+        gpu_present_close(&G.pt);
+        G.present_open = false;
+    }
     if (G.cl >= 0) {
         gfx_gl_reset_client(G.cl);
         gpu_client_close(G.cl);
@@ -805,8 +808,7 @@ int gfx_gl_present(void) {
                 b[x] = t;
             }
         }
-        gpu_present_frame(&G.pt, (const uint32_t *)pix, G.w, G.h);
-        r = GFX_ERR_NONE;
+        r = gpu_present_frame(&G.pt, (const uint32_t *)pix, G.w, G.h) ? GFX_ERR_FAIL : GFX_ERR_NONE;
     }
     kfree(pix);
     return r;
@@ -814,12 +816,7 @@ int gfx_gl_present(void) {
 
 int gfx_vk_start(int dev) {
     if (vk_cl >= 0) return GFX_ERR_NONE;
-    int r = mesa_start();
-    if (r) {
-        gfx_fail("mesa_start: %d", r);
-        return GFX_ERR_FAIL;
-    }
-    int cl = gpu_client_open(dev >= 0 ? dev : 0, GPU_API_VULKAN);
+    int cl = gpu_mesa_client_open(dev, GPU_API_VULKAN);
     if (cl < 0) {
         gfx_fail("gpu_client_open(vk): %d", cl);
         return GFX_ERR_FAIL;

@@ -1203,12 +1203,10 @@ static const char cube_fs[] =
 static const char cube_attrs[] = "pos\0col";
 
 int gpu_gl_cube_run(const gpu_cube_opts *opts, uint32_t *frames_out, uint32_t *fps_out) {
-    int ms = mesa_start();
-    if (ms) return ms;
     struct gls g;
     memset(&g, 0, sizeof(g));
-    g.cl = gpu_client_open(opts->dev_idx >= 0 ? opts->dev_idx : 0, GPU_API_OPENGL);
-    if (g.cl < 0) return GPU_ERR_BUSY;
+    g.cl = gpu_mesa_client_open(opts->dev_idx, GPU_API_OPENGL);
+    if (g.cl < 0) return g.cl;
 
     gpu_present pt;
     int pr = gpu_present_open(&pt, opts, opts->width, opts->height);
@@ -1282,7 +1280,9 @@ int gpu_gl_cube_run(const gpu_cube_opts *opts, uint32_t *frames_out, uint32_t *f
             if (gls_zc_show(&g, &pt, &zc)) break;
         } else {
             if (gls_readback(&g, pt.width, pt.height)) break;
-            gpu_present_frame(&pt, (const uint32_t *)mesa_pix_data(), pt.width, pt.height);
+            if (gpu_present_frame(&pt, (const uint32_t *)mesa_pix_data(), pt.width, pt.height)) {
+                gls_fail(&g, "scanout lost"); rc = GLS_ERR; why = "present"; break;
+            }
         }
         frames++;
     }
@@ -1413,12 +1413,10 @@ static void gear_build(struct gear_mesh *m, float inner, float outer, float widt
 }
 
 int gpu_glxgears_run(const gpu_cube_opts *opts, uint32_t *frames_out, uint32_t *fps_out) {
-    int ms = mesa_start();
-    if (ms) return ms;
     struct gls g;
     memset(&g, 0, sizeof(g));
-    g.cl = gpu_client_open(opts->dev_idx >= 0 ? opts->dev_idx : 0, GPU_API_OPENGL);
-    if (g.cl < 0) return GPU_ERR_BUSY;
+    g.cl = gpu_mesa_client_open(opts->dev_idx, GPU_API_OPENGL);
+    if (g.cl < 0) return g.cl;
 
     gpu_present pt;
     int pr = gpu_present_open(&pt, opts, opts->width, opts->height);
@@ -1552,7 +1550,9 @@ int gpu_glxgears_run(const gpu_cube_opts *opts, uint32_t *frames_out, uint32_t *
             if (gls_zc_show(&g, &pt, &zc)) break;
         } else {
             if (gls_readback(&g, pt.width, pt.height)) break;
-            gpu_present_frame(&pt, (const uint32_t *)mesa_pix_data(), pt.width, pt.height);
+            if (gpu_present_frame(&pt, (const uint32_t *)mesa_pix_data(), pt.width, pt.height)) {
+                gls_fail(&g, "scanout lost"); rc = GLS_ERR; why = "present"; break;
+            }
         }
         frames++;
     }
@@ -1611,12 +1611,10 @@ static const float test_verts[] = {
 };
 
 int gpu_shader_test_gl(uint32_t *crc_out, char *note, int note_cap) {
-    int ms = mesa_start();
-    if (ms) return ms;
     struct gls g;
     memset(&g, 0, sizeof(g));
-    g.cl = gpu_client_open(0, GPU_API_OPENGL);
-    if (g.cl < 0) return GPU_ERR_BUSY;
+    g.cl = gpu_mesa_client_open(-1, GPU_API_OPENGL);
+    if (g.cl < 0) return g.cl;
 
     uint32_t vs = 0, fs = 0, prog = 0, vbo = 0;
     struct gls_fbo fb;

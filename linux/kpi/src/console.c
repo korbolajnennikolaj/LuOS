@@ -260,6 +260,56 @@ void lkpi_console_restore(unsigned int primary_devt)
 	mutex_unlock(&con_global_lock);
 }
 
+/* Only expose the existing console-owned route, never an arbitrary client's
+ * framebuffer. The caller must acquire DRM master normally and re-check the
+ * live connector/CRTC/FB before presenting; these facts are only a hint. */
+int lkpi_console_route(unsigned int primary_devt, unsigned int connector_id,
+                       unsigned int *crtc_id, unsigned int *fb_id,
+                       unsigned int *width, unsigned int *height)
+{
+	struct luos_con *con;
+	struct drm_mode_set *ms;
+	int found = 0;
+
+	if (!primary_devt || !connector_id || !crtc_id || !fb_id || !width || !height)
+		return 0;
+	if (!mutex_trylock(&con_global_lock))
+		return -EBUSY;
+	con = con_active;
+	if (!con || con_devt(con->client.dev) != primary_devt)
+		goto done;
+	if (!mutex_trylock(&con->lock)) {
+		found = -EBUSY;
+		goto done;
+	}
+	if (!con->attached || !con->buffer || !con->buffer->fb || !con->client.modesets)
+		goto unlock_con;
+	if (!mutex_trylock(&con->client.modeset_mutex)) {
+		found = -EBUSY;
+		goto unlock_con;
+	}
+	drm_client_for_each_modeset(ms, &con->client) {
+		if (!ms->mode || !ms->crtc || !ms->connectors || ms->num_connectors != 1 ||
+		    !ms->connectors[0] || ms->connectors[0]->base.id != connector_id ||
+		    ms->connectors[0]->status != connector_status_connected ||
+		    ms->x || ms->y || ms->fb != con->buffer->fb || con_modeset_held(con, ms) ||
+		    ms->mode->hdisplay != ms->fb->width || ms->mode->vdisplay != ms->fb->height)
+			continue;
+		*crtc_id = ms->crtc->base.id;
+		*fb_id = ms->fb->base.id;
+		*width = ms->mode->hdisplay;
+		*height = ms->mode->vdisplay;
+		found = 1;
+		break;
+	}
+	mutex_unlock(&con->client.modeset_mutex);
+unlock_con:
+	mutex_unlock(&con->lock);
+done:
+	mutex_unlock(&con_global_lock);
+	return found;
+}
+
 static void con_unregister(struct drm_client_dev *client)
 {
 	struct luos_con *con = to_con(client);

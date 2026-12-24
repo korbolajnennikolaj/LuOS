@@ -1148,12 +1148,19 @@ static int rgba_target(void *ctx,const rmi_value_t *a,int n,rmi_value_t *ret,int
     if(cap<2)return RMI_ERR_TOOBIG;
     if(!gpu_stack_started())return RMI_ERR_NOENT;
     int selected=-1,dev=-1;
-    for(int i=0;i<gpu_monitor_count();i++) {
-        const gpu_monitor *m=gpu_monitor_get(i);
-        if((a[0].u.i>=0&&a[0].u.i!=i)||!m||!m->connected||!m->enabled||m->cloned||
-           !m->fb_id||!m->crtc_id||m->mode_current<0||m->mode_current>=m->mode_count)continue;
-        if(selected>=0)return RMI_ERR_BUSY; /* Never silently choose between two real displays. */
-        selected=i;dev=m->dev_idx;
+    /* Preserve legacy automatic selection: an existing managed monitor wins
+     * over newly eligible console routes. Never silently choose between two
+     * eligible monitors of the same class. Explicit selection stays exact. */
+    for(int pass=0;pass<2&&selected<0;pass++) {
+        for(int i=0;i<gpu_monitor_count();i++) {
+            const gpu_monitor *m=gpu_monitor_get(i);
+            if((a[0].u.i>=0&&a[0].u.i!=i)||!m||!!m->enabled!=(pass==0))continue;
+            int candidate=gpu_monitor_lease_target(m->dev_idx,i);
+            if(candidate==GPU_ERR_BUSY)return RMI_ERR_BUSY;
+            if(candidate!=GPU_OK)continue;
+            if(selected>=0)return RMI_ERR_BUSY;
+            selected=i;dev=m->dev_idx;
+        }
     }
     if(selected<0||dev<0)return RMI_ERR_NOENT;
     ret_int(ret,1,dev);ret_int(ret+1,1,selected);return 2;
@@ -1169,9 +1176,10 @@ static int render_target(void *ctx,const rmi_value_t *a,int n,rmi_value_t *ret,i
     if(gpu_stack_started()&&dev>=0) {
         for(int i=0;i<gpu_monitor_count();i++) {
             const gpu_monitor *m=gpu_monitor_get(i);
-            if(!m||m->dev_idx!=dev||(a[0].u.i>=0&&a[0].u.i!=i)||
-               !m->connected||!m->enabled||m->cloned||!m->fb_id||!m->crtc_id||
-               m->mode_current<0||m->mode_current>=m->mode_count)continue;
+            if(!m||m->dev_idx!=dev||(a[0].u.i>=0&&a[0].u.i!=i))continue;
+            int candidate=gpu_monitor_lease_target(dev,i);
+            if(candidate==GPU_ERR_BUSY)return RMI_ERR_BUSY;
+            if(candidate!=GPU_OK)continue;
             if(selected>=0)return RMI_ERR_BUSY;
             selected=i;
         }

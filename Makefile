@@ -196,7 +196,7 @@ RMI_LIBC = userspace/rmi/libc/librmi.a
 RMI_HELLO = examples/rmi/rootfs/hello
 RMI_SCANOUT = examples/rmi/rootfs/scanout_triangle
 RMI_SURFACES = $(addprefix examples/rmi/rootfs/,gl_surface_triangle vk_surface vk_surface_draw vk_surface_ir)
-RMI_GL_VK_TESTS = egl_standard_test gl_standard_test gpu_surface_ownership_test \
+RMI_GL_VK_TESTS = egl_standard_test gl_standard_test gpu_surface_ownership_test gpu_route_test \
                    vk_surface_draw_indexed vk_surface_draw_indexed_variants vk_surface_draw_indexed_standard \
                    vk_physical_query_test vk_device_resources_test vk_transfer_contract \
                    vk_descriptor_test vk_uniform_draw_test vk_sync_test
@@ -216,7 +216,7 @@ $(RMI_SCANOUT): userspace/rmi/examples/scanout_triangle.c $(RMI_LIBC)
 	@$(MAKE) -C userspace/rmi/examples scanout_triangle
 	@cp userspace/rmi/examples/scanout_triangle $@
 
-$(RMI_SURFACES): examples/rmi/rootfs/%: userspace/rmi/examples/%.c $(RMI_LIBC) $(wildcard userspace/rmi/libc/include/rmi/vk_*.h userspace/rmi/libc/include/rmi/gl_*.h userspace/rmi/libc/include/rmi/egl_*.h userspace/rmi/libc/include/vulkan/*.h userspace/rmi/libc/include/vk_video/*.h userspace/rmi/tests/vk_spirv/*.h)
+$(RMI_SURFACES): examples/rmi/rootfs/%: userspace/rmi/examples/%.c $(RMI_LIBC) userspace/rmi/libc/include/rmi/media_route.h $(wildcard userspace/rmi/libc/include/rmi/vk_*.h userspace/rmi/libc/include/rmi/gl_*.h userspace/rmi/libc/include/rmi/egl_*.h userspace/rmi/libc/include/vulkan/*.h userspace/rmi/libc/include/vk_video/*.h userspace/rmi/tests/vk_spirv/*.h)
 	@$(MAKE) -C userspace/rmi/examples $*
 	@cp userspace/rmi/examples/$* $@
 

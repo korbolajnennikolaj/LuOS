@@ -12,6 +12,25 @@ explicit software PRIME selection. A nonnegative pair is a candidate for
 an actual hardware lease, not proof that the GL or Vulkan implementation
 can open it. If two eligible monitors exist an explicit monitor is required;
 if the selected hardware has no usable monitor, the query returns NOENT.
+After trusted `gpu-init` discovers connectors, a candidate can be an already
+active LuOS-managed monitor or the current DRM console's own, unheld,
+non-cloned, full-sized origin-aligned output. A console route remains a hint:
+the private lease validates actual DRM master, connector, CRTC, original FB
+and active mode again. It does not enable a monitor, select another device,
+steal DRM master or take ownership of the console's buffer. An explicitly
+held/disabled head cannot be selected as a console route. If console metadata
+is locked, the query returns BUSY; applications may retry with bounded backoff.
+The legacy `scanout_rgba_target` query uses the same candidate rules, but
+automatic selection preserves its prior managed-monitor preference: an existing
+unambiguous LuOS-managed output takes precedence over console candidates.
+An explicit monitor request remains exact, with no alternate output.
+
+The ring-3 `gpu_route_test` executable in the default `tests` ISO profile
+exercises the native RMI methods: run `exec /gpu_route_test software` before
+initializing external cards and `exec /gpu_route_test hardware` after a
+compatible KMS device and its console are initialized. The latter is a route
+query smoke test, not proof of working hardware GL/Vulkan. Both calls must
+print `GPU_ROUTE PASS` and exit 0.
 
 Pass the pair to the existing GL/EGL or Vulkan managed surface APIs. Their
 owner, capability, format and DRM-lease checks still apply. Read the actual

@@ -283,6 +283,8 @@ int gpu_drm_ioctl(int dev_idx, struct gpu_drm_ioctl_args *a);
 int gpu_drm_close(int dev_idx);
 
 int gpu_client_open(int dev_idx, uint8_t api);
+/* Trusted kernel Mesa consumer; -1 selects the live host. Not a raw RMI API. */
+int gpu_mesa_client_open(int requested_dev, uint8_t api);
 int gpu_client_close(int client_id);
 int gpu_cmd_begin(int client_id);
 int gpu_cmd_abort(int client_id);
@@ -618,7 +620,6 @@ typedef struct gpu_present {
     bool can_flip;
     uint32_t cur;
     int64_t period_ms;
-    uint8_t *snapshot;
     /* Non-NULL only for an explicitly acquired native scanout lease. */
     void *lease_card;
     uint32_t lease_orig, lease_front, lease_pending;
@@ -650,6 +651,8 @@ int gpu_gl_surface_command(int owner,int64_t handle,uint16_t op,uint8_t argc,uin
 int gpu_client_open_exclusive_api(int dev_idx,uint8_t api);
 void gpu_vk_scanout_drop(int owner);
 void gpu_scanout_drop(int owner);
+/* Read-only candidate; the private lease still checks actual DRM state. */
+int gpu_monitor_lease_target(int dev, int mon);
 int gpu_present_lease_open(gpu_present *p, int dev, int mon);
 int gpu_present_lease_alive(gpu_present *p);
 int gpu_present_lease_close(gpu_present *p);

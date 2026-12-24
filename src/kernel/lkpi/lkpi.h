@@ -18,6 +18,13 @@ void lkpi_console_hold_connector(unsigned int primary_devt, unsigned int connect
 
 void lkpi_console_restore(unsigned int primary_devt);
 
+/* Read-only hint from the live DRM console client, not a hardware lease.
+ * Only a single, unheld, origin-aligned connector may borrow its FB.
+ * Returns 1 for a candidate, 0 if absent, negative if busy. */
+int lkpi_console_route(unsigned int primary_devt, unsigned int connector_id,
+                       unsigned int *crtc_id, unsigned int *fb_id,
+                       unsigned int *width, unsigned int *height);
+
 
 struct lkpi_gpu_devinfo {
     char pci_name[16];

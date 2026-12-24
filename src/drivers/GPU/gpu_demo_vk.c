@@ -572,12 +572,10 @@ static int vkz_pass_fbs(struct vks *v, uint8_t *pkbuf, uint32_t pkcap, uint64_t 
 
 int gpu_vk_run_crc(const gpu_cube_opts *opts, uint32_t *frames_out, uint32_t *fps_out,
                    uint32_t *crc_out) {
-    int ms = mesa_start();
-    if (ms) return ms;
     struct vks v;
     memset(&v, 0, sizeof(v));
-    v.cl = gpu_client_open(opts->dev_idx >= 0 ? opts->dev_idx : 0, GPU_API_VULKAN);
-    if (v.cl < 0) return GPU_ERR_BUSY;
+    v.cl = gpu_mesa_client_open(opts->dev_idx, GPU_API_VULKAN);
+    if (v.cl < 0) return v.cl;
 
     gpu_present pt;
     memset(&pt, 0, sizeof(pt));
@@ -793,10 +791,11 @@ int gpu_vk_run_crc(const gpu_cube_opts *opts, uint32_t *frames_out, uint32_t *fp
     }
 
     if (!rc) {
-        if (gpu_present_open(&pt, opts, opts->width, opts->height)) {
+        int pr = gpu_present_open(&pt, opts, opts->width, opts->height);
+        if (pr) {
             vk_destroy(&v, &r);
             gpu_client_close(v.cl);
-            return GPU_ERR_NOT_STARTED;
+            return pr;
         }
         pt.src_bgra = true;
         zc_try = zc_try && pt.kms && mc.dev_idx == pt.dev_idx;
@@ -1346,7 +1345,9 @@ int gpu_vk_run_crc(const gpu_cube_opts *opts, uint32_t *frames_out, uint32_t *fp
                 *crc_out = vk_crc32(mesa_pix_data(), pt.width * pt.height * 4);
                 crc_out = NULL;
             }
-            gpu_present_frame(&pt, (const uint32_t *)mesa_pix_data(), pt.width, pt.height);
+            if (gpu_present_frame(&pt, (const uint32_t *)mesa_pix_data(), pt.width, pt.height)) {
+                snprintf(v.err, sizeof(v.err), "scanout lost"); break;
+            }
             frames++;
         }
     }

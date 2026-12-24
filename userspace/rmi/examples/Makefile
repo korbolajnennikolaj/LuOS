@@ -8,7 +8,7 @@ CFLAGS = -m64 -ffreestanding -fno-builtin -fno-stack-protector -fno-pie -fno-pic
          -I../libc/include -I../../../src/components/RMI -I../libc
 LDFLAGS = -static -nostdlib -Wl,-Ttext-segment=0x400000 -Wl,--build-id=none
 
-GPU_NATIVE_TESTS=egl_standard_test gl_standard_test gpu_surface_ownership_test \
+GPU_NATIVE_TESTS=egl_standard_test gl_standard_test gpu_surface_ownership_test gpu_route_test \
                  vk_surface_draw_indexed vk_surface_draw_indexed_variants vk_surface_draw_indexed_standard \
                  vk_physical_query_test vk_device_resources_test vk_transfer_contract \
                  vk_descriptor_test vk_uniform_draw_test vk_sync_test
@@ -39,6 +39,7 @@ $(GPU_NATIVE_TESTS): %: %.c ../libc/librmi.a
 
 vk_surface_draw_indexed vk_surface_draw_indexed_variants: ../tests/vk_spirv/material.h ../libc/include/rmi/vk_surface_draw.h ../libc/include/rmi/vk_surface_shader.h
 egl_standard_test: ../libc/include/rmi/egl_standard.h
+gpu_route_test: ../libc/include/rmi/media_route.h
 gl_standard_test: ../libc/include/rmi/gl_standard_generated.h
 
 vk_surface vk_surface_draw vk_surface_ir: %: %.c ../libc/librmi.a

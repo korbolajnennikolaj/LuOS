@@ -185,6 +185,29 @@ gpu-bright [N VALUE]       # hardware panel backlight, if the driver registers o
 kmscube / vkkmv [SEC DEV MON WxH]   # kernel-space cube demos; vblank-paced page flips on a GPU card, uncapped software rendering on the CPU framebuffer without the stack; after a demo the console reclaims its connector, like fbcon after kmscube on Linux
 ```
 
+The demos default to the running Mesa host, including the dedicated software
+renderer before `gpu-init`. An explicit device must match the selected render
+device; a monitor must belong to that device. A conflicting owner is not
+evicted. For the cold-boot graphics regression test, build the default tests
+profile with `make iso-limine`, then run:
+
+```sh
+scripts/tests-gpu/run.sh
+python3 scripts/test_rmi_route_host.py
+python3 scripts/test_mesa_prime_host.py
+python3 scripts/test_gpu_iso.py --iso LuOS_limine.iso --rmi --version 0.11.25
+```
+
+The last command boots that ISO (QEMU/SeaBIOS), sends the actual shell
+commands before any GPU initialization, and checks guest frame counts,
+visible cube pixels, return to the console and native RMI clients. It leaves
+the serial log and framebuffer captures in `build/gpu-iso-test/`. Add
+`--kms-route` to test the same ring-3 route query before and after explicit
+GPU initialization on an emulated display. It does
+not certify physical-card acceleration. See
+[the native display route contract](userspace/rmi/MEDIA_ROUTE.md) and
+[the 0.11.25 verification results](scripts/tests-gpu/RESULTS-0.11.25.md).
+
 ## Running on Real Hardware
 
 Build the ISO with `make iso-limine`, then flash `LuOS_limine.iso` onto a USB drive. [USBImager](https://bztsrc.gitlab.io/usbimager/) is recommended — it writes the image byte-for-byte with no extra magic, and works the same way on Linux, Windows, and macOS.
